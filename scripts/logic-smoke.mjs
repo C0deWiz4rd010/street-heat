@@ -9,10 +9,10 @@ import { allocInFreshProcess, createHeadlessRuntime, hashInFreshProcess } from "
 // Browser stand-ins must exist before any game module is imported.
 const dom = installDomStub();
 
-const { ACHIEVEMENTS, CAR_MODELS, CONTRACTS, DISTRICTS, HEAT_TIERS, PICKUP_TYPES, POLICE_UNITS, RACE, REPUTATION_TIERS, SURFACES, TAGS_PER_DISTRICT, UPGRADES, WEATHER_MODES, WORLD_EVENTS } = await import("../src/config.js");
+const { ACHIEVEMENTS, CAR_MODELS, CONTRACTS, DISTRICTS, HEAT_TIERS, PICKUP_TYPES, POLICE_UNITS, RACE, REPUTATION_TIERS, SURFACES, TAGS_PER_DISTRICT, UPGRADES, VEHICLE_PHYSICS, WEATHER_MODES, WORLD_EVENTS } = await import("../src/config.js");
 const { SAVE_VERSION, clearProfile, createDefaultProfile, loadProfile, migrateProfile, saveProfile } = await import("../src/save.js");
 const { createInitialState } = await import("../src/state.js");
-const { applyEngine, applyGrip, applyOffroadPerk, applySpeedFactor, applySteering, cancelNormalVelocity, damageLevel, deriveSpec, glancingWallImpact, headOnDamp, playerRadius, surfaceAt, updateDrift, vehicleRadius, wheelbaseTurnFactor } = await import("../src/physics/vehicle.js");
+const { addCollisionSpin, addPitSpin, applyOffroadPerk, applySpeedFactor, cancelNormalVelocity, damageLevel, deriveSpec, glancingWallImpact, headOnDamp, playerRadius, stepVehicle, surfaceAt, trackDriftSession, vehicleRadius, wheelbaseTurnFactor } = await import("../src/physics/vehicle.js");
 const { buildRoadGraph, findPath, hasLineOfSight, nearestNode, nextWaypoint } = await import("../src/ai/police.js");
 const { buildGrid } = await import("../src/world.js");
 const { BOSS_MISSIONS, MISSION_CHAINS, MISSION_MODIFIERS, resolveMission } = await import("../src/data/missions.js");
@@ -26,7 +26,8 @@ const music = await import("../src/music.js");
 const { SIREN_MODES, sirenLevelFor, sirenModeFor } = await import("../src/siren.js");
 const { DEFAULT_BINDINGS, RESERVED_KEYS, normalizeBindings, rebind, translateKey } = await import("../src/bindings.js");
 const { PAD, deadzone, readGamepad, rumbleFor, triggersToAxis } = await import("../src/gamepad.js");
-const { rampSteer } = await import("../src/input.js");
+const { rampSteer, stickDeadzone } = await import("../src/input.js");
+const { driftAngleScale, driftCounterMult, smoothAnalogSteer } = await import("../src/systems/player.js");
 const { axisVelocity, axisYaw, clamp: clampValue, distanceSq: distSq, turnToward, wrapAngle } = await import("../src/util/math.js");
 const { COMBO_MAX_MULTIPLIER, comboMultiplier, heatDecayDelay, registerCombo, stepHeatDecay, tickCombo } = await import("../src/scoring.js");
 const fleet = await import("../src/data/vehicles.js");
@@ -122,62 +123,259 @@ describe("config and save", () => {
 });
 
 describe("vehicle physics", () => {
-    // A headless test course per car.
-    function drive(model, ctl, seconds, start = {}, surface = SURFACES.road) {
-        const p = { x: 0, z: 0, rotation: 0, vx: 0, vz: 0, speed: 0, speedMag: 0, drift: 0, gripBlend: 0, ...start };
-        const spec = deriveSpec(model, { upgrades: {}, weatherGrip: 1, surface });
-        const dt = 1 / 60;
+    const dt = 1 / 60;
+    const deg = (radians) => (radians * 180) / Math.PI;
+    const NONE = { forward: false, reverse: false, handbrake: false, turn: 0, throttleAmount: 1, brakeAmount: 1 };
+    const ctlOf = (overrides) => ({ ...NONE, ...overrides });
+    const levelUpgrades = (level) => ({ engine: level, grip: level, nitro: level, armor: level });
+    const specFor = (model, level = 0, surface = SURFACES.road, upgrades = levelUpgrades(level)) => deriveSpec(model, { upgrades, weatherGrip: 1, surface });
+    const rolling = (speed) => ({ vz: speed, speed, speedMag: speed });
+
+    /**
+     * Headless test course: runs the game's own stepVehicle (TEST-1/phys), so the harness cannot drift from player.js.
+     * `ctl` is a control object or a function of the step index; `onStep(p, i, yaw)` sees every step.
+     */
+    function drive(model, ctl, seconds, { start = {}, surface = SURFACES.road, level = 0, upgrades, boostedMax, onStep } = {}) {
+        const spec = specFor(model, level, surface, upgrades ?? levelUpgrades(level));
+        const p = { x: 0, z: 0, rotation: 0, vx: 0, vz: 0, speed: 0, speedMag: 0, drift: 0, gripBlend: 0, yawRate: 0, slipAngle: 0, ...start };
+        const out = { fwd: 0, lat: 0, fwdX: 0, fwdZ: 1, latX: 1, latZ: 0, sliding: false };
         let peakDrift = 0;
-        for (let i = 0; i < seconds * 60; i += 1) {
-            const fx = Math.sin(p.rotation);
-            const fz = Math.cos(p.rotation);
-            let fwd = p.vx * fx + p.vz * fz;
-            let lat = p.vx * Math.cos(p.rotation) - p.vz * Math.sin(p.rotation);
-            const ratio = Math.min(1, Math.abs(fwd) / spec.maxSpeed);
-            fwd = applyEngine(fwd, ctl, spec, spec.maxSpeed, dt);
-            p.speed = fwd;
-            updateDrift(p, fwd, lat, ctl, spec, ratio, dt);
-            applySteering(p, fwd, ctl, spec, spec.maxSpeed, dt);
-            lat = applyGrip(lat, p, ctl, spec, dt);
-            const nfx = Math.sin(p.rotation);
-            const nfz = Math.cos(p.rotation);
-            p.vx = nfx * fwd + Math.cos(p.rotation) * lat;
-            p.vz = nfz * fwd - Math.sin(p.rotation) * lat;
-            p.speed = fwd;
-            p.speedMag = Math.hypot(p.vx, p.vz);
+        for (let i = 0; i < Math.round(seconds * 60); i += 1) {
+            const before = p.rotation;
+            stepVehicle(p, typeof ctl === "function" ? ctl(i) : ctl, spec, boostedMax ?? spec.maxSpeed, dt, out);
             p.x += p.vx * dt;
             p.z += p.vz * dt;
             peakDrift = Math.max(peakDrift, p.drift);
+            onStep?.(p, i, (p.rotation - before) / dt);
         }
         return { p, spec, peakDrift };
     }
 
+    /** Every player car at upgrade level 0 and 4. */
+    const EVERY_CAR = CAR_MODELS.flatMap((model) => [0, 4].map((level) => ({ model, level, label: `${model.id} L${level}` })));
+
     it("every car accelerates, brakes, turns and drifts", () => {
         for (const model of CAR_MODELS) {
-            const none = { forward: false, reverse: false, handbrake: false, turn: 0 };
-            const full = drive(model, { ...none, forward: true }, 8);
+            const full = drive(model, ctlOf({ forward: true }), 8);
             assert.ok(full.p.speed > model.maxSpeed * 0.8, `${model.id} should reach 80% top speed in 8 s (got ${full.p.speed.toFixed(1)})`);
             assert.ok(full.p.speed <= full.spec.maxSpeed + 0.01, `${model.id} must not exceed its top speed`);
-
-            const braked = drive(model, { ...none, reverse: true }, 5, { vz: full.p.speed, speed: full.p.speed, speedMag: full.p.speed });
-            assert.ok(braked.p.speed < 0.5, `${model.id} should stop (or start reversing) within 5 s of braking, got ${braked.p.speed.toFixed(1)}`);
-
-            const turned = drive(model, { ...none, forward: true, turn: 1 }, 2, { vz: 10, speed: 10, speedMag: 10 });
+            const turned = drive(model, ctlOf({ forward: true, turn: 1 }), 2, { start: rolling(10) });
             assert.ok(turned.p.rotation > 0.3, `${model.id} should yaw left when steering left`);
-
-            const slide = drive(model, { ...none, forward: true, handbrake: true, turn: 1 }, 2, { vz: model.maxSpeed, speed: model.maxSpeed, speedMag: model.maxSpeed });
+            const slide = drive(model, ctlOf({ handbrake: true, turn: 1 }), 2, { start: rolling(model.maxSpeed) });
             assert.ok(slide.peakDrift > 0.3, `${model.id} should drift with handbrake at speed`);
         }
+    });
+
+    it("stepVehicle turns the heading, not the velocity: a handbrake turn builds a real slip angle (DRIVE-1)", () => {
+        for (const { model, level, label } of EVERY_CAR) {
+            const spec = specFor(model, level);
+            let run = 0;
+            let longest = 0;
+            let peak = 0;
+            drive(model, ctlOf({ handbrake: true, turn: 1 }), 1.5, {
+                level,
+                start: rolling(spec.maxSpeed * 0.9),
+                onStep: (p) => {
+                    const slip = Math.abs(p.slipAngle);
+                    peak = Math.max(peak, slip);
+                    run = slip > (10 * Math.PI) / 180 ? run + dt : 0;
+                    longest = Math.max(longest, run);
+                },
+            });
+            assert.ok(longest >= 0.3, `${label}: handbrake + full lock keeps more than 10 deg slip for 0.3 s (got ${longest.toFixed(2)} s, peak ${deg(peak).toFixed(1)} deg)`);
+        }
+    });
+
+    it("full lock without the handbrake understeers: slip stays under 8 deg for 2 s at top speed (DRIVE-2)", () => {
+        for (const { model, level, label } of EVERY_CAR) {
+            const spec = specFor(model, level);
+            let peak = 0;
+            drive(model, ctlOf({ forward: true, turn: 1 }), 2, { level, start: rolling(spec.maxSpeed), onStep: (p) => (peak = Math.max(peak, Math.abs(p.slipAngle))) });
+            assert.ok(deg(peak) < 8, `${label}: slip ${deg(peak).toFixed(1)} deg`);
+        }
+    });
+
+    it("counter-steering catches a drift faster than letting go", () => {
+        for (const { model, level, label } of EVERY_CAR) {
+            const spec = specFor(model, level);
+            /** 0.5 s handbrake + full lock, then 0.5 s with `turn`. Returns the slip after 0.1 s and the time to fall under 5 deg. */
+            const recover = (turn) => {
+                let at01 = 0;
+                let caught = Infinity;
+                drive(model, (i) => (i < 30 ? ctlOf({ handbrake: true, turn: 1 }) : ctlOf({ turn })), 1, {
+                    level,
+                    start: rolling(spec.maxSpeed * 0.9),
+                    onStep: (p, i) => {
+                        if (i === 35) at01 = Math.abs(p.slipAngle);
+                        if (i >= 30 && caught === Infinity && Math.abs(p.slipAngle) < (5 * Math.PI) / 180) caught = (i - 29) * dt;
+                    },
+                });
+                return { at01, caught };
+            };
+            const counter = recover(-1);
+            const neutral = recover(0);
+            assert.ok(counter.at01 < neutral.at01, `${label}: counter-steer slip after 0.1 s ${deg(counter.at01).toFixed(1)} < neutral ${deg(neutral.at01).toFixed(1)}`);
+            assert.ok(counter.caught <= 0.5 && counter.caught < neutral.caught, `${label}: counter-steer under 5 deg after ${counter.caught.toFixed(2)} s, neutral ${neutral.caught.toFixed(2)} s`);
+        }
+    });
+
+    it("grip goes the right way: grass slides more than road, grip level 4 less than level 0 (DRIVE-2)", () => {
+        for (const { model, level, label } of EVERY_CAR) {
+            const start = rolling(specFor(model, level).maxSpeed * 0.9);
+            const slipAfter = (options) => Math.abs(drive(model, ctlOf({ handbrake: true, turn: 1 }), 0.5, { start, ...options }).p.slipAngle);
+            const road = slipAfter({ level });
+            const grass = slipAfter({ level, surface: SURFACES.grass });
+            assert.ok(grass > road, `${label}: grass ${deg(grass).toFixed(1)} deg > road ${deg(road).toFixed(1)} deg`);
+            const grip0 = slipAfter({ upgrades: { engine: level, grip: 0 } });
+            const grip4 = slipAfter({ upgrades: { engine: level, grip: 4 } });
+            assert.ok(grip4 < grip0, `${label}: grip 4 ${deg(grip4).toFixed(1)} deg < grip 0 ${deg(grip0).toFixed(1)} deg`);
+        }
+    });
+
+    it("W+Space+steer bleeds speed: under 85 % of top speed after 3 s (DRIVE-3)", () => {
+        for (const { model, level, label } of EVERY_CAR) {
+            const spec = specFor(model, level);
+            const { p } = drive(model, ctlOf({ forward: true, handbrake: true, turn: 1 }), 3, { level, start: rolling(spec.maxSpeed) });
+            assert.ok(p.speedMag < spec.maxSpeed * 0.85, `${label}: ${(p.speedMag / spec.maxSpeed).toFixed(2)} of top speed`);
+        }
+    });
+
+    it("stop times: footbrake per the table, handbrake at least 1.5x longer (DRIVE-3, DRIVE-10)", () => {
+        // Expected stop from top speed at level 0, footbrake / handbrake (plan table, ratio 1/0.55).
+        const TABLE = { comet: [1.86, 3.39], bulldog: [2.12, 3.85], needle: [1.95, 3.55], mule: [2.05, 3.72], hornet: [1.6, 2.91], scarab: [1.89, 3.43], barge: [2.3, 4.18], forge: [2.12, 3.86], tide: [1.9, 3.46], wraith: [1.96, 3.56] };
+        const stopTime = (model, level, ctl) => {
+            const spec = specFor(model, level);
+            let time = null;
+            drive(model, ctl, 10, { level, start: rolling(spec.maxSpeed), onStep: (p, i) => time === null && p.speed <= 0.3 && (time = (i + 1) * dt) });
+            return { time, spec };
+        };
+        for (const { model, level, label } of EVERY_CAR) {
+            const foot = stopTime(model, level, ctlOf({ reverse: true }));
+            const hand = stopTime(model, level, ctlOf({ handbrake: true }));
+            const expectedFoot = level === 0 ? TABLE[model.id][0] : foot.spec.maxSpeed / foot.spec.brakePower;
+            assert.ok(foot.time !== null && Math.abs(foot.time - expectedFoot) <= 0.15, `${label}: footbrake stop ${foot.time?.toFixed(2)} s, expected ${expectedFoot.toFixed(2)} s`);
+            if (level === 0) assert.ok(Math.abs(hand.time - TABLE[model.id][1]) <= 0.15, `${label}: handbrake stop ${hand.time?.toFixed(2)} s, expected ${TABLE[model.id][1]} s`);
+            assert.ok(hand.time / foot.time >= 1.5, `${label}: handbrake/footbrake ${(hand.time / foot.time).toFixed(2)}`);
+        }
+    });
+
+    it("overspeed bleeds off instead of clamping: from 1.4x top speed > 1.1x after 1 s, at the cap after 3 s (DRIVE-6)", () => {
+        for (const { model, level, label } of EVERY_CAR) {
+            const spec = specFor(model, level);
+            const speeds = [];
+            drive(model, ctlOf({ forward: true }), 3, { level, start: rolling(spec.maxSpeed * 1.4), onStep: (p, i) => (i === 59 || i === 179) && speeds.push(p.speed) });
+            assert.ok(speeds[0] > spec.maxSpeed * 1.1, `${label}: after 1 s ${(speeds[0] / spec.maxSpeed).toFixed(2)}x`);
+            assert.ok(speeds[1] <= spec.maxSpeed + 0.01, `${label}: after 3 s ${speeds[1].toFixed(2)} > ${spec.maxSpeed.toFixed(2)}`);
+        }
+        // Reverse is capped by the plain top speed, whatever the nitro does to the forward cap (DRIVE-M5).
+        const comet = CAR_MODELS[0];
+        const spec = specFor(comet);
+        const reversed = drive(comet, ctlOf({ reverse: true }), 6, { boostedMax: spec.maxSpeed + 10 });
+        assert.ok(reversed.p.speed >= -spec.maxSpeed * spec.reverseFactor - 1e-9, "nitro does not raise the reverse cap");
+        assert.ok(reversed.p.speed < -spec.maxSpeed * spec.reverseFactor * 0.95, "the car does reach its reverse cap");
+    });
+
+    it("low speed: the turn circle is never tighter than 0.6 car lengths (DRIVE-11)", () => {
+        for (const { model, level, label } of EVERY_CAR) {
+            let peak = 0;
+            drive(model, ctlOf({ turn: 1 }), 1 / 60, { level, start: rolling(2), onStep: (p, i, yaw) => (peak = Math.abs(yaw)) });
+            assert.ok(peak <= 2 / (0.6 * model.length) + 1e-6, `${label}: yaw ${peak.toFixed(2)} rad/s at 2 m/s`);
+            const still = drive(model, ctlOf({ turn: 1 }), 0.5);
+            assert.equal(still.p.rotation, 0, `${label}: a standing car does not pivot`);
+        }
+    });
+
+    it("1.5 s drift plus 1 s neutral gives exactly one drift popup (DRIVE-M1)", () => {
+        for (const { model, level, label } of EVERY_CAR) {
+            const spec = specFor(model, level);
+            let popups = 0;
+            let sessions = 0;
+            drive(model, (i) => (i < 90 ? ctlOf({ forward: true, handbrake: true, turn: 1 }) : NONE), 2.5, {
+                level,
+                start: rolling(spec.maxSpeed * 0.9),
+                onStep: (p) => {
+                    const wasActive = p.driftActive;
+                    if (p.driftActive) p.driftSessionScore += 1; // stands in for the banked score
+                    if (trackDriftSession(p) > 0) popups += 1;
+                    if (!wasActive && p.driftActive) sessions += 1;
+                },
+            });
+            assert.equal(sessions, 1, `${label}: one drift session`);
+            assert.equal(popups, 1, `${label}: one popup`);
+        }
+        const p = { drift: 0.6, driftActive: false, driftSessionScore: 0 };
+        assert.equal(trackDriftSession(p), 0);
+        p.driftSessionScore = 42;
+        p.drift = 0.2;
+        assert.equal(trackDriftSession(p), 0, "hysteresis: 0.2 keeps the session alive");
+        p.drift = 0.05;
+        assert.equal(trackDriftSession(p), 42, "the popup shows the banked score");
+        assert.equal(p.driftSessionScore, 0);
+    });
+
+    it("drift score pays the counter-steer bonus for steering that catches the slide, not for steering into it", () => {
+        for (const { model, level, label } of EVERY_CAR) {
+            const spec = specFor(model, level);
+            // Handbrake entry with turn = +1: the nose turns positive, the car slides to the negative lateral side.
+            const { p } = drive(model, ctlOf({ handbrake: true, turn: 1 }), 0.3, { level, start: rolling(spec.maxSpeed * 0.9) });
+            const lat = p.vx * Math.cos(p.rotation) - p.vz * Math.sin(p.rotation);
+            assert.ok(lat < 0 && p.slipAngle < 0, `${label}: slides to the negative side (lat ${lat.toFixed(2)})`);
+            // The physics agrees which way is the catch: turn = -1 cuts the slip faster (see the counter-steer test above).
+            const counter = driftCounterMult(-1, lat, spec.tierGripBonus);
+            const into = driftCounterMult(1, lat, spec.tierGripBonus);
+            assert.ok(counter > 1 && into === 1, `${label}: counter ${counter}, into the slide ${into}`);
+            assert.equal(driftCounterMult(0, lat), 1, "no steering, no bonus");
+        }
+        assert.equal(driftCounterMult(-1, -3, 1), 1.5, "grip tier 3+ raises the bonus");
+    });
+
+    it("drift score grows with the angle beyond the drift angle, from 0 (DRIVE-3)", () => {
+        const edge = VEHICLE_PHYSICS.driftSlipAngle;
+        assert.equal(driftAngleScale(edge), 0, "no gain right at the drift angle");
+        assert.ok(driftAngleScale(edge + 0.02) < 0.15, "a shallow slide earns little");
+        assert.ok(driftAngleScale(edge + 0.2) > driftAngleScale(edge + 0.1), "proportional to the excess angle");
+        assert.equal(driftAngleScale(-(edge + 0.2)), driftAngleScale(edge + 0.2), "both slide directions score alike");
+        assert.equal(driftAngleScale(1.4), 2.5, "capped at 2.5x");
+    });
+
+    it("collision kicks spin through the yaw rate, which decays (DRIVE-M2)", () => {
+        const p = { x: 0, z: 0, rotation: 0, vx: 0, vz: 10, speed: 10, speedMag: 10, drift: 0, gripBlend: 0, yawRate: 0 };
+        addCollisionSpin(p, 1, 10, 1);
+        assert.equal(p.rotation, 0, "a kick does not teleport the heading");
+        assert.ok(p.yawRate > 0);
+        const kicked = p.yawRate;
+        const spec = specFor(CAR_MODELS[0]);
+        stepVehicle(p, NONE, spec, spec.maxSpeed, dt);
+        assert.ok(p.rotation > 0, "the spin turns the car over the next steps");
+        assert.ok(p.yawRate < kicked, "the yaw rate decays");
+        addPitSpin(p, -1);
+        assert.ok(p.yawRate < 0, "a PIT spins toward its side");
+    });
+
+    it("analog steering: response curve, speed scaling, smoothing; touch deadzone (DRIVE-13)", () => {
+        let steer = 0;
+        for (let i = 0; i < 120; i += 1) steer = smoothAnalogSteer(steer, -0.5, 0, dt);
+        assert.ok(Math.abs(steer - Math.pow(0.5, 1.6)) < 1e-3, "half deflection gives 0.5^1.6 (positive = left)");
+        const first = smoothAnalogSteer(0, -1, 0, dt);
+        assert.ok(first > 0 && first < 0.35, "a stick flick is smoothed over several steps");
+        let fast = 0;
+        for (let i = 0; i < 120; i += 1) fast = smoothAnalogSteer(fast, 1, 1, dt);
+        assert.ok(Math.abs(fast + 0.65) < 1e-3, "full lock is scaled to 65 % at top speed");
+        assert.deepEqual(stickDeadzone(0.05, 0.05), { x: 0, y: 0 }, "the touch dead centre");
+        const rim = stickDeadzone(1, 0);
+        assert.ok(Math.abs(rim.x - 1) < 1e-9, "the rim still gives full lock");
+        assert.ok(stickDeadzone(0.2, 0).x < 0.2 && stickDeadzone(0.2, 0).x > 0, "rescaled past the deadzone");
     });
 
     it("car classes, surfaces and edge helpers", () => {
         const needle = CAR_MODELS.find((car) => car.id === "needle");
         const mule = CAR_MODELS.find((car) => car.id === "mule");
-        const noCtl = { forward: true, reverse: false, handbrake: false, turn: 0 };
-        assert.ok(drive(needle, noCtl, 4).p.speed > drive(mule, noCtl, 4).p.speed, "needle must accelerate harder than mule");
-        const grassRun = drive(CAR_MODELS[0], noCtl, 8, {}, SURFACES.grass);
-        const roadRun = drive(CAR_MODELS[0], noCtl, 8);
+        const gas = ctlOf({ forward: true });
+        assert.ok(drive(needle, gas, 4).p.speed > drive(mule, gas, 4).p.speed, "needle must accelerate harder than mule");
+        const grassRun = drive(CAR_MODELS[0], gas, 8, { surface: SURFACES.grass });
+        const roadRun = drive(CAR_MODELS[0], gas, 8);
         assert.ok(grassRun.p.speed < roadRun.p.speed * 0.85, "grass must slow the car down");
+        assert.equal(specFor(CAR_MODELS[0], 0).coastFriction, specFor(CAR_MODELS[0], 4).coastFriction, "coasting does not depend on the grip upgrade");
 
         const hit = { vx: 10, vz: 10, speed: 14, speedMag: 14 };
         applySpeedFactor(hit, 0.5);
@@ -324,11 +522,11 @@ describe("settings and onboarding", () => {
 describe("wall response, engine tones, looks, economy", () => {
     it("wall impacts keep tangential speed and shed head-on speed", () => {
         const slider = { vx: 10, vz: 6 };
-        const slideSignal = glancingWallImpact(slider, -1, 0, Math.hypot(10, 6), 0.5, 1, 1 / 60);
+        const slideSignal = glancingWallImpact(slider, -1, 0, Math.hypot(10, 6), 0.5, 1);
         assert.ok(slider.vx <= 0.01, "the velocity component into the wall is removed (bounce is at most tiny)");
         assert.ok(slider.vz > 5 && slider.vz < 6, "tangential speed survives with slight friction");
         assert.ok(slideSignal > 0 && slideSignal <= 1, "sliding produces an audio signal");
-        assert.equal(glancingWallImpact({ vx: -5, vz: 0 }, -1, 0, 5, 0.3, 1, 1 / 60), 0, "moving away from the wall does nothing");
+        assert.equal(glancingWallImpact({ vx: -5, vz: 0 }, -1, 0, 5, 0.3, 1), 0, "moving away from the wall does nothing");
         const crash = { vx: 12, vz: 0 };
         headOnDamp(crash, 1.9);
         assert.ok(crash.vx < 6.5, "head-on hits shed most of the speed");
@@ -502,7 +700,7 @@ describe("shared math, scoring, heat decay, capacities, save migration", () => {
         assert.ok(stepHeatDecay({ decay: 5, dt: 1, level: 0, baseDelay: 7, covered: true }).decay > stepHeatDecay({ decay: 5, dt: 1, level: 0, baseDelay: 7 }).decay, "cover speeds up the decay");
 
         assert.equal(maxHealth({ armor: 0 }), 100);
-        assert.equal(maxHealth({ armor: 3 }), 154);
+        assert.equal(maxHealth({ armor: 3 }), 136, "armor adds 12 HP per level (BAL-ARMOR-1)");
         assert.equal(nitroCapacity({ nitro: 2 }), 136);
         assert.equal(maxHealth(undefined), 100, "missing upgrades fall back to the base value");
     });
@@ -1099,6 +1297,8 @@ describe("garage, safehouse and the E key (BUG-POI1, GP-EXPL-*)", () => {
             const garage = poi("garage");
             const far = { x: -60, z: 60 };
             raiseHeat(game, 2);
+            // A repair pickup near the garage would heal too (the seeded layout depends on the collision boxes).
+            game.runtime.entities.pickups.length = 0;
             game.runtime.placePlayer(garage.x, garage.z, 0);
             Object.assign(game.state.player, { health: 50, regenCooldown: 99 });
             for (let i = 0; i < 20; i += 1) stepWithCops(game, idle(), { chaseDistance: 8, far });
@@ -1324,4 +1524,428 @@ describe("mission schedule (GP-DEAD-MISSIONS)", () => {
         assert.deepEqual(missionSlot(6, 1), { boss: false, districtId: "park", chainStage: 0 });
         assert.equal(BOSS_MISSIONS[missionSlot(6, 0).bossIndex].bossType, "armoredTransporter", "boss order kept");
     });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 1 driving on the real player system (headless runtime, seed 1337).
+
+describe("player driving on the runtime (Phase 1)", () => {
+    /** Puts the player on the main street heading +z at `speed`, with traffic and the city's walls and props removed. */
+    function launch(game, speed) {
+        game.runtime.entities.traffic.length = 0;
+        Object.assign(game.world, { grid: null, buildings: [], obstacles: [] });
+        game.runtime.placePlayer(0, -24, 0);
+        Object.assign(game.state.player, { vx: 0, vz: speed, speed, speedMag: speed });
+    }
+
+    it("a handbrake curve reaches more than 15 deg slip (acceptance)", () =>
+        withGame((game) => {
+            const model = CAR_MODELS[game.state.playerModelIndex];
+            launch(game, model.maxSpeed * 0.9);
+            const input = createFakeInput({ throttle: false });
+            input.keys[" "] = true;
+            input.steer = 1;
+            let peak = 0;
+            for (let i = 0; i < 30; i += 1) {
+                game.step(1, input);
+                peak = Math.max(peak, Math.abs(game.state.player.slipAngle));
+            }
+            assert.ok((peak * 180) / Math.PI > 15, `peak slip ${((peak * 180) / Math.PI).toFixed(1)} deg`);
+            assert.equal(game.runtime.perfSnapshot().slipAngle, game.state.player.slipAngle, "F3 shows the live slip angle");
+        }));
+
+    /** Runs `driftSteps` of W + Space + full steer, then `neutralSteps` without input; returns the DRIFT popups and session starts. */
+    function driftThenNeutral(game, driftSteps, neutralSteps) {
+        const input = createFakeInput({ throttle: true, steer: 1 });
+        input.keys[" "] = true;
+        const popups = [];
+        let sessions = 0;
+        let last = game.state.popup;
+        for (let i = 0; i < driftSteps + neutralSteps; i += 1) {
+            const wasActive = game.state.player.driftActive;
+            if (i === driftSteps) {
+                input.keys.w = false;
+                input.keys[" "] = false;
+                input.steer = 0;
+            }
+            game.step(1, input);
+            if (!wasActive && game.state.player.driftActive) sessions += 1;
+            if (game.state.popup !== last) {
+                last = game.state.popup;
+                if (last?.text.startsWith("DRIFT!")) popups.push(last.text);
+            }
+        }
+        return { popups, sessions };
+    }
+
+    it("1.5 s drift plus 1 s neutral on the runtime: exactly one popup with the banked drift score (DRIVE-M1)", () =>
+        withGame((game) => {
+            const model = CAR_MODELS[game.state.playerModelIndex];
+            launch(game, model.maxSpeed * 0.9);
+            const scoreBefore = game.state.score;
+            const { popups, sessions } = driftThenNeutral(game, 90, 60);
+            assert.equal(sessions, 1, "one drift session");
+            const banked = game.state.stats.breakdown.drift;
+            assert.ok(banked > 0, "the drift scored without a running combo");
+            assert.ok(game.state.score - scoreBefore >= banked - 1e-6);
+            assert.equal(game.state.player.driftActive, false, "the session has ended");
+            assert.deepEqual(popups, [`DRIFT! +${Math.round(banked)}`], "one popup with the banked score");
+        }));
+
+    it("a short handbrake flick shows no drift popup and adds no combo hit (DRIVE-M1)", () =>
+        withGame((game) => {
+            const model = CAR_MODELS[game.state.playerModelIndex];
+            launch(game, model.maxSpeed * 0.9);
+            const chainBefore = game.state.combo.chain;
+            const { popups, sessions } = driftThenNeutral(game, 22, 90);
+            assert.equal(sessions, 1, "the flick does start a drift session");
+            assert.equal(game.state.player.driftActive, false, "the flick's session has ended");
+            assert.deepEqual(popups, [], "no popup for a flick");
+            assert.equal(game.state.combo.chain, chainBefore, "the flick does not extend the combo");
+        }));
+
+    it("no nitro in reverse gear or while backing up (DRIVE-M5)", () =>
+        withGame((game) => {
+            launch(game, 0);
+            game.state.player.nitro = 50;
+            const back = createFakeInput({ throttle: false });
+            back.keys.s = true;
+            back.keys.shift = true;
+            for (let i = 0; i < 90; i += 1) game.step(1, back);
+            assert.ok(game.state.player.speed < -2, "the car is reversing");
+            assert.equal(game.state.player.nitroActive, false, "no nitro while reversing");
+            assert.ok(game.state.player.nitro >= 50, "the tank is not burnt");
+            const model = CAR_MODELS[game.state.playerModelIndex];
+            assert.ok(game.state.player.speed >= -model.maxSpeed * CONFIG.player.reverseFactor - 1e-9, "the reverse cap ignores nitro");
+            const coastBack = createFakeInput({ throttle: false });
+            coastBack.keys.shift = true;
+            game.step(1, coastBack);
+            assert.equal(game.state.player.nitroActive, false, "rolling backwards does not light the nitro either");
+
+            launch(game, 10);
+            const boost = createFakeInput({ throttle: true });
+            boost.keys.shift = true;
+            game.step(1, boost);
+            assert.equal(game.state.player.nitroActive, true, "forward nitro still works");
+        }));
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 1 collision: walls, props, body separation and central damage.
+
+const { createBodyContact, createContact, nudgePlayer, pushOutBoxes, pushOutCar, resolveBodies, setCarCircles } = await import("../src/world/collision.js");
+const { BUILDING_PAD } = await import("../src/world.js");
+const { armorDamageFactor, effectiveHealthMultiplier } = await import("../src/economy.js");
+
+describe("walls, props and bodies (Phase 1 collision)", () => {
+    const deg = (degrees) => (degrees * Math.PI) / 180;
+    const near = (actual, expected, eps = 1e-9) => Math.abs(actual - expected) < eps;
+    // A facade whose face sits at x = 2.6, right of the x = 0 street.
+    const FACADE = { x: 3.6, z: 0, hw: 1, hd: 80, h: 10 };
+    const FACE_X = FACADE.x - FACADE.hw;
+    const CARS = CAR_MODELS.flatMap((model, index) => [0, 4].map((level) => ({ model, index, level, label: `${model.id} L${level}` })));
+
+    /** Swaps the city for a hand-built collision layout (no grid) and removes every NPC, pickup and hazard. */
+    function arena(game, { buildings = [], obstacles = [] } = {}) {
+        Object.assign(game.world, { grid: null, buildings, obstacles });
+        const { traffic, police, pickups, hazards } = game.runtime.entities;
+        for (const list of [traffic, police, pickups, hazards]) list.length = 0;
+    }
+
+    /** Selects a car and upgrade level, full health. */
+    function useCar(game, { index, level }) {
+        game.state.playerModelIndex = index;
+        game.state.upgrades = { engine: level, grip: level, nitro: level, armor: level };
+        game.state.player.health = 100;
+    }
+
+    /**
+     * Places the player at (x, z) heading `rotation` at `speed` along the heading and runs `steps` steps.
+     * Returns the final speed, the number of steps that took damage and whether a wall slide registered.
+     */
+    function run(game, { x, z, rotation, speed, steps, input = idle() }) {
+        game.runtime.placePlayer(x, z, rotation);
+        Object.assign(game.state.player, { vx: Math.sin(rotation) * speed, vz: Math.cos(rotation) * speed, speed, speedMag: speed, health: 100, regenCooldown: 99 });
+        let hits = 0;
+        let slid = false;
+        for (let i = 0; i < steps; i += 1) {
+            if (stepDamage(game, input) > 0) hits += 1;
+            slid = slid || game.state.wallSlide > 0;
+        }
+        return { speed: game.state.player.speedMag, hits, slid };
+    }
+
+    it("pushOutBoxes: zero penetration is no hit; real penetration gives normal and depth; a buried centre leaves by the nearest face (DRIVE-M3)", () => {
+        const flat = { buildings: [FACADE], obstacles: [] };
+        const out = createContact();
+        const touching = { x: FACE_X - 1.1, z: 0 };
+        assert.equal(pushOutBoxes(flat, touching, 1.1, out).hit, false, "a resting contact is not a hit");
+        assert.equal(touching.x, FACE_X - 1.1);
+
+        const into = { x: FACE_X - 0.9, z: 0 };
+        pushOutBoxes(flat, into, 1.1, out);
+        assert.ok(out.hit && !out.inside);
+        assert.ok(near(out.depth, 0.2) && near(out.nx, -1) && near(out.nz, 0), `normal ${out.nx},${out.nz} depth ${out.depth}`);
+        assert.ok(near(into.x, FACE_X - 1.1), "pushed to exactly the radius");
+
+        const buried = { x: FACE_X + 0.3, z: 0 };
+        pushOutBoxes(flat, buried, 1.1, out);
+        assert.ok(out.hit && out.inside, "centre inside the box");
+        assert.ok(near(buried.x, FACE_X - 1.1) && near(out.nx, -1), "leaves through the nearest face");
+    });
+
+    it("the player is two circles at +-0.25 L with radius 0.55 W; buildings are padded to the roof edge only (DRIVE-7)", () => {
+        assert.equal(BUILDING_PAD, 0.45);
+        const flat = { buildings: [FACADE], obstacles: [] };
+        for (const model of CAR_MODELS) {
+            const body = setCarCircles({ x: FACE_X - 0.5, z: 0, rotation: 0 }, model);
+            assert.ok(near(body.circleOffset, model.length * 0.25) && near(body.circleRadius, model.width * 0.55), model.id);
+            assert.ok(pushOutCar(flat, body, createContact()).hit);
+            const sideGap = FACE_X - (body.x + model.width / 2);
+            assert.ok(sideGap >= 0 && sideGap <= 0.15, `${model.id}: the side rests ${sideGap.toFixed(2)} m off the facade`);
+            // Nose first: only the front circle touches, the whole body moves back.
+            const nose = setCarCircles({ x: 0, z: -2, rotation: deg(90) }, model);
+            nose.x = FACE_X - body.circleOffset - body.circleRadius + 0.2;
+            pushOutCar(flat, nose, createContact());
+            assert.ok(near(nose.x + nose.circleOffset + nose.circleRadius, FACE_X, 1e-6), `${model.id}: nose ends on the facade`);
+        }
+    });
+
+    it("resolveBodies: split by mass, residual overlap < 0.05 m, dead centre separates", () => {
+        const out = createBodyContact();
+        for (const [massA, massB] of [[1, 1], [1, 1.9], [0.62, 1.65]]) {
+            const a = { x: 0, z: 0 };
+            const b = { x: 1.2, z: 0.5 };
+            resolveBodies(a, b, massA, massB, 3.2, out);
+            assert.ok(out.hit);
+            a.x += out.ax;
+            a.z += out.az;
+            b.x += out.bx;
+            b.z += out.bz;
+            assert.ok(3.2 - Math.hypot(b.x - a.x, b.z - a.z) < 0.05, "residual overlap under 5 cm");
+            assert.ok(near(Math.hypot(out.ax, out.az) * massA, Math.hypot(out.bx, out.bz) * massB, 1e-9), "the lighter body moves further");
+        }
+        const a = { x: 1, z: 1 };
+        const b = { x: 1, z: 1 };
+        resolveBodies(a, b, 1, 1, 3, out);
+        assert.ok(out.hit && near(Math.hypot(out.bx - out.ax, out.bz - out.az), 3), "dead centre separates along a fixed axis");
+        assert.equal(resolveBodies({ x: 0, z: 0 }, { x: 5, z: 0 }, 1, 1, 3, out).hit, false);
+        assert.equal(out.ax + out.bx, 0);
+    });
+
+    it("nudgePlayer pushes out of a facade without damage and drops the speed into it (DRIVE-M4)", () => {
+        const flat = { buildings: [FACADE], obstacles: [] };
+        const p = setCarCircles({ x: FACE_X - 1.3, z: 0, rotation: 0, vx: 4, vz: 10, speed: 10, speedMag: 0, health: 80 }, CAR_MODELS[0]);
+        assert.equal(nudgePlayer(flat, p, 1, 0), true);
+        assert.ok(near(p.x, FACE_X - p.circleRadius, 1e-6), "back on the facade");
+        assert.ok(p.vx <= 1e-9 && near(p.vz, 10), "only the part into the wall is dropped");
+        assert.equal(p.health, 80);
+    });
+
+    it("parallel scrape at 10 deg for 60 steps: at most 1 damage event, under 15 % speed loss (every car, L0/L4; DRIVE-4, DRIVE-8)", () =>
+        withGame((game) => {
+            for (const car of CARS) {
+                useCar(game, car);
+                const radius = car.model.width * 0.55;
+                const speed = car.model.maxSpeed * (1 + car.level * 0.12) * 0.8;
+                const start = { x: FACE_X - radius - 0.3 - car.model.length * 0.25 * Math.sin(deg(10)), z: -40, rotation: deg(10), speed, steps: 60 };
+                arena(game, { buildings: [FACADE] });
+                const scrape = run(game, start);
+                const heading = game.state.player.rotation;
+                arena(game);
+                const free = run(game, start);
+                assert.ok(scrape.slid, `${car.label}: the car reached the wall`);
+                assert.ok(scrape.hits <= 1, `${car.label}: ${scrape.hits} damage events`);
+                const loss = 1 - scrape.speed / free.speed;
+                assert.ok(loss < 0.15, `${car.label}: scrape cost ${(loss * 100).toFixed(1)} % speed`);
+                assert.ok(Math.abs(heading) < deg(5), `${car.label}: the nose turned toward the wall tangent (${((heading * 180) / Math.PI).toFixed(1)} deg)`);
+            }
+        }));
+
+    it("grazing a prop from the side costs under 20 % speed; it stays solid (every car, L0/L4; DRIVE-9)", () =>
+        withGame((game) => {
+            for (const car of CARS) {
+                useCar(game, car);
+                const radius = car.model.width * 0.55;
+                const tree = { x: radius + 1.8 - 0.15, z: -32, radius: 1.8, type: "tree" };
+                const speed = car.model.maxSpeed * (1 + car.level * 0.12) * 0.8;
+                const start = { x: 0, z: -40, rotation: 0, speed, steps: 60 };
+                arena(game, { obstacles: [tree] });
+                const graze = run(game, start);
+                const side = game.state.player.x;
+                arena(game);
+                const free = run(game, start);
+                assert.ok(side < -0.05, `${car.label}: the tree pushed the car aside`);
+                const loss = 1 - graze.speed / free.speed;
+                assert.ok(loss < 0.2, `${car.label}: the graze cost ${(loss * 100).toFixed(1)} % speed`);
+                assert.ok(graze.hits <= 1, `${car.label}: ${graze.hits} damage events`);
+            }
+        }));
+
+    it("zero penetration: a car resting against a wall keeps its speed (no headOnDamp; DRIVE-M3)", () =>
+        withGame((game) => {
+            arena(game, { buildings: [FACADE] });
+            const model = CAR_MODELS[game.state.playerModelIndex];
+            const result = run(game, { x: FACE_X - model.width * 0.55, z: -40, rotation: 0, speed: 15, steps: 1 });
+            assert.ok(result.speed > 14.9, `speed ${result.speed.toFixed(2)} (headOnDamp would leave about 6)`);
+            assert.equal(result.hits, 0);
+        }));
+
+    it("a head-on wall hit crashes once and counts as a crash; a gentle push does not (DRIVE-4)", () =>
+        withGame((game) => {
+            const wall = { x: 0, z: -20, hw: 10, hd: 1, h: 10 };
+            arena(game, { buildings: [wall] });
+            const model = CAR_MODELS[game.state.playerModelIndex];
+            const mass = model.mass ?? 1;
+            const startZ = wall.z - wall.hd - model.length * 0.25 - model.width * 0.55 - 0.5;
+            game.state.cleanEscape.crashes = 0;
+            const collisions = game.state.mission.collisionCount;
+            const crash = run(game, { x: 0, z: startZ, rotation: 0, speed: 15, steps: 40, input: createFakeInput({ throttle: true }) });
+            assert.equal(crash.hits, 1, "one crash while holding the throttle into the wall");
+            assert.equal(game.state.mission.collisionCount, collisions + 1);
+            assert.equal(game.state.cleanEscape.crashes, 1, "walls count for the clean escape like vehicles");
+            const loss = 100 - game.state.player.health;
+            const expected = (15 * 1.1) / (mass * 0.75 + 0.25);
+            assert.ok(loss > expected * 0.85 && loss < expected * 1.05, `damage ${loss.toFixed(1)} from the speed into the wall (about ${expected.toFixed(1)})`);
+
+            const gentle = run(game, { x: 0, z: startZ, rotation: 0, speed: 3, steps: 40 });
+            assert.equal(gentle.hits, 0, "3 m/s into the wall does not crash");
+            assert.equal(game.state.mission.collisionCount, collisions + 1);
+        }));
+
+    it("an overlapping cop and the player are apart after one step; so are traffic and the player (DRIVE-12, POL-1)", () =>
+        withGame((game) => {
+            game.runtime.setHeat(2);
+            game.step(1, idle());
+            const player = game.state.player;
+            const playerR = playerRadius(CAR_MODELS[game.state.playerModelIndex]);
+            const [cop, ...otherCops] = game.runtime.entities.police;
+            otherCops.forEach((agent) => Object.assign(agent, { x: -60, z: 60 }));
+            const [car, ...otherCars] = game.runtime.entities.traffic;
+            otherCars.forEach((other) => Object.assign(other, { x: 60, z: -60, lane: undefined }));
+            Object.assign(car, { x: -60, z: -60, lane: undefined, speed: 0, pushVx: 0, pushVz: 0 });
+
+            game.runtime.placePlayer(0, -24, 0);
+            Object.assign(cop, { x: 1, z: -24, speed: 0, cooldown: 0 });
+            const copDist = (cop.radius + playerR) * 0.91;
+            game.step(1, idle());
+            const copGap = Math.hypot(cop.x - player.x, cop.z - player.z);
+            assert.ok(copGap > copDist - 0.05, `cop ${copGap.toFixed(2)} m from the player, contact at ${copDist.toFixed(2)} m`);
+
+            // During the cooldown the bodies still do not overlap.
+            Object.assign(cop, { x: player.x + 1, z: player.z, speed: 0 });
+            game.step(1, idle());
+            const cooldownGap = Math.hypot(cop.x - player.x, cop.z - player.z);
+            assert.ok(cop.cooldown > 0 && cooldownGap > copDist - 0.05, `still separated inside the cooldown (${cooldownGap.toFixed(2)} m)`);
+
+            Object.assign(cop, { x: -60, z: -60 });
+            game.runtime.placePlayer(0, -24, 0);
+            Object.assign(car, { x: 0, z: -23, axis: "z", direction: 1, lane: 0, speed: 0, cooldown: 0 });
+            const carDist = (car.radius + playerR) * 0.91;
+            game.step(1, idle());
+            const carGap = Math.hypot(car.x - player.x, car.z - player.z);
+            assert.ok(carGap > carDist - 0.05, `traffic ${carGap.toFixed(2)} m from the player, contact at ${carDist.toFixed(2)} m`);
+        }));
+
+    it("same raw hit gives the same mitigated damage for every source; max armor gives at most 2.2x EHP (BAL-ARMOR-1)", () =>
+        withGame((game) => {
+            for (const armor of [0, 2, 4]) {
+                game.state.upgrades.armor = armor;
+                for (const source of ["crash", "hazard", "air", "generic"]) {
+                    game.state.player.health = 100;
+                    game.runtime.damagePlayer(10, source);
+                    assert.ok(near(100 - game.state.player.health, 10 * armorDamageFactor(armor)), `armor ${armor}, ${source}`);
+                }
+            }
+            assert.ok(near(armorDamageFactor(4), 0.68));
+            const ehp = effectiveHealthMultiplier(UPGRADES.armor.max);
+            assert.ok(ehp > 1.5 && ehp <= 2.2, `max armor EHP ${ehp.toFixed(2)}x`);
+        }));
+
+    it("armor is applied once: wall, cop and traffic hits at armor 4 take exactly 0.68x the armor-0 damage", async () => {
+        /** Health lost by the same scripted hit at the given armor level. */
+        const hitAt = (armor, setup) =>
+            withGame((game) => {
+                const hit = setup(game);
+                game.state.upgrades.armor = armor;
+                Object.assign(game.state.player, { health: 100, regenCooldown: 99 });
+                let lost = 0;
+                for (let i = 0; i < hit.steps; i += 1) lost += stepDamage(game, hit.input);
+                return lost;
+            });
+        const wallHit = (game) => {
+            const wall = { x: 0, z: -20, hw: 10, hd: 1, h: 10 };
+            arena(game, { buildings: [wall] });
+            game.runtime.placePlayer(0, -26, 0);
+            Object.assign(game.state.player, { vz: 15, speed: 15, speedMag: 15 });
+            return { steps: 20, input: idle() };
+        };
+        const copHit = (game) => {
+            game.runtime.setHeat(2);
+            game.step(1, idle());
+            const [cop, ...rest] = game.runtime.entities.police;
+            rest.forEach((agent) => Object.assign(agent, { x: -60, z: 60 }));
+            game.runtime.entities.traffic.length = 0;
+            game.runtime.placePlayer(0, -24, 0);
+            const playerR = playerRadius(CAR_MODELS[game.state.playerModelIndex]);
+            Object.assign(cop, { x: 0, z: -24 - (cop.radius + playerR) * 0.91 + 0.2, rotation: 0, speed: 12, cooldown: 0 });
+            return { steps: 1, input: idle() };
+        };
+        const trafficHit = (game) => {
+            game.runtime.entities.police.length = 0;
+            const [car, ...rest] = game.runtime.entities.traffic;
+            rest.forEach((other) => Object.assign(other, { x: -60, z: 60, lane: undefined }));
+            game.runtime.placePlayer(0, -24, 0);
+            Object.assign(game.state.player, { vz: 14, speed: 14, speedMag: 14 });
+            const playerR = playerRadius(CAR_MODELS[game.state.playerModelIndex]);
+            Object.assign(car, { x: 0, z: -24 + (car.radius + playerR) * 0.91 - 0.2, axis: "z", direction: -1, lane: 0, speed: 6, pushVx: 0, pushVz: 0, cooldown: 0 });
+            return { steps: 1, input: idle() };
+        };
+        for (const [label, setup] of [["wall", wallHit], ["cop", copHit], ["traffic", trafficHit]]) {
+            const bare = await hitAt(0, setup);
+            const armored = await hitAt(4, setup);
+            assert.ok(bare > 2, `${label}: the scripted hit deals damage (${bare.toFixed(2)})`);
+            assert.ok(near(armored / bare, armorDamageFactor(4), 1e-6), `${label}: ratio ${(armored / bare).toFixed(4)}`);
+        }
+    });
+
+    it("a car pinned nose-first against a facade steers away with W plus full lock", () =>
+        withGame((game) => {
+            arena(game, { buildings: [FACADE] });
+            for (const { model, index } of CARS.filter((car) => car.level === 0)) {
+                for (const steer of [1, -1]) {
+                    useCar(game, { index, level: 0 });
+                    const noseGap = model.length * 0.25 + model.width * 0.55;
+                    game.runtime.placePlayer(FACE_X - noseGap, 0, deg(90));
+                    Object.assign(game.state.player, { vx: 0, vz: 0, speed: 0, speedMag: 0, yawRate: 0 });
+                    const input = createFakeInput({ throttle: true, steer });
+                    for (let i = 0; i < 180; i += 1) game.step(1, input);
+                    const player = game.state.player;
+                    const turned = Math.abs(wrapAngle(player.rotation - deg(90)));
+                    assert.ok(turned > 0.5, `${model.id} steer ${steer}: turned ${turned.toFixed(2)} rad`);
+                    assert.ok(FACE_X - player.x > 3, `${model.id} steer ${steer}: centre ${(FACE_X - player.x).toFixed(2)} m from the wall`);
+                }
+            }
+        }));
+
+    it("a weaving headless drive of 900 steps at seed 1337 survives its wall contacts and keeps moving (acceptance)", () =>
+        withGame((game) => {
+            const player = game.state.player;
+            let distance = 0;
+            let slowRun = 0;
+            let longestSlow = 0;
+            for (let i = 0; i < 900; i += 1) {
+                const { x, z } = player;
+                game.step(1);
+                if (i >= 300) distance += Math.hypot(player.x - x, player.z - z);
+                // The weave holds full throttle the whole time, so standing still means stuck.
+                slowRun = player.speedMag < 1 ? slowRun + 1 : 0;
+                longestSlow = Math.max(longestSlow, slowRun);
+            }
+            assert.equal(game.state.screen, "playing", "the run is still going");
+            assert.equal(game.state.player.lastChanceUsed, false, "no last chance needed");
+            assert.ok(game.state.player.health > 0);
+            assert.ok(distance > 60, `drove ${distance.toFixed(0)} m in steps 300-900`);
+            assert.ok(longestSlow / 60 < 2.5, `stuck below 1 m/s for ${(longestSlow / 60).toFixed(2)} s`);
+        }));
 });

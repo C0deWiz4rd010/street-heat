@@ -33,6 +33,13 @@ export function createInitialState() {
             nitro: 18,
             drift: 0,
             driftSessionScore: 0,
+            driftActive: false,
+            gripBlend: 0,
+            yawRate: 0,
+            slipAngle: 0,
+            analogSteer: 0,
+            // Walls and props crash at most once per 0.35 s (DRIVE-4).
+            wallHitCooldown: 0,
             inShortcut: false,
             lastChanceUsed: false,
             regenCooldown: 0,

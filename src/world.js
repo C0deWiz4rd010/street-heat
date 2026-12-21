@@ -5,8 +5,15 @@ import { clamp } from "./util/math.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { createMaterial } from "./vehicles.js";
 import { mulberry32 } from "./core/rng.js";
+import { buildGrid, buildingsNear, obstaclesNear } from "./world/collision.js";
+
+// The spatial grid lives with the collision code (pure, testable); re-exported for existing callers.
+export { buildGrid, buildingsNear, obstaclesNear } from "./world/collision.js";
 
 const WORLD_SEED = 0x57ee7;
+// Collision boxes reach the roof edge the top-down camera sees (the roof overhangs 0.45 m), not 0.8 m beyond the
+// walls (DRIVE-7).
+export const BUILDING_PAD = 0.45;
 const NEON_COLORS = [[1.7, 0.18, 0.95], [0.15, 1.3, 1.7], [0.95, 0.35, 1.8]];
 const LAMP_TINTS = { downtown: "#ff7ad9", industrial: "#ff9a3c", park: "#ffd9a0", harbor: "#7fc4ff" };
 
@@ -337,48 +344,6 @@ export function createWorld(scene, sharedMaterials) {
     return { buildings, obstacles, objects, pointsOfInterest: POIS, districts: DISTRICTS, shortcutZones, scannerZones, grid, updateVisuals };
 }
 
-// Uniform grid: each item is registered in every cell its (margin-expanded) box touches,
-// so a lookup at (x, z) only needs the single cell containing that point.
-const GRID_CELL = 8;
-const GRID_OFFSET = 24;
-const GRID_STRIDE = 64;
-const EMPTY_CELL = [];
-
-function gridKey(x, z) {
-    return (Math.floor(x / GRID_CELL) + GRID_OFFSET) * GRID_STRIDE + Math.floor(z / GRID_CELL) + GRID_OFFSET;
-}
-
-export function buildGrid(items, margin) {
-    const cells = new Map();
-    for (const item of items) {
-        const hw = item.hw ?? item.radius ?? 0;
-        const hd = item.hd ?? item.radius ?? 0;
-        const minX = Math.floor((item.x - hw - margin) / GRID_CELL);
-        const maxX = Math.floor((item.x + hw + margin) / GRID_CELL);
-        const minZ = Math.floor((item.z - hd - margin) / GRID_CELL);
-        const maxZ = Math.floor((item.z + hd + margin) / GRID_CELL);
-        for (let cx = minX; cx <= maxX; cx += 1) {
-            for (let cz = minZ; cz <= maxZ; cz += 1) {
-                const key = (cx + GRID_OFFSET) * GRID_STRIDE + cz + GRID_OFFSET;
-                const bucket = cells.get(key);
-                if (bucket) bucket.push(item);
-                else cells.set(key, [item]);
-            }
-        }
-    }
-    return cells;
-}
-
-export function buildingsNear(world, x, z) {
-    if (!world.grid) return world.buildings; // still generating the world
-    return world.grid.buildings.get(gridKey(x, z)) ?? EMPTY_CELL;
-}
-
-export function obstaclesNear(world, x, z) {
-    if (!world.grid) return world.obstacles;
-    return world.grid.obstacles.get(gridKey(x, z)) ?? EMPTY_CELL;
-}
-
 export function insideBuilding(world, x, z, radius) {
     for (const building of buildingsNear(world, x, z)) {
         const closestX = clamp(x, building.x - building.hw, building.x + building.hw);
@@ -506,7 +471,7 @@ function decorateDowntownBlock(scene, objects, buildings, obstacles, materials, 
         });
         scene.add(tower);
         objects.push(tower);
-        buildings.push({ x, z, hw: width / 2 + 0.8, hd: depth / 2 + 0.8, h: height });
+        buildings.push({ x, z, hw: width / 2 + BUILDING_PAD, hd: depth / 2 + BUILDING_PAD, h: height });
     }
 
     const median = new THREE.Mesh(
@@ -573,7 +538,7 @@ function decorateIndustrialBlock(scene, objects, buildings, obstacles, materials
         });
         scene.add(warehouse);
         objects.push(warehouse);
-        buildings.push({ x, z, hw: width / 2 + 0.8, hd: depth / 2 + 0.8, h: height });
+        buildings.push({ x, z, hw: width / 2 + BUILDING_PAD, hd: depth / 2 + BUILDING_PAD, h: height });
         const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, width, 8), createMaterial("#b8692f", { roughness: 0.5, metalness: 0.5 }));
         pipe.rotation.z = Math.PI / 2;
         pipe.position.set(x, 2.4, z + depth / 2 + 0.28);
@@ -721,7 +686,7 @@ function decorateHarborBlock(scene, objects, buildings, obstacles, materials, bx
     });
     scene.add(warehouse);
     objects.push(warehouse);
-    buildings.push({ x: warehouseX, z: warehouseZ, hw: warehouseWidth / 2 + 0.8, hd: warehouseDepth / 2 + 0.8, h: warehouseHeight });
+    buildings.push({ x: warehouseX, z: warehouseZ, hw: warehouseWidth / 2 + BUILDING_PAD, hd: warehouseDepth / 2 + BUILDING_PAD, h: warehouseHeight });
 
     const stacks = 2 + Math.floor(random() * 3);
     for (let index = 0; index < stacks; index += 1) {

@@ -1,9 +1,19 @@
 import { CAR_MODELS, CONFIG, UPGRADES } from "./config.js";
 
-/** Hit points and nitro capacity grow 18 per upgrade level. One formula for the game and the HUD. */
+/** Nitro capacity grows 18 per upgrade level. One formula for the game and the HUD. */
 export const UPGRADE_CAPACITY_STEP = 18;
-export const maxHealth = (upgrades) => CONFIG.player.maxHealth + (upgrades?.armor ?? 0) * UPGRADE_CAPACITY_STEP;
+/**
+ * Armor works in one place (player.damage, BAL-ARMOR-1): each level takes 8 % off every hit and adds 12 HP.
+ * Together that caps max armor at about 2.2x the effective HP of a stock car (148 HP / 0.68).
+ */
+export const ARMOR_HEALTH_STEP = 12;
+export const ARMOR_MITIGATION_PER_LEVEL = 0.08;
+export const maxHealth = (upgrades) => CONFIG.player.maxHealth + (upgrades?.armor ?? 0) * ARMOR_HEALTH_STEP;
 export const nitroCapacity = (upgrades) => CONFIG.player.nitroMax + (upgrades?.nitro ?? 0) * UPGRADE_CAPACITY_STEP;
+/** Share of a raw hit that gets through the armor (1 at level 0, 0.68 at level 4). */
+export const armorDamageFactor = (armorLevel) => 1 - (armorLevel ?? 0) * ARMOR_MITIGATION_PER_LEVEL;
+/** Effective HP relative to a stock car: max health over the damage share, divided by the base health. */
+export const effectiveHealthMultiplier = (armorLevel) => maxHealth({ armor: armorLevel }) / armorDamageFactor(armorLevel) / CONFIG.player.maxHealth;
 
 // Balancing assumptions for a "typical" run. The formulas mirror completeMission(), the pickup table
 // and the district cash multiplier, so changing a reward in the game shows up here.

@@ -20,6 +20,7 @@ import { createEffects, disposeObject, markShared } from "./effects.js";
 import { LOOK_GROUPS, isUnlocked, resolveLook } from "./data/looks.js";
 import { applyLook, applyTuning, createCar, createMaterial, replaceCarModel, setHeadlightBeamLevel, updateCarVisuals } from "./vehicles.js";
 import { buildingsNear, insideBuilding, obstaclesNear, snapStreet } from "./world.js";
+import { nudgePlayer } from "./world/collision.js";
 import { profiler } from "./core/profiler.js";
 import { currentSeed } from "./core/rng.js";
 
@@ -74,6 +75,12 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         state.player.nitro = 24;
         state.player.drift = 0;
         state.player.driftSessionScore = 0;
+        state.player.driftActive = false;
+        state.player.gripBlend = 0;
+        state.player.yawRate = 0;
+        state.player.slipAngle = 0;
+        state.player.wallHitCooldown = 0;
+        state.player.analogSteer = 0;
         state.player.inShortcut = false;
         state.player.lastChanceUsed = false;
         state.player.regenCooldown = 0;
@@ -342,6 +349,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         player.vz = 0;
         player.speed = 0;
         player.speedMag = 0;
+        player.yawRate = 0;
+        player.slipAngle = 0;
+        player.wallHitCooldown = 0;
         playerCar.position.set(x, playerCar.position.y, z);
         playerCar.rotation.y = rotation;
     }
@@ -595,9 +605,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         const nz = distance > 0.001 ? dz / distance : -Math.cos(player.rotation);
         const overlap = hazard.radius + radius - distance + 0.05;
         if (overlap <= 0) return;
-        player.x += nx * overlap;
-        player.z += nz * overlap;
         cancelNormalVelocity(player, nx, nz);
+        // Through nudgePlayer, so the shove cannot park the car inside a facade (DRIVE-M4).
+        nudgePlayer(world, player, nx * overlap, nz * overlap);
         player.speed = Math.sin(player.rotation) * player.vx + Math.cos(player.rotation) * player.vz;
         player.speedMag = Math.sqrt(player.vx * player.vx + player.vz * player.vz);
     }
@@ -1330,8 +1340,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     }
 
     function updateCombo(dt) {
-        if (tickCombo(state.combo, dt)) return;
-        if (state.combo.timer <= 0) state.combo.driftBank = 0;
+        // Only an expiring combo drops unbanked drift points. Clearing the bank on every step without a
+        // combo meant a drift could never fill it, so drifting alone never scored (and never showed its popup).
+        if (tickCombo(state.combo, dt) && !state.player.driftActive) state.combo.driftBank = 0;
     }
 
     function getMaxHealth() {
@@ -2094,6 +2105,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         placePlayer,
         setHeat,
         setWeather,
+        damagePlayer: playerSystem.damage,
         perfSnapshot,
         entityCounts,
         entities: { traffic, police, pickups, roadblocks, hazards, eventPickups },

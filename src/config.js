@@ -101,30 +101,54 @@ export const POLICE_UNITS = {
     motorcycle: { turnRate: 3.2, mass: 0.62, damageFactor: 0.7, wallSpeedFactor: 0.62, hitSpeedFactor: 0.12, chaseSpeed: 13.5, chaseSpeedPerHeat: 1.35, nightBonus: 0.8, idleSpeed: 9.5 },
 };
 
+// Single-axle car model (physics/vehicle.js). Accelerations in m/s^2, rates in 1/s.
 export const VEHICLE_PHYSICS = {
     engineSpeedPerLevel: 0.12,
     accelPerLevel: 0.13,
-    turnPerGripLevel: 0.075,
-    brakeBase: 9.5,
+    // Footbrake: (brakeBase + brakePerLevel * grip level) * brakeFactor * weather grip.
+    brakeBase: 15,
     brakePerLevel: 2.2,
+    // Handbrake drag: handbrakeShare * brakeBase * brakeFactor * weather * surface grip, on top of the
+    // throttle (only handbrakeThrottleShare of it while W is held). Its real job is breaking the rear loose.
+    handbrakeShare: 0.55,
+    handbrakeThrottleShare: 0.35,
+    // Locked rear wheels: share of the engine drive that still reaches the road while the handbrake is pulled.
+    handbrakeDriveShare: 0.25,
     coastBase: 2.4,
-    coastPerLevel: 0.4,
-    handbrakeBase: 16,
-    handbrakePerLevel: 2.4,
     reverseAccelShare: 0.45,
-    gripBase: 0.76,
-    gripPerLevel: 0.038,
-    driftGripBase: 0.18,
-    driftGripPerLevel: 0.055,
-    lateralDecayRate: 60,
+    // Above the cap (nitro ends, grass, leaving a shortcut) the car loses this share of the cap per second.
+    overspeedDecelShare: 0.2,
+    // Tyre force limit: tyreMu * tyreAccel * weather * surface * rear factor; the grip upgrade adds tyreMuPerLevel.
+    tyreMu: 0.9,
+    tyreAccel: 30,
+    tyreMuPerLevel: 0.04,
+    // Rear grip while drifting (divided by the car's driftSlip); a running slide holds driftHoldGrip of the loss.
+    driftRearGrip: 0.35,
+    driftHoldGrip: 0.9,
     gripBlendTime: 0.075,
-    powerDriftSlip: 3.5,
-    powerDriftBuild: 2.8,
-    handbrakeDriftBuild: 4.5,
+    // Outside a drift the yaw is capped at this share of what the tyres can hold: slight understeer, no slide.
+    yawGripMargin: 0.95,
+    // Rear stability: how fast the nose turns back toward the direction of travel (per radian of slip).
+    yawAlign: 12,
+    driftYawBoost: 1.55,
+    // Low speed: steering fades in up to fullSteerSpeed; the turn circle is never tighter than this many car lengths.
+    fullSteerSpeed: 4,
+    minTurnRadiusLengths: 0.6,
+    // With the throttle held, steering sees at least this speed (m/s, times throttle), so a car pinned
+    // nose-first against a wall can still turn away from it.
+    pinnedSteerSpeed: 2,
+    // A drift is a real slide: slip angle above driftSlipAngle (rad) at more than driftMinSpeed forward.
+    driftSlipAngle: 0.17,
+    driftMinSpeed: 6,
+    driftBuild: 4,
     driftDecay: 2.8,
     trailBrakeTurn: 0.35,
-    trailBrakeRearGrip: 0.06,
+    trailBrakeRearGrip: 0.25,
     throttleDriftSlip: 0.2,
+    // Collision spin: kicks add to player.yawRate, which decays with yawDamp.
+    yawDamp: 4,
+    collisionYawKick: 0.09,
+    pitYawKick: 3.2,
     maxSubstep: 0.5,
 };
 

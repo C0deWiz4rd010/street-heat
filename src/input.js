@@ -19,6 +19,17 @@ export function rampSteer(current, target, dt) {
     return Math.max(-1, Math.min(1, current + target * rate * dt));
 }
 
+// Radial dead centre of the touch stick (the pad has its own in gamepad.js).
+export const TOUCH_DEADZONE = 0.1;
+
+/** Radial deadzone for a stick vector of length <= 1: zero inside `zone`, rescaled so the rim still gives 1. */
+export function stickDeadzone(x, y, zone = TOUCH_DEADZONE) {
+    const length = Math.hypot(x, y);
+    if (length <= zone) return { x: 0, y: 0 };
+    const scale = Math.min(1, (length - zone) / (1 - zone)) / length;
+    return { x: x * scale, y: y * scale };
+}
+
 /**
  * Input layer. Everything (keyboard, touch stick, gamepad) ends up as:
  *   keys / consume(key)   logical keys for buttons and one-shot actions
@@ -118,8 +129,9 @@ export function createInput({
                 dx /= length;
                 dy /= length;
             }
-            touch.x = dx;
-            touch.y = dy;
+            const live = stickDeadzone(dx, dy);
+            touch.x = live.x;
+            touch.y = live.y;
             knob.style.transform = `translate(${dx * radius * 0.55}px, ${dy * radius * 0.55}px)`;
         };
         const release = (event) => {

@@ -7,7 +7,8 @@ Stand nach Phase 8 des Verbesserungsplans. Alles ist Vanilla-JavaScript (ES Modu
 ```
 main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio und Menüs
  ├─ render.js      EffectComposer (Bloom, Grading, Speed-Lines), Himmel, Env-Map, Schatten-Follow, Qualitätsstufen
- ├─ world.js       Karte (seeded), Instancing, Räumliches Gitter, Wasser, Tag/Nacht-Visuals der Welt
+ ├─ world.js       Karte (seeded), Instancing, Wasser, Tag/Nacht-Visuals der Welt
+ │   └─ world/collision.js  Räumliches Gitter, Push-out aus Gebäuden, Props am Auto, Körpertrennung, nudgePlayer
  ├─ systems.js     Spiellogik in einer Closure: createGameRuntime(...)
  │   ├─ systems/camera.js   Folgekamera, Heat-Zoom, Shake
  │   ├─ systems/traffic.js  Verkehr: Spawning je Bezirk, Achsenfahrt, Trennung, Beinahe-Treffer
@@ -32,11 +33,12 @@ Diese Module kennen weder DOM noch Three.js und laufen in `npm test` headless:
 
 | Modul | Inhalt |
 | --- | --- |
-| `physics/vehicle.js` | Motor, Lenkung (mit Radstand-Faktor), Grip, Drift-Übergang, Wandreaktion, Untergründe, Hitbox aus der Form (`vehicleRadius`, `playerRadius`) |
+| `physics/vehicle.js` | `stepVehicle` (Einachs-Modell: Lenkung, dann die unveränderte Geschwindigkeit auf die neuen Achsen projizieren, Motor/Bremsen, gesättigte Reifenkraft, `slipAngle`), Drift-Zustand und Drift-Session, Gierrate aus Stößen, Wandreaktion, Untergründe, Hitbox aus der Form (`vehicleRadius`, `playerRadius`) |
+| `world/collision.js` | Räumliches Gitter (`buildGrid`, `buildingsNear`, `obstaclesNear`, von `world.js` re-exportiert). `pushOutBoxes(world, pos, r, out)` schreibt `{hit, nx, nz, depth, inside}` und zählt nur echtes Eindringen (`d² < r² − 1e-6`). `pushOutCar` prüft das Auto als zwei Kreise (±0,25·Länge, Radius 0,55·Breite, `setCarCircles`), `propContact` findet den ersten Prop an diesen Kreisen. `resolveBodies(a, b, massA, massB, minDist, out)` rechnet die Trennung nach Masse aus (Anteile `ax/az`, `bx/bz`), `nudgePlayer(world, p, dx, dz)` verschiebt den Spieler und schiebt ihn sofort ohne Schaden aus Fassaden |
 | `ai/police.js` | Straßengraph, A\*, Sichtlinie, Wegpunkte |
 | `data/missions.js` | deklarative Missionen, Boss-Aufträge, Modifier, `resolveMission` |
 | `scoring.js` | Combo-Multiplikator und -Timer, Heat-Abklingen |
-| `economy.js` | Kapazitäten (Karosserie, Nitro), Cash pro Run, Preistabelle |
+| `economy.js` | Kapazitäten (Karosserie +12 HP je Rüstungsstufe, Nitro +18), Rüstung (`armorDamageFactor`: −8 % Schaden je Stufe, max. ≈ 2,2× effektive HP), Cash pro Run, Preistabelle |
 | `progression.js` | Ruf-Stufen, Graffiti-Tag-Verteilung, Auto-Freischaltung über Ruf (`carRequirement`) |
 | `save.js` | Format-Version (4), Migration (`paint` wird zu `look`), Laden mit Prüfung |
 | `engineTones.js` | Motorstimmen (Wellenformen, Obertöne, Filterresonanz) pro Auto, von `audio.js` beim Autowechsel gesetzt |
@@ -67,6 +69,8 @@ Regeln an den Nahtstellen (Phase 0):
 - **E-Taste an POIs:** `missionSystem.interact(input)` läuft im Physikschritt vor `updatePoiEffects`. Eine abgabebereite Mission am POI bekommt E zuerst; `poiClaimedByMission(poi)` hält Garage und Safehouse dann still. Safehouse: kein Effekt während einer Verfolgung, sonst Heat −1 alle 4,5 s; E besticht für $120 (Sperre 1,8 s) und startet den Gratis-Takt neu, statt mit ihm zu stapeln.
 - **Hotkeys:** G und die Zifferntasten wirken in Menü und Garage, im Run nur innerhalb des Garagen-Rings (`state.atGarage`, `garageKeysAllowed()`); sonst meldet die Statuszeile den Grund. P schaltet nur die Run-Pause um (`state.running && state.screen === "playing"`), Menüs, Garage und Game Over behalten ihr eigenes `paused`. `openGarage()` nimmt das Game-Over-Overlay herunter.
 - **Verborgener Tab:** `visibilitychange` ruft `setHidden()`: Profil speichern, laufenden Run pausieren (bleibt nach dem Zurückkehren pausiert), `audio.setSuspended(hidden)`. Mit `keepRunningHidden` (main.js setzt es bei `?audiotest` und `?bench`) wird nur gespeichert, damit Pane-Skripte im verborgenen Pane weiterlaufen.
+- **Kollision (Phase 1):** Wände und Props schaden nur mit der Geschwindigkeit *in* die Fläche (> 4 m/s) und höchstens alle 0,35 s (`player.wallHitCooldown`); Schaden `= v_n·1,1/(Masse·0,75+0,25)`. Beim Streifen dreht die Nase mit 10/s zur Wandtangente, das Substepping läuft weiter, Wandreibung ist proportional zur Normalgeschwindigkeit. Nicht zerstörbare Props verhalten sich wie Wände; nur ein Prop, der bricht, bremst (anteilig zum frontalen Anteil). Spieler↔Verkehr und Spieler↔Polizei trennen sich in jedem Schritt über `resolveBodies`, der Cooldown begrenzt nur Impuls, Schaden und Effekte. Jede Positionskorrektur von außen (Verkehr, Polizei, Gefahren) läuft über `nudgePlayer`.
+- **Schaden:** `player.damage(amount, source)` ist die einzige Stelle für Rüstung (`armorDamageFactor`), `mission.collisionCount` (crash/hazard) und `cleanEscape.crashes` (crash). Aufrufer übergeben den rohen Treffer.
 - **Verkehr:** Jedes Auto hat `lane`; ein sanfter Zug hält es dort, nach Mauerkontakt springt es zurück. Gegenverkehr in der eigenen Spur wird weder getrennt noch zum Bremsen herangezogen; Autos in derselben Spur und Querverkehr an Kreuzungen lösen weiter das Vorausschau-Bremsen aus.
 - **Spieler-Effekte:** Nitro-Flammen hängen in `playerCar.userData.fx`, einer Gruppe mit `userData.persistent = true`. `replaceCarModel` (Reset, Autowechsel) lässt sie hängen und gibt sie nicht frei; Geometrie und Material sind geteilt (`markShared`).
 

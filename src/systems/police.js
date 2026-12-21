@@ -3,9 +3,10 @@ import { hasLineOfSight, nearestNode, nextWaypoint } from "../ai/police.js";
 import { clamp, distanceSq, turnToward, wrapAngle } from "../util/math.js";
 import { stepHeatDecay } from "../scoring.js";
 import { policeModelFor } from "../data/vehicles.js";
-import { vehicleRadius } from "../physics/vehicle.js";
+import { addCollisionSpin, addPitSpin, vehicleRadius } from "../physics/vehicle.js";
 import { createCar } from "../vehicles.js";
 import { obstacleAt, pushOutBuildings, snapStreet } from "../world.js";
+import { createBodyContact, nudgePlayer, resolveBodies } from "../world/collision.js";
 
 /** Police: roles, street-graph pursuit, line of sight, spawning and leaving, collisions with the player. */
 export function createPoliceSystem({
@@ -33,6 +34,8 @@ export function createPoliceSystem({
     scene,
     isScannerActive,
 }) {
+    const bodyContact = createBodyContact();
+
     function assignPoliceRoles() {
         // Re-assigned every ~2 s so cops don't dogpile; rebuilt fresh so removed cops leave no entries.
         const assignments = {};
@@ -321,19 +324,24 @@ export function createPoliceSystem({
                 }
             }
 
-            if (distanceSq(state.player.x, state.player.z, agent.x, agent.z) < ((agent.radius + (state.player.radius ?? CONFIG.player.radius)) * 0.91) ** 2 && agent.cooldown <= 0) {
+            // Player <-> cop: the bodies separate every step (DRIVE-12, POL-1); the cooldown only gates the
+            // impulse, damage and effects. The normal points from the cop toward the player.
+            const playerModel = CAR_MODELS[state.playerModelIndex];
+            const playerMass = playerModel.mass ?? 1.0;
+            const contactDist = (agent.radius + (state.player.radius ?? CONFIG.player.radius)) * 0.91;
+            const contact = resolveBodies(agent, state.player, unit.mass, playerMass, contactDist, bodyContact);
+            if (contact.hit) {
+                agent.x += contact.ax;
+                agent.z += contact.az;
+                agent.mesh.position.set(agent.x, 0.37, agent.z);
+                nudgePlayer(world, state.player, contact.bx, contact.bz);
+            }
+            if (contact.hit && agent.cooldown <= 0) {
                 agent.cooldown = 0.9;
-                const playerModel = CAR_MODELS[state.playerModelIndex];
-                const playerMass = playerModel.mass ?? 1.0;
                 const playerSpeedMag = state.player.speedMag ?? Math.abs(state.player.speed);
                 const agentMass = unit.mass;
-
-                // Collision normal
-                const cdx = state.player.x - agent.x;
-                const cdz = state.player.z - agent.z;
-                const cdist = Math.sqrt(cdx * cdx + cdz * cdz) || 0.01;
-                const cnx = cdx / cdist;
-                const cnz = cdz / cdist;
+                const cnx = contact.nx;
+                const cnz = contact.nz;
 
                 // Police velocity in world space
                 const policeVx = Math.sin(agent.rotation) * agent.speed;
@@ -351,25 +359,24 @@ export function createPoliceSystem({
                     const playerFwdX = Math.sin(state.player.rotation);
                     const playerFwdZ = Math.cos(state.player.rotation);
                     const cross = playerFwdX * cnz - playerFwdZ * cnx;
-                    state.player.rotation += cross * impulse * 0.020 / playerMass;
+                    addCollisionSpin(state.player, cross, impulse, playerMass, 1.1);
 
                     // PIT manoeuvre: a rear-quarter hit at speed spins the player out.
                     if (role === "pit" && agent.speed > 6 && playerSpeedMag > 6) {
-                        state.player.rotation += (agent.pitSide ?? 1) * 0.6;
+                        addPitSpin(state.player, agent.pitSide ?? 1);
                         spawnPopup("PIT-Manöver!", "bounty");
                     }
                 }
 
                 const impactSpeed = Math.abs(relVn);
                 const typeFactor = unit.damageFactor;
-                const armorLevel = state.upgrades.armor ?? 0;
-                const crashDamage = impactSpeed * typeFactor * (agentMass / playerMass) * 0.5 / (1 + armorLevel * 0.18);
+                // Raw hit; armor is applied once, in player.damage (BAL-ARMOR-1).
+                const crashDamage = impactSpeed * typeFactor * (agentMass / playerMass) * 0.5;
                 if (crashDamage > 0.5) {
                     damagePlayer(crashDamage, "crash");
                     crashFx(impactSpeed / 14, { x: agent.x, z: agent.z });
                     state.cameraShake = Math.min(0.9, impactSpeed * 0.05);
                     spawnParticle((state.player.x + agent.x) * 0.5, (state.player.z + agent.z) * 0.5, "#ff5a4c", 20);
-                    state.cleanEscape && (state.cleanEscape.crashes = (state.cleanEscape.crashes ?? 0) + 1);
                 }
 
                 state.player.speed = Math.sin(state.player.rotation) * state.player.vx + Math.cos(state.player.rotation) * state.player.vz;

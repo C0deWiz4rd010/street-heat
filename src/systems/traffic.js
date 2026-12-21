@@ -1,9 +1,10 @@
 import { CAR_MODELS, CONFIG, DISTRICTS } from "../config.js";
 import { distanceSq, wrapAngle, axisVelocity, axisYaw } from "../util/math.js";
 import { pickCivilian } from "../data/vehicles.js";
-import { vehicleRadius } from "../physics/vehicle.js";
+import { addCollisionSpin, vehicleRadius } from "../physics/vehicle.js";
 import { createCar } from "../vehicles.js";
 import { pushOutBuildings } from "../world.js";
+import { createBodyContact, nudgePlayer, resolveBodies } from "../world/collision.js";
 
 // Lane centre distance from the street centre line (about a quarter of the 5.4 m street).
 export const TRAFFIC_LANE_OFFSET = 1.35;
@@ -75,6 +76,47 @@ export function createTrafficSystem({
                 }
             }
         }
+    }
+
+    const bodyContact = createBodyContact();
+
+    /** Momentum exchange of a player <-> traffic hit (normal nx/nz from the car toward the player), with damage. */
+    function bumpPlayer(car, nx, nz, axisVx, axisVz, trafficMass, playerMass) {
+        const player = state.player;
+        // Full traffic velocity (axis + push)
+        const tvx = axisVx + car.pushVx;
+        const tvz = axisVz + car.pushVz;
+        // Relative velocity along normal
+        const relVn = (player.vx - tvx) * nx + (player.vz - tvz) * nz;
+        if (relVn >= 0) return;
+
+        const restitution = 0.32;
+        const impulse = (-(1 + restitution) * relVn) / (1 / playerMass + 1 / trafficMass);
+        player.vx += (impulse / playerMass) * nx;
+        player.vz += (impulse / playerMass) * nz;
+
+        // Side hits spin the player through the yaw rate (T-bones can spin the car).
+        const cross = Math.sin(player.rotation) * nz - Math.cos(player.rotation) * nx;
+        addCollisionSpin(player, cross, impulse, playerMass);
+
+        // Apply impulse to traffic car as push velocity
+        car.pushVx -= (impulse / trafficMass) * nx;
+        car.pushVz -= (impulse / trafficMass) * nz;
+        car.speed *= 0.72;
+
+        // Damage proportional to closing speed; player.damage counts the crash (BUG-COLLISION-DOUBLE).
+        const impactSpeed = Math.abs(relVn);
+        if (impactSpeed > 2.5) {
+            const sideHit = Math.abs(cross) > 0.7 ? 1.35 : 1;
+            damagePlayer(impactSpeed * 0.48 * (trafficMass / playerMass) * sideHit, "crash");
+            crashFx(impactSpeed / 14, { x: car.x, z: car.z });
+            state.cameraShake = Math.min(0.85, impactSpeed * 0.045);
+            spawnParticle((player.x + car.x) * 0.5, (player.z + car.z) * 0.5, "#ffb14c", 18);
+            registerTrafficCrash();
+        }
+
+        player.speed = Math.sin(player.rotation) * player.vx + Math.cos(player.rotation) * player.vz;
+        player.speedMag = Math.hypot(player.vx, player.vz);
     }
 
     function update(dt) {
@@ -174,70 +216,19 @@ export function createTrafficSystem({
                 }
             }
 
-            // Player ↔ Traffic: impulse-based momentum exchange
-            if (distToPlayer < hitDist && car.cooldown <= 0) {
+            // Player <-> traffic: bodies separate every step (DRIVE-12); the cooldown only gates the impulse,
+            // damage and effects. The normal points from the traffic car toward the player.
+            const trafficMass = car.model?.mass ?? 1.0;
+            const contact = resolveBodies(car, state.player, trafficMass, playerMass, hitDist, bodyContact);
+            if (contact.hit && car.cooldown <= 0) {
                 car.cooldown = 0.75;
-                const trafficMass = car.model?.mass ?? 1.0;
-
-                // Collision normal pointing from traffic toward player
-                const dx = state.player.x - car.x;
-                const dz = state.player.z - car.z;
-                const dist = Math.sqrt(dx * dx + dz * dz) || 0.01;
-                const nx = dx / dist;
-                const nz = dz / dist;
-
-                // Full traffic velocity (axis + push)
-                const tvx = axisVx + car.pushVx;
-                const tvz = axisVz + car.pushVz;
-
-                // Relative velocity along normal
-                const relVn = (state.player.vx - tvx) * nx + (state.player.vz - tvz) * nz;
-
-                if (relVn < 0) {
-                    const restitution = 0.32;
-                    const impulse = -(1 + restitution) * relVn / (1 / playerMass + 1 / trafficMass);
-
-                    // Apply impulse to player
-                    state.player.vx += (impulse / playerMass) * nx;
-                    state.player.vz += (impulse / playerMass) * nz;
-
-                    // Phase 3.2: side-collision induces small yaw-kick so T-bones can spin the player
-                    const playerFwdX = Math.sin(state.player.rotation);
-                    const playerFwdZ = Math.cos(state.player.rotation);
-                    const cross = playerFwdX * nz - playerFwdZ * nx;
-                    state.player.rotation += cross * impulse * 0.018 / playerMass;
-
-                    // Apply impulse to traffic car as push velocity
-                    car.pushVx -= (impulse / trafficMass) * nx;
-                    car.pushVz -= (impulse / trafficMass) * nz;
-                    car.speed *= 0.72;
-
-                    // Separation push
-                    const overlap = hitDist - distToPlayer;
-                    const totalMass = playerMass + trafficMass;
-                    state.player.x += nx * overlap * (trafficMass / totalMass);
-                    state.player.z += nz * overlap * (trafficMass / totalMass);
-                    car.x -= nx * overlap * (playerMass / totalMass);
-                    car.z -= nz * overlap * (playerMass / totalMass);
-
-                    // Damage proportional to closing speed
-                    const impactSpeed = Math.abs(relVn);
-                    if (impactSpeed > 2.5) {
-                        // Phase 3.2: T-bone bonus damage on side hit
-                        const sideHit = Math.abs(cross) > 0.7 ? 1.35 : 1;
-                        const dmg = impactSpeed * 0.48 * (trafficMass / playerMass) * sideHit;
-                        damagePlayer(dmg, "crash");
-                        crashFx(impactSpeed / 14, { x: car.x, z: car.z });
-                        state.cameraShake = Math.min(0.85, impactSpeed * 0.045);
-                        spawnParticle((state.player.x + car.x) * 0.5, (state.player.z + car.z) * 0.5, "#ffb14c", 18);
-                        registerTrafficCrash();
-                        state.cleanEscape && (state.cleanEscape.crashes = (state.cleanEscape.crashes ?? 0) + 1);
-                        state.mission && (state.mission.collisionCount = (state.mission.collisionCount ?? 0) + 1);
-                    }
-
-                    state.player.speed = Math.sin(state.player.rotation) * state.player.vx + Math.cos(state.player.rotation) * state.player.vz;
-                    state.player.speedMag = Math.sqrt(state.player.vx ** 2 + state.player.vz ** 2);
-                }
+                bumpPlayer(car, contact.nx, contact.nz, axisVx, axisVz, trafficMass, playerMass);
+            }
+            if (contact.hit) {
+                car.x += contact.ax;
+                car.z += contact.az;
+                car.mesh.position.set(car.x, 0.35, car.z);
+                nudgePlayer(world, state.player, contact.bx, contact.bz);
             }
         }
 

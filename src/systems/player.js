@@ -1,10 +1,67 @@
 import { CAR_MODELS, CONFIG, DISTRICTS, VEHICLE_PHYSICS, WEATHER_MODES } from "../config.js";
-import { applyEngine, applyGrip, applySteering, cancelNormalVelocity, deriveSpec, glancingWallImpact, headOnDamp, applyOffroadPerk, damageLevel, playerRadius, surfaceAt, updateDrift } from "../physics/vehicle.js";
+import { cancelNormalVelocity, deriveSpec, glancingWallImpact, headOnDamp, applyOffroadPerk, damageLevel, playerRadius, stepVehicle, surfaceAt, trackDriftSession } from "../physics/vehicle.js";
 import { resolveLook } from "../data/looks.js";
-import { clamp } from "../util/math.js";
-import { obstacleAt, pushOutBuildings } from "../world.js";
+import { armorDamageFactor } from "../economy.js";
+import { clamp, lerp, wrapAngle } from "../util/math.js";
+import { createContact, propContact, pushOutCar, setCarCircles } from "../world/collision.js";
 import { replaceCarModel } from "../vehicles.js";
 import { showGameOver } from "../ui.js";
+
+const NO_STICK = { x: 0, y: 0 };
+// Drift points per banked score payout.
+const DRIFT_BANK_STEP = 12;
+// Drift gain per radian of slip beyond driftSlipAngle, capped at DRIFT_ANGLE_MAX_SCALE (DRIVE-3):
+// a shallow slide earns little, about 30 deg of slip earns the full rate.
+const DRIFT_ANGLE_GAIN = 6;
+const DRIFT_ANGLE_MAX_SCALE = 2.5;
+// Counter-steering a slide multiplies the gain (more at grip tier 3+).
+const DRIFT_COUNTER_MULT = 1.25;
+const DRIFT_COUNTER_TIER_BONUS = 0.25;
+// A drift session shows its "DRIFT! +N" popup only from this much banked score (DRIVE-M1), so flicks stay quiet.
+const DRIFT_POPUP_MIN = 25;
+// Analog steering (DRIVE-13): response curve exponent, top-speed scale and smoothing rate (1/s).
+const ANALOG_STEER_CURVE = 1.6;
+const ANALOG_STEER_AT_SPEED = 0.65;
+const ANALOG_STEER_RATE = 18;
+// Walls and props (DRIVE-4, DRIVE-8, DRIVE-9): only more than WALL_HIT_MIN_SPEED (m/s) into the surface crashes,
+// at most once per WALL_HIT_COOLDOWN (s); damage = inward speed * scale / (mass * 0.75 + 0.25).
+const WALL_HIT_MIN_SPEED = 4;
+const WALL_HIT_COOLDOWN = 0.35;
+const WALL_DAMAGE_SCALE = 1.1;
+const PROP_DAMAGE_SCALE = 0.55;
+// A slide with less than this share of the speed into the wall turns the nose toward the tangent at WALL_ALIGN_RATE/s.
+const WALL_GLANCE_SHARE = 0.5;
+const WALL_ALIGN_RATE = 10;
+// Crash effects: crashFx strength = inward speed / sound, plus a spark burst.
+const WALL_FX = { sound: 22, color: "#ff6a4f", particles: 16 };
+const PROP_FX = { sound: 26, color: "#ffc64d", particles: 18 };
+
+/**
+ * Stick/touch steering: |s|^1.6 response, scaled down to 65 % at top speed, smoothed at 18/s.
+ * `stickX` is the raw axis (negative = left); returns the steer value (positive = left).
+ */
+export function smoothAnalogSteer(current, stickX, speedRatio, dt) {
+    const s = -stickX;
+    const shaped = Math.sign(s) * Math.pow(Math.abs(s), ANALOG_STEER_CURVE) * lerp(1, ANALOG_STEER_AT_SPEED, clamp(speedRatio, 0, 1));
+    return current + (shaped - current) * (1 - Math.exp(-ANALOG_STEER_RATE * dt));
+}
+
+/** Drift gain factor for the slip angle (rad): proportional to the angle beyond driftSlipAngle, 0 at or below it. */
+export function driftAngleScale(slipAngle) {
+    const excess = Math.abs(slipAngle) - VEHICLE_PHYSICS.driftSlipAngle;
+    return excess > 0 ? Math.min(DRIFT_ANGLE_MAX_SCALE, excess * DRIFT_ANGLE_GAIN) : 0;
+}
+
+/**
+ * Counter-steer multiplier. Steering positive turns the nose positive, which leaves the velocity on the
+ * negative lateral side; catching the slide means steering toward the side the car slides to, so
+ * sign(turn) === sign(lat) is counter-steer.
+ */
+export function driftCounterMult(turnInput, latSpeed, tierGripBonus = 0) {
+    const slideDir = Math.sign(latSpeed);
+    const counterSteer = slideDir !== 0 && Math.sign(turnInput) === slideDir;
+    return counterSteer ? DRIFT_COUNTER_MULT + tierGripBonus * DRIFT_COUNTER_TIER_BONUS : 1;
+}
 
 /** The player's car: controls to physics, collisions, nitro, drift scoring, damage and game over, provoke, car switching. */
 export function createPlayerSystem({
@@ -29,18 +86,25 @@ export function createPlayerSystem({
     effects,
     sharedMaterials,
 }) {
+    // Scratch objects reused every step (no per-step allocation).
+    const controls = { forward: false, reverse: false, handbrake: false, turn: 0, throttleAmount: 0, brakeAmount: 0 };
+    const stepOut = { fwd: 0, lat: 0, fwdX: 0, fwdZ: 1, latX: 1, latZ: 0, sliding: false };
+    const wallContact = createContact();
+    const propHit = { obstacle: null, cx: 0, cz: 0, radius: 0 };
+
     function update(dt, input) {
         const model = CAR_MODELS[state.playerModelIndex];
         const player = state.player;
         // The contact radius follows the car's footprint (a Needle is tighter than a Mule).
-        const radius = playerRadius(model);
-        player.radius = radius;
+        // NPC contacts use the round radius; walls and props see the two-circle footprint (DRIVE-7).
+        player.radius = playerRadius(model);
+        setCarCircles(player, model);
+        player.wallHitCooldown = Math.max(0, (player.wallHitCooldown ?? 0) - dt);
         const district = state.district ?? DISTRICTS[0];
         const inShortcut = district.id === "park" && isInsideShortcutZone(player.x, player.z);
         const surface = applyOffroadPerk(surfaceAt(player.x, player.z, district.id, inShortcut), model);
         const gripLevel = state.upgrades.grip;
         const nitroLevel = state.upgrades.nitro;
-        const armorLevel = state.upgrades.armor;
         const weatherGrip = WEATHER_MODES[state.weather.mode]?.grip ?? 1;
         const mass = model.mass ?? 1.0;
         const spec = deriveSpec(model, {
@@ -55,94 +119,72 @@ export function createPlayerSystem({
         player.surface = surface.id;
         const nitroMax = getNitroMax();
         const keys = input.keys;
-        const stick = input.analog ?? { x: 0, y: 0 };
+        const stick = input.analog ?? NO_STICK;
         // Keys are all-or-nothing; stick and triggers give partial gas and brake.
         const forwardAmount = keys.w || keys.arrowup ? 1 : clamp(-stick.y, 0, 1);
         const reverseAmount = keys.s || keys.arrowdown ? 1 : clamp(stick.y, 0, 1);
         const forward = forwardAmount > 0.12 ? 1 : 0;
         const reverse = reverseAmount > 0.12 ? 1 : 0;
-        const left = keys.a || keys.arrowleft ? 1 : 0;
-        const right = keys.d || keys.arrowright ? 1 : 0;
         const handbrake = Boolean(keys[" "]);
-        // Stick/pad steer proportionally; the keyboard ramps (input.steer) instead of snapping to full lock.
-        const turnInput = Math.abs(stick.x) > 0.12 ? clamp(-stick.x, -1, 1) : (input.steer ?? left - right);
+        // Stick/pad steer through a response curve; the keyboard ramps (input.steer). The stronger one wins.
+        const speedRatio = Math.min(1, Math.abs(player.speed ?? 0) / Math.max(0.1, maxSpeed));
+        player.analogSteer = smoothAnalogSteer(player.analogSteer ?? 0, stick.x ?? 0, speedRatio, dt);
+        const keyboardSteer = input.steer ?? 0;
+        const turnInput = Math.abs(player.analogSteer) > Math.abs(keyboardSteer) ? player.analogSteer : keyboardSteer;
         state.lastTurnInput = turnInput;
-        const ctl = { forward: forward === 1, reverse: reverse === 1, handbrake, turn: turnInput, throttleAmount: forwardAmount, brakeAmount: reverseAmount };
+        const ctl = controls;
+        ctl.forward = forward === 1;
+        ctl.reverse = reverse === 1;
+        ctl.handbrake = handbrake;
+        ctl.turn = turnInput;
+        ctl.throttleAmount = forwardAmount;
+        ctl.brakeAmount = reverseAmount;
         player.throttle = ctl.forward ? forwardAmount : ctl.reverse ? 0.3 : 0;
 
-        // Forward/lateral axes from current rotation
-        const fwdX = Math.sin(player.rotation);
-        const fwdZ = Math.cos(player.rotation);
-        const latX = Math.cos(player.rotation);
-        const latZ = -Math.sin(player.rotation);
-
-        // Project current velocity onto axes
-        const vx = player.vx ?? 0;
-        const vz = player.vz ?? 0;
-        let fwdSpeed = vx * fwdX + vz * fwdZ;
-        let latSpeed = vx * latX + vz * latZ;
-
-        const nitro = Boolean(keys.shift && player.nitro > 0 && Math.abs(fwdSpeed) > 2);
+        // Nitro only pushes forward: not in reverse gear and not while backing up (DRIVE-M5).
+        const fwdNow = (player.vx ?? 0) * Math.sin(player.rotation) + (player.vz ?? 0) * Math.cos(player.rotation);
+        const nitro = Boolean(keys.shift && player.nitro > 0 && fwdNow > 2 && !ctl.reverse);
         player.nitroActive = nitro;
-        player.braking = (reverse && fwdSpeed > 0.5) || handbrake;
+        player.braking = (reverse && fwdNow > 0.5) || handbrake;
         const nitroBonusSpeed = nitro ? CONFIG.player.nitroBonus + nitroLevel * 2.4 + maxSpeed * spec.tierEngineNitroBoost : 0;
         const boostedMax = maxSpeed + nitroBonusSpeed;
 
+        // Steering, projection of the unchanged velocity onto the new heading, engine, tyre grip (DRIVE-1).
+        const body = stepVehicle(player, ctl, spec, boostedMax, dt, stepOut);
+        const fwdSpeed = body.fwd;
+        const latSpeed = body.lat;
+        const newFwdX = body.fwdX;
+        const newFwdZ = body.fwdZ;
+        const newLatX = body.latX;
+        const newLatZ = body.latZ;
+
         if (nitro) {
             player.nitro = Math.max(0, player.nitro - (dt * CONFIG.player.nitroBurn) / (model.perks?.nitroTime ?? 1));
-            spawnParticle(player.x - fwdX * 2, player.z - fwdZ * 2, resolveLook(state.look, state.unlocks).flame.color, 2);
+            spawnParticle(player.x - newFwdX * 2, player.z - newFwdZ * 2, resolveLook(state.look, state.unlocks).flame.color, 2);
         } else {
             const districtNitro = district.nitroRegenBonus ?? 0;
             const shortcutNitro = inShortcut ? 0.95 : 0;
             player.nitro = Math.min(nitroMax, player.nitro + dt * (CONFIG.player.nitroRegen + nitroLevel * 0.9 + districtNitro + shortcutNitro));
         }
 
-        const speedRatioFwd = Math.min(1, Math.abs(fwdSpeed) / Math.max(0.1, boostedMax));
-        fwdSpeed = applyEngine(fwdSpeed, ctl, spec, boostedMax, dt);
-        player.speed = fwdSpeed;
-        const { isDrifting, wasDrifting } = updateDrift(player, fwdSpeed, latSpeed, ctl, spec, speedRatioFwd, dt);
-        applySteering(player, fwdSpeed, ctl, spec, boostedMax, dt);
-
-        // Recalculate axes after rotation change
-        const newFwdX = Math.sin(player.rotation);
-        const newFwdZ = Math.cos(player.rotation);
-        const newLatX = Math.cos(player.rotation);
-        const newLatZ = -Math.sin(player.rotation);
-        latSpeed = applyGrip(latSpeed, player, ctl, spec, dt);
-
-        // Reconstruct world-space velocity
-        player.vx = newFwdX * fwdSpeed + newLatX * latSpeed;
-        player.vz = newFwdZ * fwdSpeed + newLatZ * latSpeed;
-        player.speed = fwdSpeed;
-        player.speedMag = Math.sqrt(player.vx * player.vx + player.vz * player.vz);
-
-        // Phase 2.4: drift scoring scales with drift-angle, counter-steer bonus
-        const prevDriftSession = player.driftSessionScore ?? 0;
-        if (player.drift > 0.1) {
-            const driftAngle = Math.abs(Math.atan2(latSpeed, Math.max(0.5, Math.abs(fwdSpeed))));
-            const angleScale = 1 + Math.min(1.5, driftAngle * 1.8); // up to 2.5x at sharp angle
-            // Counter-steer: turning opposite to slide direction
-            const slideDir = Math.sign(latSpeed);
-            const counterSteer = slideDir !== 0 && Math.sign(turnInput) === -slideDir;
-            const counterMult = counterSteer ? 1.25 + spec.tierGripBonus * 0.25 : 1;
-            const driftGain = Math.abs(fwdSpeed) * dt * (0.8 + gripLevel * 0.08) * angleScale * counterMult;
+        // Drift scoring: only a real slide counts (slip above the drift angle at speed), proportional to the angle beyond it.
+        const driftAngle = Math.abs(player.slipAngle);
+        if (player.drift > 0.1 && driftAngle > VEHICLE_PHYSICS.driftSlipAngle && Math.abs(fwdSpeed) > VEHICLE_PHYSICS.driftMinSpeed) {
+            const scale = driftAngleScale(driftAngle) * driftCounterMult(turnInput, latSpeed, spec.tierGripBonus);
+            const driftGain = Math.abs(fwdSpeed) * dt * (0.8 + gripLevel * 0.08) * scale;
             state.combo.driftBank += driftGain;
             state.combo.driftScore += driftGain * 10;
             state.stats.driftScore += driftGain * 10;
-            player.driftSessionScore = (player.driftSessionScore ?? 0) + driftGain * 10;
-            if (state.combo.driftBank >= 12) {
-                state.combo.driftBank = 0;
-                addScore(18 + gripLevel * 5, false, "drift");
-            }
+            if (state.combo.driftBank >= DRIFT_BANK_STEP) bankDrift(DRIFT_BANK_STEP, gripLevel);
         }
 
-        // Drift-end popup
-        if (wasDrifting && player.drift < 0.1 && prevDriftSession > 80) {
-            const earned = Math.round(prevDriftSession);
-            spawnPopup(`DRIFT! +${earned}`, "drift");
-            player.driftSessionScore = 0;
-        }
-        if (!wasDrifting && player.drift < 0.05) player.driftSessionScore = 0;
+        // Drift session (hysteresis 0.5 / 0.1): the popup shows the score really banked (DRIVE-M1).
+        // A session that already banked a full step banks its leftover first; a short flick keeps its leftover in
+        // the bank (no extra combo hit) and shows no popup below DRIFT_POPUP_MIN.
+        const sessionEnding = player.driftActive && player.drift < 0.1;
+        if (sessionEnding && player.driftSessionScore > 0 && state.combo.driftBank > 0) bankDrift(state.combo.driftBank, gripLevel);
+        const banked = trackDriftSession(player);
+        if (banked >= DRIFT_POPUP_MIN) spawnPopup(`DRIFT! +${Math.round(banked)}`, "drift");
 
         // Drift smoke from rear wheels
         if (player.drift > 0.55 && Math.random() < dt * 8) {
@@ -152,101 +194,8 @@ export function createPlayerSystem({
             spawnDriftSmoke(rearX - newLatX * 0.85, rearZ - newLatZ * 0.85);
         }
 
-        // Position update: sub-stepped so a fast car cannot tunnel through a building.
-        const half = CONFIG.map.size / 2;
-        const travel = Math.hypot(player.vx, player.vz) * dt;
-        const substeps = Math.max(1, Math.ceil(travel / VEHICLE_PHYSICS.maxSubstep));
-        const next = { x: player.x, z: player.z };
-        let preX = next.x;
-        let preZ = next.z;
-        let hitBuilding = false;
-        let edgeX = 0;
-        let edgeZ = 0;
-        for (let step = 0; step < substeps && !hitBuilding; step += 1) {
-            next.x += (player.vx * dt) / substeps;
-            next.z += (player.vz * dt) / substeps;
-            if (next.x < -half || next.x > half) {
-                edgeX = next.x < 0 ? 1 : -1;
-                next.x = clamp(next.x, -half, half);
-            }
-            if (next.z < -half || next.z > half) {
-                edgeZ = next.z < 0 ? 1 : -1;
-                next.z = clamp(next.z, -half, half);
-            }
-            // Save pre-pushout position to derive the collision normal for wall sliding
-            preX = next.x;
-            preZ = next.z;
-            hitBuilding = pushOutBuildings(world, next, radius);
-        }
-        // The map edge removes only the velocity component pointing out of the map.
-        if (edgeX) cancelNormalVelocity(player, edgeX, 0);
-        if (edgeZ) cancelNormalVelocity(player, 0, edgeZ);
-        if (edgeX || edgeZ) {
-            player.speed = newFwdX * player.vx + newFwdZ * player.vz;
-            player.speedMag = Math.sqrt(player.vx * player.vx + player.vz * player.vz);
-        }
+        moveAndCollide(player, mass, boostedMax, dt);
 
-        const hitObstacle = obstacleAt(world, next.x, next.z, radius);
-        let destroyedReaction = null;
-        if (hitObstacle) {
-            const dx = next.x - hitObstacle.x;
-            const dz = next.z - hitObstacle.z;
-            const distance = Math.sqrt(dx * dx + dz * dz);
-            // Push out by the actual overlap along the contact normal (fallback: straight back).
-            const overlap = hitObstacle.radius + radius - distance + 0.05;
-            const pushX = distance > 0.001 ? dx / distance : -newFwdX;
-            const pushZ = distance > 0.001 ? dz / distance : -newFwdZ;
-            next.x += pushX * overlap;
-            next.z += pushZ * overlap;
-            const impactMag = player.speedMag;
-            if (hitObstacle.destructible && impactMag > (hitObstacle.minImpact ?? 6)) {
-                destroyedReaction = destroyObstacle(hitObstacle, impactMag);
-            }
-        }
-
-        if (hitBuilding) {
-            const impactMag = player.speedMag;
-            // Derive surface normal from pushout displacement
-            const dispX = next.x - preX;
-            const dispZ = next.z - preZ;
-            const dispLen = Math.sqrt(dispX * dispX + dispZ * dispZ);
-            const speedRatioWall = Math.min(1, impactMag / Math.max(0.1, boostedMax));
-            if (dispLen > 0.001) {
-                const slide = glancingWallImpact(player, dispX / dispLen, dispZ / dispLen, impactMag, speedRatioWall, mass, dt);
-                state.wallSlide = Math.max(state.wallSlide ?? 0, slide);
-            } else {
-                headOnDamp(player, mass);
-            }
-            player.speed = newFwdX * player.vx + newFwdZ * player.vz;
-            player.speedMag = Math.sqrt(player.vx * player.vx + player.vz * player.vz);
-            // Phase 3.1: less aggressive shake — only on real impact
-            if (impactMag > 8) {
-                damage(impactMag * 0.7 / (mass * 0.75 + 0.25 + armorLevel * 0.18), "crash");
-                crashFx(impactMag / 22, { x: next.x, z: next.z });
-                state.cameraShake = Math.min(1, impactMag * 0.045);
-                spawnParticle(next.x, next.z, "#ff6a4f", 16);
-            }
-        }
-
-        if (hitObstacle) {
-            const impactMag = player.speedMag;
-            const obstacleDamping = destroyedReaction?.speedDamping ?? hitObstacle?.speedDamping ?? 0.34;
-            const dampFactor = Math.min(obstacleDamping + mass * 0.14, 0.72);
-            player.vx *= dampFactor;
-            player.vz *= dampFactor;
-            player.speed = newFwdX * player.vx + newFwdZ * player.vz;
-            player.speedMag = Math.sqrt(player.vx * player.vx + player.vz * player.vz);
-            if (impactMag > 5) {
-                const obstacleDamageScale = destroyedReaction?.hitDamageScale ?? hitObstacle?.hitDamageScale ?? 0.55;
-                damage(impactMag * obstacleDamageScale / (mass * 0.75 + 0.25), "crash");
-                crashFx(impactMag / 26, { x: next.x, z: next.z });
-                state.cameraShake = Math.min(1, Math.max(impactMag * 0.04, destroyedReaction?.shake ?? hitObstacle?.shake ?? 0));
-                spawnParticle(next.x, next.z, destroyedReaction?.color ?? hitObstacle?.color ?? "#ffc64d", destroyedReaction?.particleCount ?? 18);
-            }
-        }
-
-        player.x = next.x;
-        player.z = next.z;
         const nextShortcut = getDistrictAt(player.x, player.z).id === "park" && isInsideShortcutZone(player.x, player.z);
         if (nextShortcut && !player.inShortcut) state.mission.shortcutEntries += 1;
         player.inShortcut = nextShortcut;
@@ -254,6 +203,125 @@ export function createPlayerSystem({
         playerCar.rotation.y = player.rotation;
 
         if (player.drift > 0.2) addSkidMark();
+    }
+
+    /**
+     * Moves the car by its velocity, sub-stepped so it cannot tunnel, and resolves the map edge, buildings and
+     * props. After a wall contact the remaining substeps continue with the slid velocity (DRIVE-8).
+     */
+    function moveAndCollide(player, mass, boostedMax, dt) {
+        const half = CONFIG.map.size / 2;
+        const travel = Math.hypot(player.vx, player.vz) * dt;
+        const substeps = Math.max(1, Math.ceil(travel / VEHICLE_PHYSICS.maxSubstep));
+        // Each substep moves and aligns for its own share of the frame (the wall align stays at 10/s).
+        const subDt = dt / substeps;
+        for (let step = 0; step < substeps; step += 1) {
+            player.x += player.vx * subDt;
+            player.z += player.vz * subDt;
+            // The map edge removes only the velocity component pointing out of the map.
+            if (player.x < -half || player.x > half) {
+                cancelNormalVelocity(player, player.x < 0 ? 1 : -1, 0);
+                player.x = clamp(player.x, -half, half);
+            }
+            if (player.z < -half || player.z > half) {
+                cancelNormalVelocity(player, 0, player.z < 0 ? 1 : -1);
+                player.z = clamp(player.z, -half, half);
+            }
+            if (pushOutCar(world, player, wallContact).hit) wallImpact(player, wallContact, mass, boostedMax, subDt);
+        }
+        if (propContact(world, player, propHit)) propImpact(player, propHit, mass, boostedMax, dt);
+        player.speed = Math.sin(player.rotation) * player.vx + Math.cos(player.rotation) * player.vz;
+        player.speedMag = Math.hypot(player.vx, player.vz);
+    }
+
+    /**
+     * Wall contact (already pushed out): the velocity into the wall is projected away (headOnDamp only when the
+     * car's centre was inside the box), a glancing slide turns the nose toward the wall tangent (DRIVE-8), and
+     * only the speed INTO the wall can crash (DRIVE-4, DRIVE-M3).
+     */
+    function wallImpact(player, contact, mass, boostedMax, dt) {
+        const speed = Math.hypot(player.vx, player.vz);
+        const velDotN = player.vx * contact.nx + player.vz * contact.nz;
+        if (contact.inside) {
+            headOnDamp(player, mass);
+        } else {
+            const slide = glancingWallImpact(player, contact.nx, contact.nz, speed, Math.min(1, speed / Math.max(0.1, boostedMax)), mass);
+            state.wallSlide = Math.max(state.wallSlide ?? 0, slide);
+            alignToWall(player, velDotN, speed, dt);
+        }
+        const inward = contact.inside ? speed : -velDotN;
+        crashImpact(player, inward, WALL_DAMAGE_SCALE, mass, WALL_FX);
+    }
+
+    /** A glancing slide (less than half the speed into the wall) turns the heading toward the travel direction at 10/s. */
+    function alignToWall(player, velDotN, speed, dt) {
+        if (velDotN >= 0 || -velDotN >= speed * WALL_GLANCE_SHARE) return;
+        const fwd = Math.sin(player.rotation) * player.vx + Math.cos(player.rotation) * player.vz;
+        if (fwd <= 0) return;
+        const tangentYaw = Math.atan2(player.vx, player.vz);
+        player.rotation += wrapAngle(tangentYaw - player.rotation) * Math.min(1, WALL_ALIGN_RATE * dt);
+    }
+
+    /**
+     * Prop contact (DRIVE-9): a prop that breaks only damps the speed by the share that hit it head-on; any other
+     * prop acts like a wall (push-out, glancing impact), followed by another building push-out.
+     */
+    function propImpact(player, hit, mass, boostedMax, dt) {
+        const obstacle = hit.obstacle;
+        const dx = hit.cx - obstacle.x;
+        const dz = hit.cz - obstacle.z;
+        const distance = Math.hypot(dx, dz);
+        const nx = distance > 0.001 ? dx / distance : -Math.sin(player.rotation);
+        const nz = distance > 0.001 ? dz / distance : -Math.cos(player.rotation);
+        const speed = Math.hypot(player.vx, player.vz);
+        const velDotN = player.vx * nx + player.vz * nz;
+        const inward = Math.max(0, -velDotN);
+        const broken = obstacle.destructible && speed > (obstacle.minImpact ?? 6) ? destroyObstacle(obstacle, speed) : null;
+        if (broken) {
+            const glancing = Math.min(1, inward / Math.max(0.1, speed));
+            const damping = Math.min(broken.speedDamping + mass * 0.14, 0.72);
+            const factor = 1 - (1 - damping) * glancing;
+            player.vx *= factor;
+            player.vz *= factor;
+            state.cameraShake = Math.max(state.cameraShake, Math.min(1, broken.shake ?? 0));
+            crashImpact(player, inward, broken.hitDamageScale ?? PROP_DAMAGE_SCALE, mass, propFx(broken));
+            return;
+        }
+        const overlap = obstacle.radius + hit.radius - distance;
+        player.x += nx * overlap;
+        player.z += nz * overlap;
+        const slide = glancingWallImpact(player, nx, nz, speed, Math.min(1, speed / Math.max(0.1, boostedMax)), mass);
+        state.wallSlide = Math.max(state.wallSlide ?? 0, slide);
+        crashImpact(player, inward, obstacle.hitDamageScale ?? PROP_DAMAGE_SCALE, mass, propFx(obstacle));
+        // The prop may have pushed the car into a facade.
+        if (pushOutCar(world, player, wallContact).hit) wallImpact(player, wallContact, mass, boostedMax, dt);
+    }
+
+    function propFx(source) {
+        PROP_FX.color = source.color ?? "#ffc64d";
+        PROP_FX.particles = source.particleCount ?? 18;
+        return PROP_FX;
+    }
+
+    /**
+     * Crash from a wall or prop: damage, crash sound, shake and sparks only above WALL_HIT_MIN_SPEED into the
+     * surface and at most once per WALL_HIT_COOLDOWN (DRIVE-4). Damage comes from the normal speed only.
+     */
+    function crashImpact(player, inward, damageScale, mass, fx) {
+        if (inward <= WALL_HIT_MIN_SPEED || player.wallHitCooldown > 0) return false;
+        player.wallHitCooldown = WALL_HIT_COOLDOWN;
+        damage((inward * damageScale) / (mass * 0.75 + 0.25), "crash");
+        crashFx(inward / fx.sound, { x: player.x, z: player.z });
+        state.cameraShake = Math.max(state.cameraShake, Math.min(1, inward * 0.05));
+        spawnParticle(player.x, player.z, fx.color, fx.particles);
+        return true;
+    }
+
+    /** Turns `bank` drift points into score (18 + 5 per grip level per 12 points) and adds it to the session. */
+    function bankDrift(bank, gripLevel) {
+        state.combo.driftBank = Math.max(0, state.combo.driftBank - bank);
+        const gained = addScore(((18 + gripLevel * 5) * bank) / DRIFT_BANK_STEP, false, "drift") ?? 0;
+        if (state.player.driftActive) state.player.driftSessionScore = (state.player.driftSessionScore ?? 0) + gained;
     }
 
     /** Damaged cars show it: dark smoke from the hood below half health, sparks from the undercarriage below a quarter. */
@@ -291,8 +359,10 @@ export function createPlayerSystem({
 
     function damage(amount, source = "generic") {
         if (!state.running) return;
+        // The one place that counts crashes and applies armor (BAL-ARMOR-1, BUG-COLLISION-DOUBLE).
         if (source === "crash" || source === "hazard") state.mission.collisionCount += 1;
-        const mitigated = amount * (1 - state.upgrades.armor * 0.075);
+        if (source === "crash" && state.cleanEscape) state.cleanEscape.crashes = (state.cleanEscape.crashes ?? 0) + 1;
+        const mitigated = amount * armorDamageFactor(state.upgrades.armor);
         state.player.health -= mitigated;
         state.player.regenCooldown = 6.5;
         state.cameraShake = Math.max(state.cameraShake, mitigated * 0.02);
