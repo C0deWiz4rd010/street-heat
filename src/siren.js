@@ -84,8 +84,15 @@ export function createSiren(context, destination) {
             const closeness = Math.min(1, Math.max(0, distance / 100));
             tone.frequency.setTargetAtTime(3600 - closeness * 2500, at(), 0.3);
         },
-        setDoppler(cents) {
-            osc.detune.setTargetAtTime(Math.max(-150, Math.min(150, cents)), at(), 0.12);
+        /** `immediate` jumps straight to the new detune (a different cop became the nearest, AUD-3). */
+        setDoppler(cents, immediate = false) {
+            const value = Math.max(-150, Math.min(150, cents));
+            if (immediate) {
+                osc.detune.cancelScheduledValues(at());
+                osc.detune.setValueAtTime(value, at());
+            } else {
+                osc.detune.setTargetAtTime(value, at(), 0.12);
+            }
         },
         setPan(value) {
             if (panNode) panNode.pan.setTargetAtTime(Math.max(-1, Math.min(1, value)), at(), 0.15);

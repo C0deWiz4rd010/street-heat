@@ -37,19 +37,38 @@ export const CONFIG = {
         respawnRate: 0.7,
     },
     camera: {
-        height: 26,
-        backOffset: 10,
-        followLerp: 3.6,
+        // Pitch 62 deg: 24 m up, 12.8 m back from the look point (the top screen edge meets the ground ~45 m ahead).
+        height: 24,
+        distance: 12.8,
         fovBase: 56,
         fovMax: 68,
-        // Heat and nearby cops raise the camera so more of the chase stays visible.
+        // Extra FOV while nitro burns, eased in and out.
+        nitroFov: 6,
+        // Camera yaw (CAM-1): 70 % travel direction + 30 % heading from blendSpeed m/s, followed at yawFollow/s,
+        // turning at most maxYawRate rad/s; after a hit (cameraShake > shakeThreshold) only shakenYawRate for shakenHold s.
+        travelWeight: 0.7,
+        blendSpeed: 4,
+        yawFollow: 2.5,
+        maxYawRate: 2.5,
+        shakenYawRate: 1.2,
+        shakeThreshold: 0.4,
+        shakenHold: 0.5,
+        // Look point (CAM-2): followed at lookFollow/s; the look-ahead uses its own velocity smoothing (speedFollow/s).
+        lookFollow: 6,
+        speedFollow: 3,
+        lookAhead: 0.24,
+        steerLead: 0.18,
+        // Engine shake only once the speed passes the car's normal cap (speedRatio > engineShakeFrom, CAM-4).
+        engineShakeFrom: 1.05,
+        // Heat and nearby cops raise the camera so more of the chase stays visible (same pitch, larger scale).
         zoomPerHeat: 0.9,
         zoomPerCop: 0.5,
         zoomMax: 5,
+        // Distance presets keep the 62 deg pitch (height / distance = 24 / 12.8).
         modes: {
-            near: { height: 20, backOffset: 8 },
-            normal: { height: 26, backOffset: 10 },
-            far: { height: 33, backOffset: 13 },
+            near: { height: 19.5, distance: 10.4 },
+            normal: { height: 24, distance: 12.8 },
+            far: { height: 30, distance: 16 },
         },
     },
     ui: {

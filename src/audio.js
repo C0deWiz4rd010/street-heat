@@ -35,7 +35,7 @@ export function createAudioDirector() {
     let sirenCandidate = null;
     let sirenCandidateSince = 0;
     let rotor = null;
-    let lastSirenDist = Infinity;
+    let lastSirenId = null;
     let lastGear = 1;
     let gearDip = 0;
     let lastCrash = 0;
@@ -331,9 +331,11 @@ export function createAudioDirector() {
         if (!unlocked || !context) return;
         const now = context.currentTime;
         const player = state.player;
-        listener.x = player.x;
-        listener.z = player.z;
-        listener.rotation = player.rotation;
+        // The listener sits on the drawn (interpolated) pose, like the camera.
+        const pose = state.renderPose ?? player;
+        listener.x = pose.x;
+        listener.z = pose.z;
+        listener.rotation = pose.rotation;
 
         const model = CAR_MODELS[state.playerModelIndex] ?? CAR_MODELS[0];
         const pitchBase = model.enginePitchBase ?? 58;
@@ -368,9 +370,13 @@ export function createAudioDirector() {
 
         // Siren: see siren.js. The pattern only changes after it has been the better fit for 1.5 s,
         // so it never flutters between modes.
+        // Doppler from the radial closing speed computed in the fixed step (AUDIO-R8, AUD-3): no per-frame
+        // differentiation, and a new nearest cop sets its detune directly instead of chirping from the old one.
         const nearest = state.nearestPoliceDistance ?? Infinity;
-        const closing = Number.isFinite(lastSirenDist) && Number.isFinite(nearest) ? (lastSirenDist - nearest) / Math.max(dt, 0.001) : 0;
-        lastSirenDist = nearest;
+        const closing = state.nearestPoliceClosing ?? 0;
+        const sirenId = state.nearestPoliceId ?? null;
+        const switchedCop = sirenId !== lastSirenId;
+        lastSirenId = sirenId;
         const heat = state.wanted.level;
         const wanted = active ? sirenModeFor(heat, nearest) : null;
         const clock = performance.now() / 1000;
@@ -384,7 +390,7 @@ export function createAudioDirector() {
         }
         siren.setLevel(sirenLevelFor(heat, nearest, wanted ?? null));
         siren.setDistance(Number.isFinite(nearest) ? nearest : 100);
-        siren.setDoppler(closing * 6);
+        siren.setDoppler(closing * 6, switchedCop);
         if (state.nearestPoliceOffset) {
             siren.setPan(panFor({ x: player.x + state.nearestPoliceOffset.x, z: player.z + state.nearestPoliceOffset.z }));
         }

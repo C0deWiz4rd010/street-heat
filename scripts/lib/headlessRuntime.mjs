@@ -145,7 +145,13 @@ export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "medi
     const audio = customAudio ?? createCountingProxy();
     let quality = QUALITY_LEVELS[tier] ? tier : "medium";
     const shadowStats = { calls: 0, triangles: 0, reset() {} };
+    // What the runtime last handed to post.render (the player for the nitro grade, the pose for the shadow).
+    const lastRender = { player: null, pose: null };
     const post = createCountingProxy({
+        render: (dt, player, pose) => {
+            lastRender.player = player;
+            lastRender.pose = pose;
+        },
         getQuality: () => quality,
         getQualityConfig: () => QUALITY_LEVELS[quality],
         setQuality: (level) => {
@@ -208,6 +214,6 @@ export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "medi
         clock.restore();
     }
 
-    const game = { runtime, state, scene, camera, renderer, world, ui, audio, post, lights, input, clock, step, stateHash, snapshotState, dispose, get steps() { return steps; } };
+    const game = { runtime, state, scene, camera, renderer, world, ui, audio, post, lastRender, lights, input, clock, step, stateHash, snapshotState, dispose, get steps() { return steps; } };
     return game;
 }

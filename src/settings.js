@@ -8,6 +8,8 @@ export const SETTINGS_DEFAULTS = {
     sfx: 0.9,
     quality: "medium",
     cameraMode: "normal",
+    // Camera orientation: "chase" follows the travel direction, "north" keeps north up like the minimap.
+    camera: "chase",
     shake: 1,
     reducedMotion: false,
     muted: false,
@@ -17,6 +19,7 @@ export const SETTINGS_DEFAULTS = {
 
 const QUALITIES = ["low", "medium", "high"];
 const CAMERA_MODES = ["near", "normal", "far"];
+export const CAMERA_VIEWS = ["chase", "north"];
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const number = (value, fallback, min, max) => (Number.isFinite(Number(value)) && value !== null && value !== "" ? clamp(Number(value), min, max) : fallback);
 
@@ -29,6 +32,7 @@ export function normalizeSettings(raw = {}, prefersReducedMotion = false) {
         sfx: number(raw.sfx, defaults.sfx, 0, 1),
         quality: QUALITIES.includes(raw.quality) ? raw.quality : defaults.quality,
         cameraMode: CAMERA_MODES.includes(raw.cameraMode) ? raw.cameraMode : defaults.cameraMode,
+        camera: CAMERA_VIEWS.includes(raw.camera) ? raw.camera : defaults.camera,
         shake: number(raw.shake, defaults.shake, 0, 1.5),
         reducedMotion: typeof raw.reducedMotion === "boolean" ? raw.reducedMotion : defaults.reducedMotion,
         muted: raw.muted === true,

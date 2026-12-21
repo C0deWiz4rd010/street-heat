@@ -23,10 +23,11 @@ import { buildingsNear, insideBuilding, obstaclesNear, snapStreet } from "./worl
 import { nudgePlayer } from "./world/collision.js";
 import { profiler } from "./core/profiler.js";
 import { currentSeed } from "./core/rng.js";
+import { PHYSICS_DT, applyPose, createFixedLoop, createFrameTrace, interpolatePose, savePose } from "./core/loop.js";
 
-const PHYSICS_DT = 1 / 60;
-const PHYSICS_MAX_STEPS = 5;
 const PROFILE_FLUSH_MS = 2000;
+// Ride heights of the car meshes (the sim is 2D; syncVisuals puts the meshes at these heights).
+const RIDE_HEIGHT = { player: 0.38, traffic: 0.35, police: 0.37, racer: 0.37, boss: 0.38 };
 
 export function createGameRuntime({ scene, camera, renderer, world, ui, state, sharedMaterials, audio, lights, post, keepRunningHidden = false }) {
     const pickups = [];
@@ -48,7 +49,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     const debugClock = { frames: 0, timer: 0 };
     let scannerCharge = 0;
     let activeScannerZoneId = null;
-    let physicsAccumulator = 0;
     let profileDirty = false;
     let lastProfileFlush = 0;
     window.addEventListener("pagehide", () => flushProfile());
@@ -58,6 +58,12 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     scene.add(playerCar);
     scene.add(helicopter);
     helicopter.visible = false;
+    // Fixed 60 Hz steps with render interpolation (src/core/loop.js). state.renderPose is the player's drawn
+    // pose, shared by the camera, the audio listener and the shadow follow.
+    const loop = createFixedLoop({ step: stepPhysics, savePrev: savePrevPoses });
+    const frameTrace = createFrameTrace(120);
+    const poseScratch = { x: 0, z: 0, rotation: 0 };
+    const renderPose = state.renderPose ?? (state.renderPose = { x: 0, z: 0, rotation: 0 });
 
     function reset(options = {}) {
         state.score = 0;
@@ -87,6 +93,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         state.popup = { text: "", timer: 0, type: "normal" };
         state.nearMiss = { count: 0, timer: 0, streak: 0, streakTimer: 0 };
         state.nearestPoliceDistance = Infinity;
+        state.nearestPoliceClosing = 0;
+        state.nearestPoliceId = null;
         state.provoke = { cooldown: 0, active: 0, fxTimer: 0 };
         state.cleanEscape = { elapsed: 0, active: false, crashes: 0 };
         state.policeAssignments = {};
@@ -162,8 +170,12 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         missionSystem.clearBoss();
 
         replaceCarModel(playerCar, CAR_MODELS[state.playerModelIndex], sharedMaterials);
-        playerCar.position.set(0, 0.38, 0);
+        playerCar.position.set(0, RIDE_HEIGHT.player, 0);
         playerCar.rotation.y = 0;
+        snapPlayerPose();
+        loop.reset();
+        frameTrace.reset();
+        cameraSystem.snap();
 
         clearEntities(pickups);
         clearEntities(police);
@@ -245,9 +257,50 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         profiler.end("physics");
     }
 
+    /** prev = cur for everything that moves in the step and is drawn interpolated (called before each step). */
+    function savePrevPoses() {
+        savePose(state.player);
+        state.player.prevSpeed = state.player.speed;
+        for (const car of traffic) savePose(car);
+        for (const agent of police) savePose(agent);
+        const racers = state.race?.racers;
+        if (racers) for (const racer of racers) savePose(racer);
+        for (const event of eventPickups) if (event.kind === "convoy") savePose(event);
+        const boss = missionSystem.mover();
+        if (boss) savePose(boss);
+    }
+
+    /** The player was placed (reset, bench pose): no lerp from the old spot, no fake acceleration. */
+    function snapPlayerPose() {
+        savePose(state.player);
+        state.player.prevSpeed = state.player.speed;
+        renderPose.x = state.player.x;
+        renderPose.z = state.player.z;
+        renderPose.rotation = state.player.rotation;
+    }
+
+    /**
+     * Writes every moving car mesh from the pose between the last two steps (alpha 0..1), so motion is smooth
+     * at any refresh rate (DRIVE-5, PERF-R1, FEEL-LOOP1). The steps themselves never touch these meshes.
+     */
+    function syncVisuals(alpha) {
+        interpolatePose(state.player, alpha, renderPose);
+        playerCar.position.set(renderPose.x, RIDE_HEIGHT.player, renderPose.z);
+        playerCar.rotation.y = renderPose.rotation;
+        for (const car of traffic) applyPose(car.mesh, car, alpha, RIDE_HEIGHT.traffic, poseScratch);
+        for (const agent of police) applyPose(agent.mesh, agent, alpha, RIDE_HEIGHT.police, poseScratch);
+        const racers = state.race?.racers;
+        if (racers) for (const racer of racers) applyPose(racer.mesh, racer, alpha, RIDE_HEIGHT.racer, poseScratch);
+        for (const event of eventPickups) {
+            if (event.kind === "convoy") applyPose(event.mesh, event, alpha, event.baseY, poseScratch);
+        }
+        const boss = missionSystem.mover();
+        if (boss) applyPose(boss.mesh, boss, alpha, RIDE_HEIGHT.boss, poseScratch);
+        lights.nightGlow.position.set(renderPose.x, 22, renderPose.z);
+    }
+
     function update(realDt, input) {
         if (profileDirty && performance.now() - lastProfileFlush >= PROFILE_FLUSH_MS) flushProfile();
-        lights.nightGlow.position.set(state.player.x, 22, state.player.z);
         if (state.statusTimer > 0) state.statusTimer = Math.max(0, state.statusTimer - realDt);
         if (input.consume("f3")) state.debug.enabled = !state.debug.enabled;
         if (input.consume("f4")) {
@@ -284,9 +337,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         weatherFx.update(realDt);
 
         if (!state.running || state.paused || state.screen !== "playing") {
-            physicsAccumulator = 0;
+            // The accumulator keeps its leftover while paused, so resuming does not hop the meshes back.
+            state.debug.stepsPerFrame = 0;
             profiler.begin("particles");
             updateParticles(realDt);
+            effects.updateRain(realDt);
             profiler.end("particles");
             updateTimeOfDay(realDt, true);
             updateWeather(realDt, true);
@@ -295,18 +350,18 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             return;
         }
 
-        physicsAccumulator += realDt;
-        let steps = 0;
-        while (physicsAccumulator >= PHYSICS_DT && steps < PHYSICS_MAX_STEPS) {
-            stepPhysics(PHYSICS_DT, input);
-            physicsAccumulator -= PHYSICS_DT;
-            steps += 1;
-        }
-        if (steps >= PHYSICS_MAX_STEPS) physicsAccumulator = 0;
+        const lastX = playerCar.position.x;
+        const lastZ = playerCar.position.z;
+        const steps = loop.advance(realDt, input);
+        state.debug.stepsPerFrame = steps;
+        syncVisuals(loop.alpha());
+        frameTrace.record(steps, Math.hypot(playerCar.position.x - lastX, playerCar.position.z - lastZ), realDt);
 
         profiler.begin("particles");
         updateParticles(realDt);
         updateSkidMarks(realDt);
+        // Rain drops fall once per frame; new drops still spawn in the fixed step (PERF-M2).
+        effects.updateRain(realDt);
         profiler.end("particles");
         updateVehicleVisuals(realDt);
         cameraSystem.update(realDt);
@@ -321,7 +376,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         profiler.begin("hud");
         renderHud(ui, state, world, traffic, police, roadblocks, eventPickups, hazards, helicopter);
         profiler.end("hud");
-        post.render(realDt, state.player);
+        // The nitro grade reads the player; the shadow focus follows the drawn (interpolated) pose.
+        post.render(realDt, state.player, renderPose);
         profiler.frame();
     }
 
@@ -331,9 +387,14 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
      */
     function simulate(steps, input) {
         for (let i = 0; i < steps; i += 1) {
-            if (state.running && !state.paused && state.screen === "playing") stepPhysics(PHYSICS_DT, input);
+            if (state.running && !state.paused && state.screen === "playing") {
+                savePrevPoses();
+                stepPhysics(PHYSICS_DT, input);
+            }
+            syncVisuals(1);
             updateParticles(PHYSICS_DT);
             updateSkidMarks(PHYSICS_DT);
+            effects.updateRain(PHYSICS_DT);
             updateVehicleVisuals(PHYSICS_DT);
             cameraSystem.update(PHYSICS_DT);
         }
@@ -352,8 +413,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         player.yawRate = 0;
         player.slipAngle = 0;
         player.wallHitCooldown = 0;
-        playerCar.position.set(x, playerCar.position.y, z);
+        playerCar.position.set(x, RIDE_HEIGHT.player, z);
         playerCar.rotation.y = rotation;
+        snapPlayerPose();
+        cameraSystem.cut();
     }
 
     /** Sets the heat level directly (bench scenes, tests). */
@@ -401,6 +464,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             profiledFrames: profiler.frames,
             entities: entityCounts(),
             slipAngle: state.player.slipAngle ?? null,
+            stepsPerFrame: frameTrace.summary(),
         };
     }
 
@@ -831,7 +895,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             createPickupAt("emp", x, z, state.district);
             setStatus("Gewitterfenster: EMP-Signal im Bezirk aufgetaucht.", 1.6);
         }
-        updateRain(dt);
     }
 
     function updateWorldEvents(dt) {
@@ -962,10 +1025,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             mesh.position.set(x, 0.36, z);
             mesh.rotation.y = axisYaw(axis, direction);
             const lights = addAmbientHeadlights(mesh, model, event.color);
-            return {
+            const mover = {
                 mesh,
                 x,
                 z,
+                rotation: mesh.rotation.y,
                 axis,
                 direction,
                 speed: (event.speed ?? 5.2) * (state.time.phase === "night" ? 1.08 : 1),
@@ -974,6 +1038,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
                 nitro: event.kind === "race" ? 24 : 0,
                 ...common,
             };
+            savePose(mover);
+            return mover;
         }
 
         const allowOffroad = district.id === "park" || event.kind === "stash";
@@ -1038,10 +1104,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         state.worldEvent.active = false;
         state.worldEvent.label = "Ruhige Straßen";
         state.worldEvent.timer = 18 + Math.random() * 28;
-    }
-
-    function updateRain(dt) {
-        effects.updateRain(dt);
     }
 
     function chooseSpawnDistrict(kind) {
@@ -1706,12 +1768,17 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             braking: Boolean(player.braking),
             night: Math.min(1, night + (state.weather.mode === "fog" ? 0.5 : 0)),
             tilt: true,
+            // Body pitch from the physics step's acceleration, not from per-frame speed deltas (0-step frames).
+            accel: (player.speed - (player.prevSpeed ?? player.speed)) / PHYSICS_DT,
         });
         updateNitroFlame(dt);
         for (const car of traffic) {
             const dir = car.speed ?? 0;
             updateCarVisuals(car.mesh, dt, { speed: dir, braking: car.speed < (car.naturalSpeed ?? 0) * 0.6 });
         }
+        const racers = state.race?.racers;
+        // A finished rival is parked at the finish: no wheel spin from its last cruise speed.
+        if (racers) for (const racer of racers) updateCarVisuals(racer.mesh, dt, { speed: racer.finished ? 0 : racer.speed });
         let nearA = null;
         let nearB = null;
         let distA = Infinity;
@@ -1736,7 +1803,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
                 light.intensity = 0;
                 return;
             }
-            light.position.set(agent.x, 2.2, agent.z);
+            light.position.set(agent.mesh.position.x, 2.2, agent.mesh.position.z);
             light.color.set(flash === (i === 0) ? "#ff2040" : "#2f6bff");
             light.intensity = 9 + 6 * Math.abs(Math.sin(performance.now() / 70));
         });
@@ -1918,8 +1985,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             event.direction *= -1;
             event.z = clamp(event.z, minZ, maxZ);
         }
-        event.mesh.position.set(event.x, event.baseY, event.z);
-        event.mesh.rotation.y = axisYaw(event.axis, event.direction);
+        // The mesh follows in syncVisuals (interpolated).
+        event.rotation = axisYaw(event.axis, event.direction);
         if (event.headlights) {
             const headlightIntensity = state.time.phase === "night" ? 1 : state.weather.mode === "fog" ? 0.72 : 0.25;
             for (const light of event.headlights) light.material.emissiveIntensity = headlightIntensity;
@@ -2111,6 +2178,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         entities: { traffic, police, pickups, roadblocks, hazards, eventPickups },
         playerCar,
         missions: missionSystem,
+        // Fixed-step clock and chase camera (tests, F3).
+        loop,
+        cameraRig: cameraSystem,
         // Dev-only handles for in-browser checks.
         debug: import.meta.env?.DEV ? { startRace: raceSystem.start, tags: tagSystem.tags, traffic, police, missions: missionSystem } : null,
     };

@@ -7,6 +7,21 @@ import { addCollisionSpin, addPitSpin, vehicleRadius } from "../physics/vehicle.
 import { createCar } from "../vehicles.js";
 import { obstacleAt, pushOutBuildings, snapStreet } from "../world.js";
 import { createBodyContact, nudgePlayer, resolveBodies } from "../world/collision.js";
+import { savePose } from "../core/loop.js";
+
+/**
+ * Closing speed of a cop on the player (m/s, positive = getting closer): the radial relative velocity, so it is
+ * smooth per step and does not jump when another unit becomes the nearest (AUDIO-R8, AUD-3).
+ */
+export function radialClosing(player, agent) {
+    const dx = player.x - agent.x;
+    const dz = player.z - agent.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 1e-6) return 0;
+    const agentVx = Math.sin(agent.rotation) * agent.speed;
+    const agentVz = Math.cos(agent.rotation) * agent.speed;
+    return -(((player.vx ?? 0) - agentVx) * dx + ((player.vz ?? 0) - agentVz) * dz) / d;
+}
 
 /** Police: roles, street-graph pursuit, line of sight, spawning and leaving, collisions with the player. */
 export function createPoliceSystem({
@@ -35,6 +50,7 @@ export function createPoliceSystem({
     isScannerActive,
 }) {
     const bodyContact = createBodyContact();
+    let nextPoliceId = 0;
 
     function assignPoliceRoles() {
         // Re-assigned every ~2 s so cops don't dogpile; rebuilt fresh so removed cops leave no entries.
@@ -297,8 +313,7 @@ export function createPoliceSystem({
                 agent.stuckTimer = 0;
             }
 
-            agent.mesh.position.set(agent.x, 0.37, agent.z);
-            agent.mesh.rotation.y = agent.rotation;
+            // The mesh follows in syncVisuals (interpolated between steps).
 
             if (agent.unitType === "van" && agent.state === "chase" && dist < 34 && state.roadblockCooldown <= 0 && agent.deployCooldown <= 0) {
                 spawnRoadblock({ sourceAgent: agent, tactical: true });
@@ -333,7 +348,6 @@ export function createPoliceSystem({
             if (contact.hit) {
                 agent.x += contact.ax;
                 agent.z += contact.az;
-                agent.mesh.position.set(agent.x, 0.37, agent.z);
                 nudgePlayer(world, state.player, contact.bx, contact.bz);
             }
             if (contact.hit && agent.cooldown <= 0) {
@@ -442,6 +456,8 @@ export function createPoliceSystem({
         }
         state.nearestPoliceDistance = nearestDist;
         state.nearestPoliceOffset = nearestAgent ? { x: nearestAgent.x - state.player.x, z: nearestAgent.z - state.player.z } : null;
+        state.nearestPoliceClosing = nearestAgent ? radialClosing(state.player, nearestAgent) : 0;
+        state.nearestPoliceId = nearestAgent ? nearestAgent.id : null;
     }
 
     function spawnPolice(near = true, forcedUnitType = null) {
@@ -458,7 +474,9 @@ export function createPoliceSystem({
         mesh.position.set(x, 0.37, z);
         mesh.rotation.y = Math.random() * Math.PI * 2;
         scene.add(mesh);
-        police.push({
+        nextPoliceId += 1;
+        const agent = {
+            id: `cop-${nextPoliceId}`,
             mesh,
             x,
             z,
@@ -476,7 +494,10 @@ export function createPoliceSystem({
             cooldown: 0,
             closeCooldown: 0,
             deployCooldown: unitType === "van" ? 3 : 0,
-        });
+        };
+        // Spawned mid-step: drawn at its spawn point, not lerped from nowhere.
+        savePose(agent);
+        police.push(agent);
     }
 
     function pickPoliceUnitType() {

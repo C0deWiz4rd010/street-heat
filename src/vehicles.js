@@ -533,8 +533,9 @@ export function applyTuning(car, upgrades = {}) {
 /**
  * Per-frame body animation. `speed` is signed forward speed (m/s); `steer`/`turn` are -1..1 (+ = left).
  * `tilt` enables body roll and pitch (player only); `night` (0..1) drives the headlight spot.
+ * `accel` (m/s^2) is the physics acceleration for the body pitch; without it the speed change per frame is used.
  */
-export function updateCarVisuals(car, dt, { speed = 0, steer = 0, turn = 0, braking = false, night = 0, tilt = false } = {}) {
+export function updateCarVisuals(car, dt, { speed = 0, steer = 0, turn = 0, braking = false, night = 0, tilt = false, accel = null } = {}) {
     const parts = car.userData.parts;
     const vis = car.userData.vis;
     if (!parts || !vis || dt <= 0) return;
@@ -547,9 +548,9 @@ export function updateCarVisuals(car, dt, { speed = 0, steer = 0, turn = 0, brak
     }
 
     if (tilt) {
-        const accel = (speed - vis.prevSpeed) / dt;
+        const frameAccel = accel ?? (speed - vis.prevSpeed) / dt;
         vis.prevSpeed = speed;
-        vis.accel += (accel - vis.accel) * Math.min(1, dt * 6);
+        vis.accel += (frameAccel - vis.accel) * Math.min(1, dt * 6);
         const speedFactor = Math.min(1, Math.abs(speed) / 10);
         const pitchTarget = Math.max(-0.07, Math.min(0.07, -vis.accel * 0.0045));
         const rollTarget = -turn * speedFactor * 0.09;

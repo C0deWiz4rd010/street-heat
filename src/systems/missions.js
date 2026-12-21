@@ -2,6 +2,7 @@ import { BOSS_MISSIONS, MISSION_CHAINS, MISSION_MODIFIERS, resolveMission } from
 import { CAR_MODELS, CONFIG, DISTRICTS, POIS } from "../config.js";
 import { axisYaw, clamp, distanceSq } from "../util/math.js";
 import { createCar } from "../vehicles.js";
+import { savePose } from "../core/loop.js";
 import { REPUTATION_GAINS } from "../config.js";
 
 const DISTRICT_MISSION_POINTS = {
@@ -424,6 +425,7 @@ export function createMissionSystem({
                 mesh,
                 x,
                 z,
+                rotation: mesh.rotation.y,
                 axis,
                 direction,
                 speed: 6.8,
@@ -431,6 +433,7 @@ export function createMissionSystem({
                 hacked: false,
                 lights: escortLight,
             };
+            savePose(missionBoss);
             state.mission.from = { name: "APC Van", x, z };
             state.mission.to = { ...getPoi("safehouse") };
             setStatus("Boss-Dispatch: Gepanzerter Transporter gesichtet.", 2.4);
@@ -494,10 +497,8 @@ export function createMissionSystem({
                 missionBoss.direction *= -1;
                 missionBoss.z = clamp(missionBoss.z, minZ, maxZ);
             }
-            missionBoss.mesh.position.set(missionBoss.x, 0.38, missionBoss.z);
-            missionBoss.mesh.rotation.y = missionBoss.axis === "x"
-                ? missionBoss.direction > 0 ? Math.PI / 2 : -Math.PI / 2
-                : missionBoss.direction > 0 ? 0 : Math.PI;
+            // The mesh follows in syncVisuals (interpolated between steps).
+            missionBoss.rotation = axisYaw(missionBoss.axis, missionBoss.direction);
             state.mission.from = { name: "APC Van", x: missionBoss.x, z: missionBoss.z };
 
             if (!missionBoss.hacked) {
@@ -600,5 +601,10 @@ export function createMissionSystem({
         return state.mission.to ?? state.mission.from ?? null;
     }
 
-    return { start, set, update, complete, interact, clearBoss, retry: retryMission, getNavigationTarget: getMissionNavigationTarget, currentTurnInTarget: currentMissionTurnInTarget, getDistrictWaypointRoute };
+    /** The boss that drives (armored transporter) for the interpolated mesh sync, else null. */
+    function mover() {
+        return missionBoss?.type === "armoredTransporter" ? missionBoss : null;
+    }
+
+    return { start, set, update, complete, interact, clearBoss, mover, retry: retryMission, getNavigationTarget: getMissionNavigationTarget, currentTurnInTarget: currentMissionTurnInTarget, getDistrictWaypointRoute };
 }

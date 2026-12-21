@@ -247,16 +247,17 @@ export function createRenderPipeline({ renderer, scene, camera, sun }) {
         lightning = Math.max(lightning, amount);
     }
 
-    function updateShadowFollow(player) {
+    function updateShadowFollow(pose) {
         // Snap the shadow focus to texel increments so shadows do not shimmer.
-        const sx = Math.round(player.x / shadowStep) * shadowStep;
-        const sz = Math.round(player.z / shadowStep) * shadowStep;
+        const sx = Math.round(pose.x / shadowStep) * shadowStep;
+        const sz = Math.round(pose.z / shadowStep) * shadowStep;
         sun.target.position.set(sx, 0, sz);
         sun.position.set(sx + SUN_OFFSET.x, SUN_OFFSET.y, sz + SUN_OFFSET.z);
         sun.target.updateMatrixWorld();
     }
 
-    function render(dt, player) {
+    /** `player` drives the nitro grade; `pose` (default: the player) is where the shadow focus follows. */
+    function render(dt, player, pose = player) {
         const k = 1 - Math.exp(-dt * 3);
         grade.uLift.value.lerp(target.lift, k);
         grade.uGain.value.lerp(target.gain, k);
@@ -277,7 +278,7 @@ export function createRenderPipeline({ renderer, scene, camera, sun }) {
         const baseExposure = renderer.toneMappingExposure;
         renderer.toneMappingExposure = baseExposure + lightning * 0.9;
 
-        if (player) updateShadowFollow(player);
+        if (pose) updateShadowFollow(pose);
         sky.position.copy(camera.position);
 
         renderer.info.reset();

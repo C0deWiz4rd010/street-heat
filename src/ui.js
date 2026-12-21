@@ -217,6 +217,12 @@ export function mountHud(root) {
                         <option value="far">Weit</option>
                     </select>
                 </label>
+                <label>Kamera-Ausrichtung
+                    <select id="setCameraView">
+                        <option value="chase">Verfolger (Fahrtrichtung)</option>
+                        <option value="north">Norden oben</option>
+                    </select>
+                </label>
                 <label>Screen-Shake <input type="range" id="setShake" min="0" max="1.5" step="0.1"></label>
                 <label class="check"><input type="checkbox" id="setReduced"> Reduzierte Bewegung</label>
                 <label class="check"><input type="checkbox" id="setMuted"> Ton aus</label>
@@ -807,6 +813,22 @@ function renderGarageHud(ui, state) {
 
 const msText = (entry) => `${entry.mean.toFixed(2)} / ${entry.p95.toFixed(2)}`;
 
+/** Sparkline of the player mesh's on-screen speed (m/s per frame) over the traced frames. */
+function motionCurve(values) {
+    if (!values || values.length < 2) return "";
+    const max = Math.max(0.001, ...values);
+    const step = 120 / (values.length - 1);
+    const points = values.map((value, i) => `${(i * step).toFixed(1)},${(23 - (value / max) * 21).toFixed(1)}`).join(" ");
+    return `<svg width="120" height="24" viewBox="0 0 120 24" role="img" aria-label="Mesh-Bewegung"><polyline points="${points}" fill="none" stroke="#63c8ff" stroke-width="1"/></svg> max ${max.toFixed(1)} m/s`;
+}
+
+/** F3 line: physics steps in the last frame, share of 0/1/2/3+ step frames, and the mesh motion curve. */
+function stepsText(trace) {
+    if (!trace || trace.frames === 0) return "";
+    const [none, one, two, more] = trace.histogram.map((share) => Math.round(share * 100));
+    return `Schritte/Frame ${trace.last} (0: ${none}% | 1: ${one}% | 2: ${two}% | 3+: ${more}%)<br>${motionCurve(trace.motion)}<br>`;
+}
+
 /** F3 panel: rewritten only when updateDebug publishes a new snapshot (twice a second), not every frame. */
 function renderDebug(ui, state) {
     ui.debugPanel.classList.toggle("show", state.debug.enabled);
@@ -827,7 +849,7 @@ function renderDebug(ui, state) {
         Geometrien ${perf.geometries} | Texturen ${perf.textures}<br>
         <b>ms Mittel / p95</b><br>${systems}<br>
         ${entities}<br>
-        ${slip}Zeit ${state.time.label} | ${state.weather.label}<br>
+        ${stepsText(perf.stepsPerFrame)}${slip}Zeit ${state.time.label} | ${state.weather.label}<br>
         Heat ${state.wanted.level} ${state.wanted.tier ?? ""}<br>
         Heli ${state.helicopter.active ? state.helicopter.pressure.toFixed(2) : "off"}<br>
         Pos ${state.player.x.toFixed(1)}, ${state.player.z.toFixed(1)}

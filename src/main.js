@@ -15,13 +15,15 @@ import { CAR_MODELS } from "./config.js";
 import { createWorld } from "./world.js";
 import { createLights, createSceneAndCamera, createSharedMaterials } from "./core/sceneSetup.js";
 import { installSeededRandom } from "./core/rng.js";
-import { readUrlOverrides } from "./core/urlOverrides.js";
+import { createSimDt, readUrlOverrides } from "./core/urlOverrides.js";
 import { profiler } from "./core/profiler.js";
 import { createFakeInput, weaveInput } from "./core/fakeInput.js";
 import "./styles.css";
 
-// URL switches for measuring (?seed, ?bench, ?tier, ?dynres, ?audiotest); never saved.
+// URL switches for measuring (?seed, ?bench, ?tier, ?dynres, ?audiotest, ?simdt); never saved.
 const overrides = readUrlOverrides(location.search);
+// ?simdt (DEV only): the game advances a simulated refresh rate per frame instead of the clock delta.
+const simDt = import.meta.env.DEV ? createSimDt(overrides.simdt) : null;
 if (overrides.seed !== null) installSeededRandom(overrides.seed);
 
 const app = document.getElementById("app");
@@ -191,6 +193,7 @@ const settingControls = {
     sfx: controlsById("setSfx"),
     quality: controlsById("setQuality"),
     cameraMode: controlsById("setCamera"),
+    camera: controlsById("setCameraView"),
     shake: controlsById("setShake"),
     reducedMotion: controlsById("setReduced"),
     muted: controlsById("setMuted"),
@@ -291,7 +294,7 @@ function publishBench(result) {
 function animate() {
     requestAnimationFrame(animate);
     const rawDt = clock.getDelta();
-    const dt = Math.min(rawDt, 0.05);
+    const dt = simDt ? simDt() : Math.min(rawDt, 0.05);
     if (gallery) {
         gallery.render(dt);
         return;

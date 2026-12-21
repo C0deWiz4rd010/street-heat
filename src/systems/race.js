@@ -3,8 +3,9 @@ import { CAR_MODELS, CONFIG, RACE } from "../config.js";
 import { nextWaypoint, nearestNode } from "../ai/police.js";
 import { clamp, turnToward, wrapAngle } from "../util/math.js";
 import { pickRivalModels } from "../data/vehicles.js";
-import { createCar, updateCarVisuals } from "../vehicles.js";
+import { createCar } from "../vehicles.js";
 import { pushOutBuildings } from "../world.js";
+import { savePose } from "../core/loop.js";
 
 /** Illegal street race: start ring -> checkpoints against AI rivals that follow the street graph. */
 export function createRaceSystem({
@@ -33,11 +34,13 @@ export function createRaceSystem({
             const z = hub.z + 3;
             mesh.position.set(x, 0.37, z);
             scene.add(mesh);
-            racers.push({
+            const racer = {
                 mesh, x, z, rotation: 0, speed: 0, index: 0, finished: false,
                 cruise: RACE.rivalSpeed + index * 0.7 + Math.min(4, state.mission.stage * 0.25),
                 wpTimer: 0, wpX: x, wpZ: z,
-            });
+            };
+            savePose(racer);
+            racers.push(racer);
         }
         state.race = { active: true, checkpoints, racers, player: { index: 0 }, order: [], timer: RACE.timeLimit, districtId: district.id };
         updateWanted(state.wanted.level + 1);
@@ -109,9 +112,7 @@ export function createRaceSystem({
             }
             racer.x = clamp(moved.x, -CONFIG.map.size / 2, CONFIG.map.size / 2);
             racer.z = clamp(moved.z, -CONFIG.map.size / 2, CONFIG.map.size / 2);
-            racer.mesh.position.set(racer.x, 0.37, racer.z);
-            racer.mesh.rotation.y = racer.rotation;
-            updateCarVisuals(racer.mesh, dt, { speed: racer.speed });
+            // Mesh pose (syncVisuals) and wheel spin (updateVehicleVisuals) follow per frame.
             if (Math.hypot(cp.x - racer.x, cp.z - racer.z) < RACE.radius + 2) {
                 racer.index += 1;
                 if (racer.index >= total) {

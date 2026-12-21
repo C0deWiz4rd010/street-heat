@@ -9,6 +9,8 @@ const TIER_ALIASES = { low: "low", medium: "medium", high: "high", mobile: "low"
  * Developer URL switches. Nothing here is saved:
  * ?seed=<n>  seeded Math.random      ?bench=<menu|core|docks>&mode=<poses|flight>
  * ?tier=<low|medium|high|mobile>     ?dynres=0      ?audiotest (master volume 0, audio keeps running)
+ * ?simdt=<hz|mix>  DEV only: every frame advances a fixed 1/hz s (10..1000), or alternates 1/144 and 1/60
+ *                  ("mix"), instead of the clock delta, to see the step histogram of another refresh rate
  */
 export function readUrlOverrides(search = "") {
     const params = new URLSearchParams(search);
@@ -19,6 +21,9 @@ export function readUrlOverrides(search = "") {
     const seedValue = seedRaw !== null && seedRaw !== "" && Number.isFinite(Number(seedRaw)) ? Number(seedRaw) >>> 0 : null;
     const seed = seedValue ?? (bench ? DEFAULT_SEED : null);
     const tierRaw = params.get("tier");
+    const simRaw = params.get("simdt");
+    const simHz = Number(simRaw);
+    const simdt = simRaw === "mix" ? "mix" : simRaw && Number.isFinite(simHz) && simHz >= 10 && simHz <= 1000 ? simHz : null;
     return {
         seed,
         bench,
@@ -27,5 +32,19 @@ export function readUrlOverrides(search = "") {
         tierRequested: tierRaw,
         dynres: params.get("dynres") === "0" ? false : null,
         audiotest: params.has("audiotest"),
+        simdt,
     };
+}
+
+/**
+ * Frame dt source for ?simdt: returns a function giving the next frame's dt (fixed 1/hz, or 1/144 and 1/60
+ * alternating for "mix"), or null without the switch.
+ */
+export function createSimDt(simdt) {
+    if (simdt === "mix") {
+        let frame = 0;
+        return () => (frame++ % 2 === 0 ? 1 / 144 : 1 / 60);
+    }
+    if (typeof simdt === "number") return () => 1 / simdt;
+    return null;
 }

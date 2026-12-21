@@ -5,6 +5,7 @@ import { addCollisionSpin, vehicleRadius } from "../physics/vehicle.js";
 import { createCar } from "../vehicles.js";
 import { pushOutBuildings } from "../world.js";
 import { createBodyContact, nudgePlayer, resolveBodies } from "../world/collision.js";
+import { savePose } from "../core/loop.js";
 
 // Lane centre distance from the street centre line (about a quarter of the 5.4 m street).
 export const TRAFFIC_LANE_OFFSET = 1.35;
@@ -186,17 +187,17 @@ export function createTrafficSystem({
                     if (car.axis === "x") car.z = car.lane;
                     else car.x = car.lane;
                 }
+                // Recycled on the far side: no lerp across the map.
+                savePose(car);
             }
 
-            car.mesh.position.set(car.x, 0.35, car.z);
-
-            // Smoothly rotate mesh to face actual velocity direction when pushed
+            // Smoothly turn toward the actual velocity direction when pushed (the mesh follows in syncVisuals).
             const totalVx = axisVx + car.pushVx;
             const totalVz = axisVz + car.pushVz;
             const totalSpeed = Math.sqrt(totalVx * totalVx + totalVz * totalVz);
             if (totalSpeed > 0.5) {
                 const targetAngle = Math.atan2(totalVx, totalVz);
-                car.mesh.rotation.y += wrapAngle(targetAngle - car.mesh.rotation.y) * Math.min(1, dt * 6.5);
+                car.rotation += wrapAngle(targetAngle - car.rotation) * Math.min(1, dt * 6.5);
             }
 
             if (car.headlights) {
@@ -227,7 +228,6 @@ export function createTrafficSystem({
             if (contact.hit) {
                 car.x += contact.ax;
                 car.z += contact.az;
-                car.mesh.position.set(car.x, 0.35, car.z);
                 nudgePlayer(world, state.player, contact.bx, contact.bz);
             }
         }
@@ -256,7 +256,10 @@ export function createTrafficSystem({
         const baseSpeed = district.id === "park" ? 3.1 : district.id === "harbor" ? 3.8 : district.id === "industrial" ? 4.2 : 5.1;
         const naturalSpeed = baseSpeed + Math.random() * 3.2;
         const carRadius = vehicleRadius(model);
-        traffic.push({ mesh, x, z, axis, direction, lane, speed: naturalSpeed, naturalSpeed, pushVx: 0, pushVz: 0, radius: carRadius, model, cooldown: 0, nearMissCooldown: 0, districtId: district.id, headlights });
+        const car = { mesh, x, z, rotation: mesh.rotation.y, axis, direction, lane, speed: naturalSpeed, naturalSpeed, pushVx: 0, pushVz: 0, radius: carRadius, model, cooldown: 0, nearMissCooldown: 0, districtId: district.id, headlights };
+        savePose(car);
+        traffic.push(car);
+        return car;
     }
 
     function chooseTrafficDistrict() {

@@ -37,7 +37,7 @@ const { createCar, createMaterial: makeMaterial } = await import("../src/vehicle
 const parts = await import("../src/vehicleParts.js");
 const { createProfiler, installShadowCounter, mean, percentile } = await import("../src/core/profiler.js");
 const { DEFAULT_SEED, currentSeed, installSeededRandom, mulberry32, restoreRandom } = await import("../src/core/rng.js");
-const { readUrlOverrides } = await import("../src/core/urlOverrides.js");
+const { createSimDt, readUrlOverrides } = await import("../src/core/urlOverrides.js");
 const { createAudioDirector } = await import("../src/audio.js");
 const { CONFIG, POIS } = await import("../src/config.js");
 const { insideBuilding, obstacleAt } = await import("../src/world.js");
@@ -1037,7 +1037,7 @@ describe("seeded random and URL overrides", () => {
     });
 
     it("URL switches parse without side effects", () => {
-        assert.deepEqual(readUrlOverrides(""), { seed: null, bench: null, benchMode: null, tier: null, tierRequested: null, dynres: null, audiotest: false });
+        assert.deepEqual(readUrlOverrides(""), { seed: null, bench: null, benchMode: null, tier: null, tierRequested: null, dynres: null, audiotest: false, simdt: null });
         const bench = readUrlOverrides("?bench=docks&mode=flight&tier=high&dynres=0&audiotest");
         assert.deepEqual([bench.bench, bench.benchMode, bench.seed, bench.tier, bench.dynres, bench.audiotest], ["docks", "flight", DEFAULT_SEED, "high", false, true]);
         assert.equal(readUrlOverrides("?bench").bench, "core", "a bare ?bench measures the core scene");
@@ -1046,6 +1046,14 @@ describe("seeded random and URL overrides", () => {
         assert.equal(readUrlOverrides("?tier=mobile").tier, "low", "mobile maps onto the old low tier until Phase 3");
         assert.equal(readUrlOverrides("?tier=ultra").tier, null);
         assert.equal(readUrlOverrides("?seed=abc").seed, null);
+        assert.equal(readUrlOverrides("?simdt=144").simdt, 144);
+        assert.equal(readUrlOverrides("?simdt=mix").simdt, "mix");
+        assert.equal(readUrlOverrides("?simdt=5").simdt, null, "below 10 Hz is ignored");
+        assert.equal(readUrlOverrides("?simdt=abc").simdt, null);
+        assert.equal(createSimDt(null), null);
+        assert.equal(createSimDt(144)(), 1 / 144);
+        const mix = createSimDt("mix");
+        assert.deepEqual([mix(), mix(), mix()], [1 / 144, 1 / 60, 1 / 144]);
     });
 });
 
@@ -1947,5 +1955,411 @@ describe("walls, props and bodies (Phase 1 collision)", () => {
             assert.ok(game.state.player.health > 0);
             assert.ok(distance > 60, `drove ${distance.toFixed(0)} m in steps 300-900`);
             assert.ok(longestSlow / 60 < 2.5, `stuck below 1 m/s for ${(longestSlow / 60).toFixed(2)} s`);
+        }));
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 2: fixed step, render interpolation and the chase camera.
+
+const { PHYSICS_DT, TELEPORT_DISTANCE, createFixedLoop, createFrameTrace, interpolatePose, lerpAngle, savePose } = await import("../src/core/loop.js");
+const { NORTH_YAW, cameraSpeedRatio, cameraYawTarget, createCameraSystem, stepCameraYaw } = await import("../src/systems/camera.js");
+const { radialClosing } = await import("../src/systems/police.js");
+const { createSiren } = await import("../src/siren.js");
+const { createMockAudioContext } = await import("./lib/audioMock.mjs");
+
+/** One render frame of `dt` seconds on the headless runtime (the fake clock advances with it). */
+function frame(game, dt, input) {
+    game.clock.advance(dt * 1000);
+    game.runtime.update(dt, input);
+}
+
+/** Camera system on a hand-made state: a car at `speed` m/s heading +z, camera "chase", no cops. */
+function cameraRig({ speed = 20, view = "chase" } = {}) {
+    const camera = new THREE_LIB.PerspectiveCamera(56, 16 / 9, 0.3, 260);
+    const player = { x: 0, z: 0, rotation: 0, vx: 0, vz: speed, speed, speedMag: speed, drift: 0, maxSpeed: 22, nitroActive: false, reversing: false };
+    const state = {
+        screen: "playing",
+        player,
+        renderPose: { x: 0, z: 0, rotation: 0 },
+        wanted: { level: 0 },
+        settings: { camera: view, cameraMode: "normal", shake: 1, reducedMotion: false },
+        cameraShake: 0,
+        lastTurnInput: 0,
+        provoke: { fxTimer: 0 },
+        playerModelIndex: 0,
+    };
+    const rig = createCameraSystem({ state, camera, post: { setSpeed() {} }, police: [] });
+    /** Moves the car by its velocity for `frames` frames of `dt` and updates the camera each frame. */
+    const drive = (frames, dt = 1 / 60, onFrame = null) => {
+        for (let i = 0; i < frames; i += 1) {
+            player.x += player.vx * dt;
+            player.z += player.vz * dt;
+            Object.assign(state.renderPose, { x: player.x, z: player.z, rotation: player.rotation });
+            rig.update(dt);
+            onFrame?.(i);
+        }
+    };
+    return { rig, state, player, camera, drive };
+}
+
+describe("fixed step and interpolation (Phase 2: DRIVE-5, PERF-R1, FEEL-LOOP1)", () => {
+    it("interpolatePose lerps the angle the short way across +-pi", () => {
+        const out = { x: 0, z: 0, rotation: 0 };
+        const body = { x: 2, z: 4, rotation: -Math.PI + 0.1, prevX: 0, prevZ: 0, prevRot: Math.PI - 0.1 };
+        interpolatePose(body, 0.5, out);
+        assert.ok(Math.abs(wrapAngle(out.rotation - Math.PI)) < 1e-9, `half way is pi, got ${out.rotation}`);
+        assert.deepEqual([out.x, out.z], [1, 2]);
+        const back = { x: 0, z: 0, rotation: Math.PI - 0.05, prevX: 0, prevZ: 0, prevRot: -Math.PI + 0.05 };
+        for (const alpha of [0, 0.25, 0.5, 0.75, 1]) {
+            interpolatePose(back, alpha, out);
+            assert.ok(Math.abs(wrapAngle(out.rotation - Math.PI)) <= 0.05 + 1e-9, `alpha ${alpha}: stays near pi (${out.rotation.toFixed(3)})`);
+        }
+        assert.ok(Math.abs(lerpAngle(3, -3, 1) - (3 + wrapAngle(-6))) < 1e-12);
+    });
+
+    it("no lerp over a jump of more than 20 m; a body without a saved pose shows its current pose", () => {
+        const out = { x: 0, z: 0, rotation: 0 };
+        interpolatePose({ x: TELEPORT_DISTANCE + 1, z: 0, rotation: 1, prevX: 0, prevZ: 0, prevRot: 0 }, 0.3, out);
+        assert.deepEqual([out.x, out.z, out.rotation], [TELEPORT_DISTANCE + 1, 0, 1]);
+        interpolatePose({ x: 5, z: 6, rotation: 2 }, 0.3, out);
+        assert.deepEqual([out.x, out.z, out.rotation], [5, 6, 2]);
+        const body = { x: 3, z: 4, rotation: 0.5 };
+        savePose(body);
+        assert.deepEqual([body.prevX, body.prevZ, body.prevRot], [3, 4, 0.5]);
+    });
+
+    it("the fixed loop saves the previous pose before every step and leaves alpha = leftover / dt", () => {
+        const calls = [];
+        const loop = createFixedLoop({ step: () => calls.push("step"), savePrev: () => calls.push("save") });
+        assert.equal(loop.advance(1 / 144), 0);
+        assert.ok(Math.abs(loop.alpha() - 60 / 144) < 1e-9);
+        assert.equal(loop.advance(2.5 / 60), 2, "two whole steps");
+        assert.deepEqual(calls, ["save", "step", "save", "step"]);
+        assert.ok(loop.alpha() >= 0 && loop.alpha() < 1);
+        assert.equal(loop.advance(1), 5, "a stall runs at most 5 steps");
+        assert.equal(loop.alpha(), 0, "and drops the backlog");
+        const trace = createFrameTrace(4);
+        for (const steps of [0, 1, 0, 2, 1]) trace.record(steps, 0.1, 0.01);
+        const summary = trace.summary();
+        assert.equal(summary.last, 1);
+        assert.deepEqual(summary.histogram, [0.25, 0.5, 0.25, 0]);
+        assert.equal(summary.motion.length, 4);
+    });
+
+    it("observable smoothness: dt alternating 1/144 and 1/60 for 1000 frames moves the mesh every frame, max/min speed < 1.5", () =>
+        withGame((game) => {
+            game.runtime.entities.traffic.length = 0;
+            Object.assign(game.world, { grid: null, buildings: [], obstacles: [] });
+            const speed = 7;
+            game.runtime.placePlayer(0, -58, 0);
+            const player = game.state.player;
+            const mesh = game.runtime.playerCar.position;
+            const input = idle();
+            let min = Infinity;
+            let max = 0;
+            let zeroStepFrames = 0;
+            let last = { x: mesh.x, z: mesh.z };
+            for (let i = 0; i < 1000; i += 1) {
+                const dt = i % 2 === 0 ? 1 / 144 : 1 / 60;
+                // Constant speed: the test is about the clock, not the drag.
+                Object.assign(player, { vx: 0, vz: speed, rotation: 0, yawRate: 0 });
+                frame(game, dt, input);
+                if (game.state.debug.stepsPerFrame === 0) zeroStepFrames += 1;
+                const moved = Math.hypot(mesh.x - last.x, mesh.z - last.z);
+                last = { x: mesh.x, z: mesh.z };
+                if (i < 4) continue;
+                assert.ok(moved > 0, `frame ${i} (dt ${dt.toFixed(4)}, ${game.state.debug.stepsPerFrame} steps): the mesh moved`);
+                min = Math.min(min, moved / dt);
+                max = Math.max(max, moved / dt);
+            }
+            assert.equal(game.state.screen, "playing");
+            assert.ok(zeroStepFrames > 200, `many frames ran no physics step (${zeroStepFrames})`);
+            assert.ok(max / min < 1.5, `on-screen speed ${min.toFixed(2)}..${max.toFixed(2)} m/s`);
+            const trace = game.runtime.perfSnapshot().stepsPerFrame;
+            assert.ok(trace.histogram[0] > 0 && trace.histogram[1] > 0, "F3 trace sees 0- and 1-step frames");
+        }));
+
+    it("teleport: spawned cops and recycled traffic start with prev = cur; the next frame moves the mesh at most one step", () =>
+        withGame((game) => {
+            const { traffic, police } = game.runtime.entities;
+            for (const car of traffic) assert.deepEqual([car.prevX, car.prevZ], [car.x, car.z], "spawned traffic has prev = cur");
+            const input = idle();
+            const seen = new Set(police.map((agent) => agent.id));
+            game.runtime.setHeat(4);
+            let checked = 0;
+            for (let i = 0; i < 40 && checked === 0; i += 1) {
+                frame(game, 1 / 144, input);
+                for (const agent of police) {
+                    if (seen.has(agent.id)) continue;
+                    seen.add(agent.id);
+                    const stepDistance = Math.abs(agent.speed) * PHYSICS_DT + 1e-6;
+                    const offset = Math.hypot(agent.mesh.position.x - agent.x, agent.mesh.position.z - agent.z);
+                    assert.ok(Math.hypot(agent.x - agent.prevX, agent.z - agent.prevZ) <= stepDistance + 2, "a spawn is no lerp source");
+                    assert.ok(offset <= stepDistance, `cop ${agent.id}: mesh ${offset.toFixed(3)} m from its pose, at most one step`);
+                    checked += 1;
+                }
+            }
+            assert.ok(checked > 0, "heat 4 spawned cops");
+
+            // Recycle: a car leaving the map on +x re-enters on -x.
+            const car = traffic[0];
+            const edge = CONFIG.map.size / 2 + 6;
+            traffic.length = 1;
+            Object.assign(car, { axis: "x", direction: 1, lane: 0, x: edge - 0.05, z: 0, speed: 8, naturalSpeed: 8, pushVx: 0, pushVz: 0 });
+            savePose(car);
+            let wrapped = false;
+            for (let i = 0; i < 12 && !wrapped; i += 1) {
+                frame(game, 1 / 144, input);
+                wrapped = car.x < 0;
+            }
+            assert.ok(wrapped, "the car wrapped");
+            assert.ok(Math.hypot(car.x - car.prevX, car.z - car.prevZ) < 1, "the recycle set prev = cur");
+            const before = { x: car.mesh.position.x, z: car.mesh.position.z };
+            assert.ok(Math.hypot(before.x - car.x, before.z - car.z) < 1, "drawn at the new spot, not lerped across the map");
+            frame(game, 1 / 144, input);
+            const jump = Math.hypot(car.mesh.position.x - before.x, car.mesh.position.z - before.z);
+            assert.ok(jump <= car.speed * PHYSICS_DT + 1e-6, `next frame moved ${jump.toFixed(3)} m`);
+        }));
+
+    it("the nearest cop's radial closing speed and id come from the fixed step; a new nearest cop sets the Doppler directly (AUD-3)", async () => {
+        const approaching = radialClosing({ x: 0, z: 0, vx: 0, vz: 0 }, { x: 0, z: -20, rotation: 0, speed: 12 });
+        assert.ok(Math.abs(approaching - 12) < 1e-9, "a cop driving straight at a parked player closes at its speed");
+        assert.ok(radialClosing({ x: 0, z: 0, vx: 0, vz: 15 }, { x: 0, z: -20, rotation: 0, speed: 12 }) < 0, "a faster player gets away");
+        await withGame((game) => {
+            raiseHeat(game, 3);
+            game.step(5, idle());
+            const nearest = game.runtime.entities.police.reduce((best, agent) => (
+                Math.hypot(agent.x - game.state.player.x, agent.z - game.state.player.z) < Math.hypot(best.x - game.state.player.x, best.z - game.state.player.z) ? agent : best));
+            assert.equal(game.state.nearestPoliceId, nearest.id);
+            assert.ok(Math.abs(game.state.nearestPoliceClosing - radialClosing(game.state.player, nearest)) < 1e-9);
+        });
+        const context = createMockAudioContext();
+        const siren = createSiren(context, context.destination);
+        const before = context.counts.setValueAtTime;
+        siren.setDoppler(90);
+        assert.equal(context.counts.setValueAtTime, before, "the same cop glides");
+        siren.setDoppler(-400, true);
+        assert.equal(context.counts.setValueAtTime, before + 1, "a new nearest cop jumps");
+    });
+
+    it("1 s of 144 Hz frames runs 60 steps, 0 or 1 per frame (stepsPerFrame for F3)", () =>
+        withGame((game) => {
+            const steps = [];
+            const input = idle();
+            for (let i = 0; i < 144; i += 1) {
+                frame(game, 1 / 144, input);
+                steps.push(game.state.debug.stepsPerFrame);
+            }
+            assert.ok(steps.every((n) => n === 0 || n === 1));
+            const total = steps.reduce((sum, n) => sum + n, 0);
+            assert.ok(Math.abs(total - 60) <= 1, `1 s at 144 Hz runs 60 steps (${total})`);
+        }));
+});
+
+describe("chase camera (Phase 2: CAM-1, CAM-2, CAM-4)", () => {
+    const deg = (rad) => (rad * 180) / Math.PI;
+
+    it("pitch 62 deg: 24 m up, 12.8 m back from the look point", () => {
+        const { camera, rig, drive, player } = cameraRig({ speed: 0 });
+        Object.assign(player, { vx: 0, vz: 0 });
+        drive(30);
+        const dx = camera.position.x - rig.lookTarget.x;
+        const dz = camera.position.z - rig.lookTarget.z;
+        assert.ok(Math.abs(deg(Math.atan2(camera.position.y, Math.hypot(dx, dz))) - 62) < 0.2);
+        assert.ok(Math.abs(camera.position.y - 24) < 1e-6);
+    });
+
+    it("a PIT kick of 0.6 rad turns camYaw by less than 0.15 rad within 0.1 s", () => {
+        for (const dt of [1 / 60, 1 / 144]) {
+            for (const shake of [0, 0.5]) {
+                const { rig, state, player, drive } = cameraRig({ speed: 20 });
+                drive(Math.round(2 / dt), dt);
+                const before = rig.yaw;
+                player.rotation += 0.6;
+                state.cameraShake = shake;
+                drive(Math.round(0.1 / dt), dt);
+                const turned = Math.abs(wrapAngle(rig.yaw - before));
+                assert.ok(turned < 0.15, `dt ${dt.toFixed(4)}, shake ${shake}: turned ${turned.toFixed(3)} rad`);
+            }
+        }
+    });
+
+    it("the yaw blends 70 % travel direction with 30 % heading from 4 m/s, follows the heading when slow or reversing", () => {
+        const blended = Math.atan2(0.3 * Math.sin(1), 0.7 + 0.3 * Math.cos(1));
+        assert.ok(Math.abs(cameraYawTarget(1, 0, 10, 10) - blended) < 1e-9, "70/30 of the two unit vectors at speed");
+        assert.ok(Math.abs(blended - 0.3) < 0.02, "close to the 70/30 angle for small differences");
+        assert.equal(cameraYawTarget(1, 0, 1, 1), 1, "heading when slow");
+        assert.equal(cameraYawTarget(1, 0, -6, 6, true), 1, "heading while reversing");
+        const capped = stepCameraYaw(0, 3, 1 / 60, 2.5, 2.5);
+        assert.ok(Math.abs(capped - 2.5 / 60) < 1e-12, "at most 2.5 rad/s");
+        const { rig, drive } = cameraRig({ speed: 10, view: "north" });
+        drive(240);
+        assert.ok(Math.abs(wrapAngle(rig.yaw - NORTH_YAW)) < 1e-3, "north keeps north up");
+    });
+
+    it("the yaw target is continuous when the heading passes 180 deg from the travel direction", () => {
+        let last = cameraYawTarget(2.9, 0, 10, 10);
+        for (let heading = 2.91; heading <= 3.4 + 1e-9; heading += 0.01) {
+            const target = cameraYawTarget(heading, 0, 10, 10);
+            const jump = Math.abs(wrapAngle(target - last));
+            assert.ok(jump < 0.1, `heading ${heading.toFixed(2)}: target jumped ${jump.toFixed(3)} rad`);
+            last = target;
+        }
+        assert.ok(Math.abs(cameraYawTarget(Math.PI, 0, 10, 10)) < 1e-9, "heading opposite: the travel direction wins");
+    });
+
+    it("a full 360 deg spin at constant travel keeps camYaw within 0.5 rad of the travel direction", () => {
+        for (const dt of [1 / 60, 1 / 144]) {
+            const { rig, player, drive } = cameraRig({ speed: 20 });
+            drive(Math.round(1 / dt), dt);
+            let worst = 0;
+            const frames = Math.round(1 / dt);
+            drive(frames, dt, () => {
+                player.rotation = wrapAngle(player.rotation + (2 * Math.PI) / frames);
+                worst = Math.max(worst, Math.abs(wrapAngle(rig.yaw)));
+            });
+            assert.ok(worst < 0.5, `dt ${dt.toFixed(4)}: camYaw left the travel direction by ${worst.toFixed(3)} rad`);
+        }
+    });
+
+    it("an impact from 20 to 5 m/s moves lookTarget less than 0.6 m per frame", () => {
+        for (const dt of [1 / 60, 1 / 144]) {
+            const { rig, player, drive } = cameraRig({ speed: 20 });
+            drive(Math.round(2 / dt), dt);
+            Object.assign(player, { vz: 5, speed: 5, speedMag: 5 });
+            let last = rig.lookTarget.clone();
+            let worst = 0;
+            drive(Math.round(1.5 / dt), dt, () => {
+                worst = Math.max(worst, rig.lookTarget.distanceTo(last));
+                last = rig.lookTarget.clone();
+            });
+            assert.ok(worst < 0.6, `dt ${dt.toFixed(4)}: worst ${worst.toFixed(3)} m per frame`);
+        }
+    });
+
+    it("speedRatio uses the real cap; engine shake starts only above 1.05; nitro adds 6 deg FOV", () => {
+        assert.equal(cameraSpeedRatio(28, 28), 1);
+        assert.equal(cameraSpeedRatio(60, 28), 1.3);
+        assert.equal(CONFIG.camera.engineShakeFrom, 1.05);
+        const plain = cameraRig({ speed: 22 });
+        plain.drive(240);
+        const boosted = cameraRig({ speed: 22 });
+        boosted.player.nitroActive = true;
+        boosted.drive(240);
+        assert.ok(Math.abs(boosted.camera.fov - plain.camera.fov - CONFIG.camera.nitroFov) < 0.2, `${plain.camera.fov.toFixed(2)} vs ${boosted.camera.fov.toFixed(2)}`);
+        assert.ok(Math.abs(plain.camera.fov - CONFIG.camera.fovMax) < 0.2, "the normal cap reaches fovMax");
+    });
+
+    it("the runtime camera follows the interpolated pose, not the physics pose; the camera setting is validated", () =>
+        withGame((game) => {
+            game.runtime.entities.traffic.length = 0;
+            Object.assign(game.world, { grid: null, buildings: [], obstacles: [] });
+            game.runtime.placePlayer(0, -50, 0);
+            const player = game.state.player;
+            const pose = game.state.renderPose;
+            const rig = game.runtime.cameraRig;
+            const input = idle();
+            let found = false;
+            for (let i = 0; i < 20 && !found; i += 1) {
+                Object.assign(player, { vx: 0, vz: 12, speed: 12, speedMag: 12, rotation: 0, yawRate: 0 });
+                // Re-seed: the look point is then exactly pose + velocity * lookAhead (no steering lead).
+                rig.snap();
+                frame(game, 1 / 144, input);
+                found = Math.abs(pose.z - player.z) > 0.02;
+            }
+            assert.ok(found, "a 144 Hz frame drew the car between two steps");
+            assert.equal(pose.z, game.runtime.playerCar.position.z);
+            const lookBase = rig.lookTarget.z - player.vz * CONFIG.camera.lookAhead;
+            assert.ok(Math.abs(lookBase - pose.z) < 1e-6, `look point on the drawn pose (${lookBase.toFixed(4)} vs ${pose.z.toFixed(4)})`);
+            assert.ok(Math.abs(lookBase - player.z) > 0.02, "and not on the physics pose");
+            assert.equal(normalizeSettings({ camera: "north" }).camera, "north");
+            assert.equal(normalizeSettings({ camera: "sideways" }).camera, "chase");
+            assert.equal(SETTINGS_DEFAULTS.camera, "chase");
+        }));
+
+    it("runtime: a real PIT spin at 20 m/s turns cameraRig.yaw by less than 0.15 rad within 0.1 s (60 and 144 Hz)", async () => {
+        for (const dt of [1 / 60, 1 / 144]) {
+            await withGame((game) => {
+                game.runtime.entities.traffic.length = 0;
+                Object.assign(game.world, { grid: null, buildings: [], obstacles: [] });
+                game.runtime.placePlayer(0, -55, 0);
+                const player = game.state.player;
+                Object.assign(player, { vx: 0, vz: 20, speed: 20, speedMag: 20 });
+                const drive = createFakeInput({ throttle: true });
+                for (let i = 0; i < Math.round(1 / dt); i += 1) frame(game, dt, drive);
+                const rig = game.runtime.cameraRig;
+                const before = rig.yaw;
+                // The police contact path: addPitSpin on the player plus the hit's camera shake.
+                addPitSpin(player, 1);
+                game.state.cameraShake = 0.5;
+                let worst = 0;
+                for (let i = 0; i < Math.round(0.1 / dt); i += 1) {
+                    frame(game, dt, drive);
+                    worst = Math.max(worst, Math.abs(wrapAngle(rig.yaw - before)));
+                }
+                assert.ok(Math.abs(wrapAngle(player.rotation - before)) > 0.2, `the car really spun (${wrapAngle(player.rotation - before).toFixed(3)} rad)`);
+                assert.ok(worst < 0.15, `dt ${dt.toFixed(4)}: camera turned ${worst.toFixed(3)} rad`);
+            });
+        }
+    });
+
+    it("runtime: a real wall hit from about 20 m/s moves cameraRig.lookTarget less than 0.6 m per frame (60 and 144 Hz)", async () => {
+        for (const dt of [1 / 60, 1 / 144]) {
+            await withGame((game) => {
+                const wall = { x: 0, z: 0, hw: 30, hd: 1, h: 10 };
+                const { traffic, police, pickups, hazards } = game.runtime.entities;
+                for (const list of [traffic, police, pickups, hazards]) list.length = 0;
+                Object.assign(game.world, { grid: null, buildings: [wall], obstacles: [] });
+                // 15 deg off the wall normal: the hit keeps about a quarter of the speed along the wall.
+                const heading = 0.26;
+                game.runtime.placePlayer(-4, -16, heading);
+                const player = game.state.player;
+                Object.assign(player, { vx: Math.sin(heading) * 20, vz: Math.cos(heading) * 20, speed: 20, speedMag: 20 });
+                const rig = game.runtime.cameraRig;
+                const input = idle();
+                frame(game, dt, input);
+                let last = rig.lookTarget.clone();
+                let worst = 0;
+                let minSpeed = Infinity;
+                for (let i = 0; i < Math.round(1.5 / dt); i += 1) {
+                    frame(game, dt, input);
+                    worst = Math.max(worst, rig.lookTarget.distanceTo(last));
+                    last = rig.lookTarget.clone();
+                    minSpeed = Math.min(minSpeed, player.speedMag);
+                }
+                assert.ok(minSpeed < 8, `the wall shed the speed (lowest ${minSpeed.toFixed(2)} m/s)`);
+                assert.ok(worst < 0.6, `dt ${dt.toFixed(4)}: worst ${worst.toFixed(3)} m per frame`);
+            });
+        }
+    });
+
+    it("starting a run from the menu flies in from the orbit; placePlayer cuts", () =>
+        withGame((game) => {
+            game.runtime.openMenu();
+            for (let i = 0; i < 120; i += 1) frame(game, 1 / 60, idle());
+            const orbitY = game.camera.position.y;
+            assert.ok(orbitY > 35, `menu orbit (y ${orbitY.toFixed(1)})`);
+            game.runtime.startRun();
+            frame(game, 1 / 60, idle());
+            const firstY = game.camera.position.y;
+            assert.ok(Math.abs(firstY - orbitY) < 1, `the first run frame starts at the orbit (y ${firstY.toFixed(1)} vs ${orbitY.toFixed(1)})`);
+            for (let i = 0; i < 80; i += 1) frame(game, 1 / 60, idle());
+            assert.ok(game.camera.position.y < 30, `the fly-in lands on the chase camera (y ${game.camera.position.y.toFixed(1)})`);
+            game.runtime.openMenu();
+            for (let i = 0; i < 120; i += 1) frame(game, 1 / 60, idle());
+            game.state.screen = "playing";
+            game.state.paused = false;
+            game.runtime.placePlayer(0, -50, 0);
+            frame(game, 1 / 60, idle());
+            assert.ok(game.camera.position.y < 30, `placePlayer is a hard cut to the chase camera (y ${game.camera.position.y.toFixed(1)})`);
+        }));
+
+    it("nitro still reaches the render pipeline; the shadow follows the interpolated pose", () =>
+        withGame((game) => {
+            game.state.player.nitroActive = true;
+            frame(game, 1 / 144, idle());
+            assert.equal(game.lastRender.player, game.state.player, "post.render gets the player (nitro grade)");
+            assert.equal(game.lastRender.player.nitroActive, true);
+            assert.equal(game.lastRender.pose, game.state.renderPose, "and the drawn pose (shadow focus)");
         }));
 });

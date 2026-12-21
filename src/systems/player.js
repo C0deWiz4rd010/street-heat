@@ -117,6 +117,8 @@ export function createPlayerSystem({
         });
         const maxSpeed = spec.maxSpeed;
         player.surface = surface.id;
+        // The car's normal cap with engine upgrades (no surface, nitro or shortcut): camera FOV and shake (CAM-4).
+        player.maxSpeed = spec.steerRefSpeed;
         const nitroMax = getNitroMax();
         const keys = input.keys;
         const stick = input.analog ?? NO_STICK;
@@ -146,6 +148,8 @@ export function createPlayerSystem({
         const nitro = Boolean(keys.shift && player.nitro > 0 && fwdNow > 2 && !ctl.reverse);
         player.nitroActive = nitro;
         player.braking = (reverse && fwdNow > 0.5) || handbrake;
+        // Backing up on purpose: the chase camera keeps looking along the nose instead of the travel direction.
+        player.reversing = ctl.reverse && fwdNow < 0.5;
         const nitroBonusSpeed = nitro ? CONFIG.player.nitroBonus + nitroLevel * 2.4 + maxSpeed * spec.tierEngineNitroBoost : 0;
         const boostedMax = maxSpeed + nitroBonusSpeed;
 
@@ -199,8 +203,7 @@ export function createPlayerSystem({
         const nextShortcut = getDistrictAt(player.x, player.z).id === "park" && isInsideShortcutZone(player.x, player.z);
         if (nextShortcut && !player.inShortcut) state.mission.shortcutEntries += 1;
         player.inShortcut = nextShortcut;
-        playerCar.position.set(player.x, 0.38, player.z);
-        playerCar.rotation.y = player.rotation;
+        // The mesh follows in syncVisuals (interpolated between steps).
 
         if (player.drift > 0.2) addSkidMark();
     }

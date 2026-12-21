@@ -44,6 +44,9 @@ export function createInitialState() {
             lastChanceUsed: false,
             regenCooldown: 0,
         },
+        // The player's drawn pose between the last two physics steps (systems.js syncVisuals):
+        // camera, audio listener and shadow follow read this, never the raw step pose.
+        renderPose: { x: 0, z: 0, rotation: 0 },
         wanted: {
             level: 0,
             status: "CLEAR",
@@ -162,6 +165,8 @@ export function createInitialState() {
             triangles: 0,
             geometries: 0,
             textures: 0,
+            // Physics steps run in the last frame (F3 "Schritte/Frame").
+            stepsPerFrame: 0,
         },
         statusMessage: "Direkt im Spiel. Fahre los.",
         statusTimer: 0,
@@ -173,6 +178,9 @@ export function createInitialState() {
         lastTurnInput: 0,
         nearMiss: { count: 0, timer: 0, streak: 0, streakTimer: 0 },
         nearestPoliceDistance: Infinity,
+        // Radial closing speed of the nearest cop (m/s, + = closer) and its id, both from the fixed step (AUD-3).
+        nearestPoliceClosing: 0,
+        nearestPoliceId: null,
         popup: { text: "", timer: 0, type: "normal" },
         // Phase 6.1: Provoke mechanic
         provoke: {
