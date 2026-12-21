@@ -5,6 +5,18 @@ import { vehicleRadius } from "../physics/vehicle.js";
 import { createCar } from "../vehicles.js";
 import { pushOutBuildings } from "../world.js";
 
+// Lane centre distance from the street centre line (about a quarter of the 5.4 m street).
+export const TRAFFIC_LANE_OFFSET = 1.35;
+
+/**
+ * Cross-axis coordinate of the right-hand lane on `street` for a car driving along `axis` in `direction`.
+ * Forward (1, 0) has its right side at +z, forward (0, 1) at -x.
+ */
+export function laneCoordinate(axis, street, direction) {
+    const offset = direction * TRAFFIC_LANE_OFFSET;
+    return axis === "x" ? street + offset : street - offset;
+}
+
 /** Ambient traffic: spawning per district, street-axis driving, braking for obstacles, separation and near misses. */
 export function createTrafficSystem({
     traffic,
@@ -24,6 +36,9 @@ export function createTrafficSystem({
             const a = traffic[i];
             for (let j = i + 1; j < traffic.length; j++) {
                 const b = traffic[j];
+                // Oncoming cars in their own lanes pass side by side; the round contact radius
+                // (longer than half a car width) would otherwise shove them apart and brake them.
+                if (a.axis === b.axis && a.direction !== b.direction && a.lane !== undefined && b.lane !== undefined && Math.abs(a.lane - b.lane) > TRAFFIC_LANE_OFFSET) continue;
                 const dx = b.x - a.x;
                 const dz = b.z - a.z;
                 const d2 = dx * dx + dz * dz;
@@ -77,12 +92,13 @@ export function createTrafficSystem({
                 car.speed = Math.min(car.naturalSpeed, car.speed + dt * 2.2);
             }
 
-            // Look-ahead braking: slow down when another car is directly ahead on same axis
+            // Look-ahead braking: slow down for a car ahead in the same lane or crossing at an intersection;
+            // oncoming cars (same axis, other direction) use the other lane and must not trigger a head-on standoff.
             const lookDist = 5.5 + car.speed * 0.45;
             const lookX = car.axis === "x" ? car.x + car.direction * lookDist : car.x;
             const lookZ = car.axis === "z" ? car.z + car.direction * lookDist : car.z;
             for (const other of traffic) {
-                if (other === car) continue;
+                if (other === car || (other.axis === car.axis && other.direction !== car.direction)) continue;
                 const ldx = other.x - lookX;
                 const ldz = other.z - lookZ;
                 if (ldx * ldx + ldz * ldz < 9) {
@@ -110,11 +126,25 @@ export function createTrafficSystem({
                 car.pushVz *= 0.3;
             }
 
-            // Map wrap
-            if (car.x > CONFIG.map.size / 2 + 6) car.x = -CONFIG.map.size / 2 - 6;
-            if (car.x < -CONFIG.map.size / 2 - 6) car.x = CONFIG.map.size / 2 + 6;
-            if (car.z > CONFIG.map.size / 2 + 6) car.z = -CONFIG.map.size / 2 - 6;
-            if (car.z < -CONFIG.map.size / 2 - 6) car.z = CONFIG.map.size / 2 + 6;
+            // Drift back into the lane once a push has faded (collisions can shove a car sideways).
+            if (car.lane !== undefined && Math.abs(car.axis === "x" ? car.pushVz : car.pushVx) < 0.5) {
+                const pull = Math.min(1, dt * 1.5);
+                if (car.axis === "x") car.z += (car.lane - car.z) * pull;
+                else car.x += (car.lane - car.x) * pull;
+            }
+
+            // Map wrap: re-enter on the other side in the same lane.
+            const edge = CONFIG.map.size / 2 + 6;
+            if (car.x > edge || car.x < -edge || car.z > edge || car.z < -edge) {
+                if (car.x > edge) car.x = -edge;
+                else if (car.x < -edge) car.x = edge;
+                if (car.z > edge) car.z = -edge;
+                else if (car.z < -edge) car.z = edge;
+                if (car.lane !== undefined) {
+                    if (car.axis === "x") car.z = car.lane;
+                    else car.x = car.lane;
+                }
+            }
 
             car.mesh.position.set(car.x, 0.35, car.z);
 
@@ -224,8 +254,10 @@ export function createTrafficSystem({
         const street = streetOptions[Math.floor(Math.random() * streetOptions.length)];
         const pos = getDistrictTrafficPosition(axis, district);
         const direction = Math.random() < 0.5 ? -1 : 1;
-        const x = axis === "x" ? pos : street;
-        const z = axis === "z" ? pos : street;
+        // Right-hand traffic: each direction keeps its own lane (TRAF-1).
+        const lane = laneCoordinate(axis, street, direction);
+        const x = axis === "x" ? pos : lane;
+        const z = axis === "z" ? pos : lane;
         mesh.position.set(x, 0.35, z);
         mesh.rotation.y = axisYaw(axis, direction);
         const headlights = addAmbientHeadlights(mesh, model);
@@ -233,7 +265,7 @@ export function createTrafficSystem({
         const baseSpeed = district.id === "park" ? 3.1 : district.id === "harbor" ? 3.8 : district.id === "industrial" ? 4.2 : 5.1;
         const naturalSpeed = baseSpeed + Math.random() * 3.2;
         const carRadius = vehicleRadius(model);
-        traffic.push({ mesh, x, z, axis, direction, speed: naturalSpeed, naturalSpeed, pushVx: 0, pushVz: 0, radius: carRadius, model, cooldown: 0, nearMissCooldown: 0, districtId: district.id, headlights });
+        traffic.push({ mesh, x, z, axis, direction, lane, speed: naturalSpeed, naturalSpeed, pushVx: 0, pushVz: 0, radius: carRadius, model, cooldown: 0, nearMissCooldown: 0, districtId: district.id, headlights });
     }
 
     function chooseTrafficDistrict() {

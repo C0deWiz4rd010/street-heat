@@ -32,6 +32,26 @@ const DISTRICT_MISSION_POINTS = {
 };
 
 const MISSION_DISTRICT_ORDER = ["downtown", "industrial", "park", "harbor"];
+const CHAIN_LENGTH = 3;
+// A boss comes as an extra stage after every second finished chain (GP-DEAD-MISSIONS): it no longer
+// replaces a chain step, so every chain entry (Foundry Grab, Breakwater Exit) is reachable.
+const CHAINS_PER_BOSS = 2;
+
+/**
+ * What the mission schedule plays next. `chainIndex` counts regular missions already left (completed or
+ * skipped), `bossCounter` the bosses already left. Pure, so the schedule can be tested without a runtime.
+ */
+export function missionSlot(chainIndex, bossCounter) {
+    if (Math.floor(chainIndex / (CHAIN_LENGTH * CHAINS_PER_BOSS)) > bossCounter) {
+        // Same boss order as before: transporter, helicopter, blockade.
+        return { boss: true, bossIndex: (bossCounter + 1) % BOSS_MISSIONS.length };
+    }
+    return {
+        boss: false,
+        districtId: MISSION_DISTRICT_ORDER[Math.floor(chainIndex / CHAIN_LENGTH) % MISSION_DISTRICT_ORDER.length],
+        chainStage: chainIndex % CHAIN_LENGTH,
+    };
+}
 
 /** Missions: chain selection from data, modifiers, bonus goals, cash-out, boss encounters and the fail/retry flow. */
 export function createMissionSystem({
@@ -63,18 +83,34 @@ export function createMissionSystem({
 }) {
     let missionBoss = null;
 
+    /** New run: the schedule starts at the first downtown mission. */
+    function start() {
+        state.mission.chainIndex = 0;
+        state.mission.bossCounter = 0;
+        set(1);
+    }
+
+    /** Leaving the current mission (completed or skipped) moves the schedule on, then the next stage starts. */
+    function advance() {
+        if (state.mission.isBoss) state.mission.bossCounter = (state.mission.bossCounter ?? 0) + 1;
+        else state.mission.chainIndex = (state.mission.chainIndex ?? 0) + 1;
+        set(state.mission.stage + 1);
+    }
+
+    /** Sets up `stage` from the schedule (a retry calls it again with the same stage and schedule). */
     function set(stage, options = {}) {
         clearBoss();
         state.mission.failed = false;
-        const chainStage = (stage - 1) % 3;
-        const bossMission = shouldSpawnBossMission(stage);
-        const baseDistrictId = MISSION_DISTRICT_ORDER[Math.floor((stage - 1) / 3) % MISSION_DISTRICT_ORDER.length];
+        const slot = missionSlot(state.mission.chainIndex ?? 0, state.mission.bossCounter ?? 0);
+        const bossMission = slot.boss;
+        const chainStage = bossMission ? 0 : slot.chainStage;
+        const baseDistrictId = bossMission ? BOSS_MISSIONS[slot.bossIndex].districtId : slot.districtId;
         const missionConfig = bossMission
-            ? buildBossMissionConfig(stage, baseDistrictId)
+            ? resolveMission(BOSS_MISSIONS[slot.bossIndex], stage, missionHelpers(baseDistrictId))
             : buildMissionConfig(stage, baseDistrictId, chainStage);
         const missionDistrict = DISTRICTS.find((district) => district.id === (missionConfig.districtId ?? baseDistrictId)) ?? DISTRICTS[0];
         state.mission.stage = stage;
-        applyMissionModifier(missionConfig, stage, bossMission, options.keepModifier);
+        applyMissionModifier(missionConfig, chainStage, bossMission, options.keepModifier);
         state.mission.progress = 0;
         state.mission.cargo = false;
         state.mission.route = [];
@@ -90,8 +126,9 @@ export function createMissionSystem({
         state.mission.districtId = missionDistrict.id;
         state.mission.districtName = missionDistrict.name;
         state.mission.chainName = state.modifiers.label ? `${missionConfig.title} [${state.modifiers.label}]` : missionConfig.title;
-        state.mission.chainStep = chainStage + 1;
-        state.mission.chainLength = 3;
+        // A boss is its own one-step finale (and keeps the chain bonus it used to get as step 3).
+        state.mission.chainStep = bossMission ? 1 : chainStage + 1;
+        state.mission.chainLength = bossMission ? 1 : CHAIN_LENGTH;
         state.mission.description = missionConfig.description;
         state.mission.collisionCount = 0;
         state.mission.repairCount = 0;
@@ -142,7 +179,7 @@ export function createMissionSystem({
             state.mission.failTimer -= dt;
             if (state.mission.failTimer <= 0 && state.running) {
                 setStatus("Mission übersprungen. Nächster Auftrag.", 2);
-                set(state.mission.stage + 1);
+                advance();
             }
             return;
         }
@@ -233,7 +270,7 @@ export function createMissionSystem({
         if (bonusCash > 0) statusParts.push(`Bonus +$${bonusCash}`);
         if (chainCash > 0) statusParts.push(`Chain +$${chainCash}`);
         setStatus(statusParts.join(" "), 3);
-        set(state.mission.stage + 1);
+        advance();
     }
 
     function missionHelpers(districtId) {
@@ -250,17 +287,8 @@ export function createMissionSystem({
         return resolveMission(chain[chainStage] ?? chain[0], stage, missionHelpers(districtId));
     }
 
-    function shouldSpawnBossMission(stage) {
-        return stage > 0 && stage % 6 === 0;
-    }
-
-    function buildBossMissionConfig(stage, districtId) {
-        const entry = BOSS_MISSIONS[Math.floor(stage / 6) % BOSS_MISSIONS.length];
-        return resolveMission(entry, stage, missionHelpers(entry.districtId ?? districtId));
-    }
-
-    /** Every third regular mission rolls a modifier (kept on a retry) that pays a reward bonus. */
-    function applyMissionModifier(config, stage, boss, keepId) {
+    /** The last step of every chain rolls a modifier (kept on a retry) that pays a reward bonus. */
+    function applyMissionModifier(config, chainStage, boss, keepId) {
         const modifiers = state.modifiers;
         modifiers.nightOnly = false;
         modifiers.noBrake = false;
@@ -269,7 +297,7 @@ export function createMissionSystem({
         modifiers.label = "";
         modifiers.reward = 1;
         if (boss) return config;
-        const rolled = keepId !== undefined ? keepId : stage % 3 === 0 ? MISSION_MODIFIERS[Math.floor(Math.random() * MISSION_MODIFIERS.length)].id : null;
+        const rolled = keepId !== undefined ? keepId : chainStage === CHAIN_LENGTH - 1 ? MISSION_MODIFIERS[Math.floor(Math.random() * MISSION_MODIFIERS.length)].id : null;
         const modifier = MISSION_MODIFIERS.find((entry) => entry.id === rolled);
         modifiers.id = modifier?.id ?? null;
         if (!modifier) return config;
@@ -572,5 +600,5 @@ export function createMissionSystem({
         return state.mission.to ?? state.mission.from ?? null;
     }
 
-    return { set, update, complete, interact, clearBoss, retry: retryMission, getNavigationTarget: getMissionNavigationTarget, currentTurnInTarget: currentMissionTurnInTarget, getDistrictWaypointRoute };
+    return { start, set, update, complete, interact, clearBoss, retry: retryMission, getNavigationTarget: getMissionNavigationTarget, currentTurnInTarget: currentMissionTurnInTarget, getDistrictWaypointRoute };
 }

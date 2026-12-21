@@ -1,9 +1,11 @@
 import { LOOK_GROUPS, isUnlocked } from "./data/looks.js";
 import { carRequirement, reputationTier } from "./progression.js";
 import { clamp } from "./util/math.js";
+import { minimapArrowAngle, worldToMinimap } from "./util/minimap.js";
 import { maxHealth, nitroCapacity } from "./economy.js";
 import { REPUTATION_TIERS } from "./config.js";
 import { ACHIEVEMENTS, COMBO_TIERS, CONFIG, CAR_MODELS, CONTRACTS, POIS, UPGRADES } from "./config.js";
+import { profiler } from "./core/profiler.js";
 
 // Colours come from the CSS tokens (:root) so the HUD canvas and the stylesheet stay in sync.
 const palette = {};
@@ -121,6 +123,7 @@ export function mountHud(root) {
                 <div id="stickKnob" class="stick-knob"></div>
             </div>
             <div class="touch-actions">
+                <button data-key="p" aria-label="Pause" class="touch-pause">II</button>
                 <button data-key="shift" aria-label="Nitro">N2O</button>
                 <button data-key=" " aria-label="Drift">DR</button>
                 <button data-key="q" aria-label="Provoke">PRO</button>
@@ -460,8 +463,13 @@ export function renderHud(ui, state, world, traffic, police, roadblocks = [], ev
     renderContractHud(ui, state);
     renderProfileHud(ui, state);
     renderGarageHud(ui, state);
+    // The minimap is measured on its own; the caller measures the rest of the HUD as "hud".
+    profiler.end("hud");
+    profiler.begin("minimap");
     renderMinimap(ui, state, world, traffic, police, roadblocks, eventPickups, hazards, helicopter);
-    renderDebug(ui, state, { traffic, police, roadblocks, eventPickups, hazards });
+    profiler.end("minimap");
+    profiler.begin("hud");
+    renderDebug(ui, state);
 
     setText(ui.status, state.statusMessage);
     setText(ui.tip, state.tip ?? "");
@@ -797,19 +805,30 @@ function renderGarageHud(ui, state) {
     `;
 }
 
-function renderDebug(ui, state, groups) {
+const msText = (entry) => `${entry.mean.toFixed(2)} / ${entry.p95.toFixed(2)}`;
+
+/** F3 panel: rewritten only when updateDebug publishes a new snapshot (twice a second), not every frame. */
+function renderDebug(ui, state) {
     ui.debugPanel.classList.toggle("show", state.debug.enabled);
-    if (!state.debug.enabled) return;
-    const entityCount = groups.traffic.length + groups.police.length + groups.roadblocks.length + groups.eventPickups.length + groups.hazards.length;
+    if (!state.debug.enabled) {
+        ui._debugRevision = -1;
+        return;
+    }
+    const perf = state.debug.perf;
+    if (!perf || ui._debugRevision === state.debug.revision) return;
+    ui._debugRevision = state.debug.revision;
+    const systems = Object.entries(perf.systems).map(([name, entry]) => `${name} ${msText(entry)}`).join("<br>");
+    const entities = Object.entries(perf.entities).map(([name, count]) => `${name} ${count}`).join(" | ");
+    const slip = perf.slipAngle === null ? "" : `Slip ${(perf.slipAngle * 180 / Math.PI).toFixed(1)}°<br>`;
     ui.debugPanel.innerHTML = `
-        FPS ${Math.round(state.debug.fps)}<br>
-        Entities ${entityCount}<br>
-        Draw Calls ${state.debug.drawCalls}<br>
-        Dreiecke ${Math.round(state.debug.triangles / 1000)}k<br>
-        Geometrien ${state.debug.geometries} | Texturen ${state.debug.textures}<br>
-        Zeit ${state.time.label}<br>
-        Weather ${state.weather.label}<br>
-        Heat ${state.wanted.level} ${state.wanted.tier}<br>
+        FPS ${Math.round(state.debug.fps)} | Tier ${perf.tier ?? "?"}${perf.seed === null ? "" : ` | Seed ${perf.seed}`}<br>
+        Calls ${perf.calls.main} Haupt / ${perf.calls.shadow} Schatten<br>
+        Dreiecke ${Math.round(perf.triangles.total / 1000)}k | Programme ${perf.programs}<br>
+        Geometrien ${perf.geometries} | Texturen ${perf.textures}<br>
+        <b>ms Mittel / p95</b><br>${systems}<br>
+        ${entities}<br>
+        ${slip}Zeit ${state.time.label} | ${state.weather.label}<br>
+        Heat ${state.wanted.level} ${state.wanted.tier ?? ""}<br>
         Heli ${state.helicopter.active ? state.helicopter.pressure.toFixed(2) : "off"}<br>
         Pos ${state.player.x.toFixed(1)}, ${state.player.z.toFixed(1)}
     `;
@@ -836,8 +855,7 @@ function renderMinimap(ui, state, world, traffic, police, roadblocks, eventPicku
 
     // District quadrant tints
     for (const district of world.districts ?? []) {
-        const qx = cx + (district.x * CONFIG.map.size / 4 - state.player.x) * scale;
-        const qy = cy + (district.z * CONFIG.map.size / 4 - state.player.z) * scale;
+        const { x: qx, y: qy } = projectMapPoint(state, cx, cy, scale, district.x * CONFIG.map.size / 4, district.z * CONFIG.map.size / 4);
         const half = (CONFIG.map.size / 4) * scale;
         ctx.fillStyle = district.color + "22";
         ctx.fillRect(qx - half, qy - half, half * 2, half * 2);
@@ -847,8 +865,7 @@ function renderMinimap(ui, state, world, traffic, police, roadblocks, eventPicku
     ctx.lineWidth = 1;
 
     for (const street of CONFIG.map.streets) {
-        const x = cx + (street - state.player.x) * scale;
-        const y = cy + (street - state.player.z) * scale;
+        const { x, y } = projectMapPoint(state, cx, cy, scale, street, street);
         ctx.beginPath();
         ctx.moveTo(x, 0);
         ctx.lineTo(x, height);
@@ -887,7 +904,7 @@ function renderMinimap(ui, state, world, traffic, police, roadblocks, eventPicku
 
     ctx.save();
     ctx.translate(cx, cy);
-    ctx.rotate(-state.player.rotation);
+    ctx.rotate(minimapArrowAngle(state.player.rotation));
     ctx.fillStyle = tok("ink-hard", "#ffffff");
     ctx.beginPath();
     ctx.moveTo(0, -8);
@@ -898,9 +915,19 @@ function renderMinimap(ui, state, world, traffic, police, roadblocks, eventPicku
     ctx.restore();
 }
 
+// Scratch point for the minimap projection (the HUD runs every frame and must not allocate).
+const mapPoint = { x: 0, y: 0 };
+
+/** Canvas pixel position of world point (x, z) on the player-centred minimap. Returns the shared scratch point. */
+function projectMapPoint(state, cx, cy, scale, x, z) {
+    worldToMinimap(state.player.x, state.player.z, state.player.rotation, x, z, mapPoint);
+    mapPoint.x = cx + mapPoint.x * scale;
+    mapPoint.y = cy + mapPoint.y * scale;
+    return mapPoint;
+}
+
 function drawMapDot(ctx, state, cx, cy, scale, width, height, x, z, color, radius) {
-    const mx = cx + (x - state.player.x) * scale;
-    const my = cy + (z - state.player.z) * scale;
+    const { x: mx, y: my } = projectMapPoint(state, cx, cy, scale, x, z);
     if (mx < -10 || mx > width + 10 || my < -10 || my > height + 10) return;
     ctx.fillStyle = color;
     ctx.beginPath();
@@ -910,8 +937,7 @@ function drawMapDot(ctx, state, cx, cy, scale, width, height, x, z, color, radiu
 
 // Shapes differ (triangle = warning, diamond = collectible/rival) so the map does not rely on colour alone.
 function drawMapWarning(ctx, state, cx, cy, scale, width, height, x, z) {
-    const mx = cx + (x - state.player.x) * scale;
-    const my = cy + (z - state.player.z) * scale;
+    const { x: mx, y: my } = projectMapPoint(state, cx, cy, scale, x, z);
     if (mx < -12 || mx > width + 12 || my < -12 || my > height + 12) return;
     const blink = Math.floor(performance.now() / 220) % 2 === 0;
     ctx.fillStyle = blink ? tok("warn", "#ff3b3b") : tok("warn-alt", "#ffd24d");
@@ -924,8 +950,7 @@ function drawMapWarning(ctx, state, cx, cy, scale, width, height, x, z) {
 }
 
 function drawMapDiamond(ctx, state, cx, cy, scale, width, height, x, z, color) {
-    const mx = cx + (x - state.player.x) * scale;
-    const my = cy + (z - state.player.z) * scale;
+    const { x: mx, y: my } = projectMapPoint(state, cx, cy, scale, x, z);
     if (mx < -10 || mx > width + 10 || my < -10 || my > height + 10) return;
     ctx.fillStyle = color;
     ctx.beginPath();
@@ -938,8 +963,7 @@ function drawMapDiamond(ctx, state, cx, cy, scale, width, height, x, z, color) {
 }
 
 function drawMapRing(ctx, state, cx, cy, scale, width, height, x, z, color) {
-    const mx = cx + (x - state.player.x) * scale;
-    const my = cy + (z - state.player.z) * scale;
+    const { x: mx, y: my } = projectMapPoint(state, cx, cy, scale, x, z);
     if (mx < -12 || mx > width + 12 || my < -12 || my > height + 12) return;
     ctx.strokeStyle = color;
     ctx.lineWidth = 2;
@@ -949,8 +973,7 @@ function drawMapRing(ctx, state, cx, cy, scale, width, height, x, z, color) {
 }
 
 function drawMapScannerZone(ctx, state, cx, cy, scale, width, height, zone) {
-    const mx = cx + (zone.x - state.player.x) * scale;
-    const my = cy + (zone.z - state.player.z) * scale;
+    const { x: mx, y: my } = projectMapPoint(state, cx, cy, scale, zone.x, zone.z);
     const radius = zone.radius * scale;
     if (mx < -radius || mx > width + radius || my < -radius || my > height + radius) return;
     const color = zone.color ?? tok("blue", "#63c8ff");

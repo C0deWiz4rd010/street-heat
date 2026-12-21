@@ -7,12 +7,12 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "node scripts/logic-smoke.mjs"
+    "test": "node --expose-gc --max-semi-space-size=64 --min-semi-space-size=64 scripts/logic-smoke.mjs"
   },
   "dependencies": {
-    "@vitejs/plugin-basic-ssl": "^1.2.0",
-    "vite": "^5.4.11",
     "three": "^0.170.0"
   },
-  "devDependencies": {}
+  "devDependencies": {
+    "vite": "^5.4.11"
+  }
 }

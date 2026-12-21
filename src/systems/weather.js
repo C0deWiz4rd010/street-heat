@@ -71,7 +71,9 @@ export function createWeatherSystem({ state, scene, renderer, lights, post, audi
         const wet = state.weather.wetness ?? wetTarget;
         state.weather.wetness = wet < wetTarget ? Math.min(wetTarget, wet + dt * 0.12) : Math.max(wetTarget, wet - dt * 0.05);
 
-        if (mode === "storm") {
+        // Lightning and thunder only during live play: never over the pause menu, garage or game over (AUD-14).
+        const live = state.running && !state.paused && state.screen === "playing";
+        if (mode === "storm" && live) {
             lightningTimer -= dt;
             if (lightningTimer <= 0) {
                 post.flashLightning(1);

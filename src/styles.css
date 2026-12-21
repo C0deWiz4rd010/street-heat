@@ -874,9 +874,11 @@ canvas.game-canvas {
     color: #b8dcff;
     display: none;
     font-family: Consolas, monospace;
-    font-size: 12px;
+    font-size: 11px;
     left: 20px;
-    line-height: 1.45;
+    line-height: 1.35;
+    max-height: 52vh;
+    overflow: hidden;
     padding: 10px;
     pointer-events: none;
     position: fixed;
@@ -947,6 +949,13 @@ canvas.game-canvas {
     min-height: 54px;
     min-width: 54px;
     touch-action: none;
+}
+
+/* Pause sits on top of the action column, set apart so it is not hit while thumbing nitro or drift. */
+#touchControls .touch-pause {
+    font-size: 15px;
+    letter-spacing: 2px;
+    margin-bottom: 10px;
 }
 
 @media (max-width: 900px) {

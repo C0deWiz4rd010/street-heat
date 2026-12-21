@@ -1,6 +1,5 @@
 import * as THREE from "three";
 import { createAudioDirector } from "./audio.js";
-import { markShared } from "./effects.js";
 import { resolveLook } from "./data/looks.js";
 import { createGaragePreview } from "./garagePreview.js";
 import { createInput } from "./input.js";
@@ -12,22 +11,25 @@ import { ACTION_LABELS, DEFAULT_BINDINGS, keyLabel, rebind } from "./bindings.js
 import { confirmFocus, moveFocus } from "./menuNav.js";
 import { createOnboarding } from "./onboarding.js";
 import { createSettings } from "./settings.js";
-import { createMaterial } from "./vehicles.js";
 import { CAR_MODELS } from "./config.js";
 import { createWorld } from "./world.js";
+import { createLights, createSceneAndCamera, createSharedMaterials } from "./core/sceneSetup.js";
+import { installSeededRandom } from "./core/rng.js";
+import { readUrlOverrides } from "./core/urlOverrides.js";
+import { profiler } from "./core/profiler.js";
+import { createFakeInput, weaveInput } from "./core/fakeInput.js";
 import "./styles.css";
+
+// URL switches for measuring (?seed, ?bench, ?tier, ?dynres, ?audiotest); never saved.
+const overrides = readUrlOverrides(location.search);
+if (overrides.seed !== null) installSeededRandom(overrides.seed);
 
 const app = document.getElementById("app");
 const ui = mountHud(app);
 const state = createInitialState();
 const audio = createAudioDirector();
 
-const scene = new THREE.Scene();
-scene.background = new THREE.Color("#111720");
-scene.fog = new THREE.Fog("#111720", 48, 130);
-
-const camera = new THREE.PerspectiveCamera(56, window.innerWidth / window.innerHeight, 0.3, 260);
-camera.position.set(0, 26, 10);
+const { scene, camera } = createSceneAndCamera(window.innerWidth / window.innerHeight);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.shadowMap.enabled = true;
@@ -38,42 +40,15 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.domElement.className = "game-canvas";
 document.body.appendChild(renderer.domElement);
 
-const ambient = new THREE.HemisphereLight("#cfd8ff", "#29323f", 1.25);
-scene.add(ambient);
-
-const sun = new THREE.DirectionalLight("#fff7df", 4.8);
-sun.position.set(45, 58, -32);
-sun.castShadow = true;
-sun.shadow.bias = -0.00035;
-scene.add(sun);
-
-const nightGlow = new THREE.PointLight("#63c8ff", 0.9, 120);
-nightGlow.position.set(0, 22, 0);
-scene.add(nightGlow);
-
-const sharedMaterials = {
-    asphalt: new THREE.MeshStandardMaterial({ color: "#30343a", roughness: 0.92, metalness: 0.03 }),
-    sidewalk: new THREE.MeshStandardMaterial({ color: "#aaa89f", roughness: 0.72, metalness: 0.02 }),
-    line: new THREE.MeshStandardMaterial({ color: "#eee9da", roughness: 0.5 }),
-    grass: new THREE.MeshStandardMaterial({ color: "#2c5538", roughness: 0.84 }),
-    tire: new THREE.MeshStandardMaterial({ color: "#08090a", roughness: 0.9 }),
-    glass: new THREE.MeshStandardMaterial({
-        color: "#a9d9ff",
-        roughness: 0.08,
-        metalness: 0.55,
-        transparent: true,
-        opacity: 0.72,
-    }),
-    wheelGeometry: new THREE.CylinderGeometry(0.42, 0.42, 0.34, 14),
-    dark: createMaterial("#10151c", { roughness: 0.45, metalness: 0.25 }),
-};
-
-markShared(...Object.values(sharedMaterials));
+const lights = createLights(scene);
+const sharedMaterials = createSharedMaterials();
 
 const world = createWorld(scene, sharedMaterials);
-const lights = { ambient, sun, nightGlow };
-const post = createRenderPipeline({ renderer, scene, camera, sun });
-const runtime = createGameRuntime({ scene, camera, renderer, world, ui, state, sharedMaterials, audio, lights, post });
+const post = createRenderPipeline({ renderer, scene, camera, sun: lights.sun });
+const runtime = createGameRuntime({
+    scene, camera, renderer, world, ui, state, sharedMaterials, audio, lights, post,
+    keepRunningHidden: overrides.audiotest || Boolean(overrides.bench),
+});
 const settings = createSettings({
     prefersReducedMotion: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
     onChange: (key) => applySetting(key),
@@ -88,12 +63,14 @@ const onboarding = createOnboarding({
 
 function applySetting(key) {
     const v = settings.values;
-    if (["master", "music", "sfx"].includes(key)) audio.setVolumes({ master: v.master, music: v.music, sfx: v.sfx });
+    // ?audiotest: master at 0 instead of muting, so the audio graph keeps running for measurements.
+    if (["master", "music", "sfx"].includes(key)) audio.setVolumes({ master: overrides.audiotest ? 0 : v.master, music: v.music, sfx: v.sfx });
     if (key === "muted") {
-        audio.setMuted(v.muted);
+        audio.setMuted(overrides.audiotest ? false : v.muted);
         syncMuteButton();
     }
-    if (key === "quality") post.setQuality(v.quality);
+    // ?tier wins over the saved quality and is not written back.
+    if (key === "quality") post.setQuality(overrides.tier ?? v.quality, { persist: !overrides.tier });
     if (key === "reducedMotion") post.setReducedMotion(v.reducedMotion);
     if (key === "cameraMode") state.cameraMode = v.cameraMode;
 }
@@ -106,6 +83,7 @@ function syncMuteButton() {
 
 for (const key of ["master", "music", "sfx", "muted", "quality", "reducedMotion"]) applySetting(key);
 syncMuteButton();
+if (overrides.audiotest) audio.unlock();
 
 // Which dialog or menu currently owns the controller (null while driving).
 function menuScope() {
@@ -302,16 +280,27 @@ if (import.meta.env.DEV && new URLSearchParams(location.search).has("gallery")) 
     });
 }
 
+// ?bench: poses run once synchronously before the loop starts; flight drives the loop for 60 s.
+let flight = null;
+function publishBench(result) {
+    window.__street = window.__street ?? {};
+    window.__street.bench = result;
+    console.log("[bench]", JSON.stringify(result));
+}
+
 function animate() {
     requestAnimationFrame(animate);
-    const dt = Math.min(clock.getDelta(), 0.05);
+    const rawDt = clock.getDelta();
+    const dt = Math.min(rawDt, 0.05);
     if (gallery) {
         gallery.render(dt);
         return;
     }
+    if (flight?.frame(rawDt)) flight = null;
+    const activeInput = flight?.input ?? input;
     input.update(dt);
     state.tip = onboarding.update(state, dt);
-    runtime.update(dt, input);
+    runtime.update(dt, activeInput);
     if (state.screen === "garage") garagePreview.update(dt, CAR_MODELS[state.playerModelIndex], resolveLook(state.look, state.unlocks));
 }
 
@@ -328,6 +317,27 @@ renderer.domElement.addEventListener("webglcontextlost", (event) => {
     state.statusTimer = 99;
 });
 
-animate();
+const perf = { snapshot: () => runtime.perfSnapshot(), profiler };
+// Pane scripts drive the loop with __street.runtime.update(1 / 60, __street.fakeInput.create({ throttle: true })),
+// or with the real `input` to exercise touch buttons and keys.
+if (import.meta.env.DEV) {
+    const fakeInput = { create: createFakeInput, weave: weaveInput };
+    window.__street = { state, post, runtime, renderer, ui, audio, input, perf, overrides, fakeInput, bench: null };
+}
 
-if (import.meta.env.DEV) window.__street = { state, post, runtime, renderer, ui, audio };
+if (overrides.bench) {
+    import("./core/bench.js").then(({ runPoseBench, startFlightBench }) => {
+        if (!import.meta.env.DEV) window.__street = { perf, bench: null };
+        const context = { runtime, renderer, post, camera, state };
+        const options = { scene: overrides.bench, seed: overrides.seed };
+        if (overrides.benchMode === "flight") flight = startFlightBench(context, { ...options, onDone: publishBench });
+        else publishBench(runPoseBench(context, options));
+    })
+        .catch((error) => console.error("[bench] failed", error))
+        .finally(() => {
+            clock.getDelta();
+            animate();
+        });
+} else {
+    animate();
+}

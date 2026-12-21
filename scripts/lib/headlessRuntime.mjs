@@ -1,0 +1,213 @@
+/**
+ * The real game runtime (systems.js, world, cars, AI) without a browser:
+ * DOM stub, seeded Math.random, a fake clock, and stand-ins for renderer, post pipeline, audio and HUD.
+ *
+ *   const game = await createHeadlessRuntime({ seed: 1337 });
+ *   game.step(600);             // 600 x runtime.update(1/60, input)
+ *   game.stateHash();           // stable fingerprint of the simulation state
+ */
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { createStubElement, createStub2dContext, installDomStub } from "./domStub.mjs";
+
+export const HEADLESS_SEED = 1337;
+const STEP = 1 / 60;
+
+/** Proxy whose every method is a counting no-op; `returns` supplies values for selected methods. */
+export function createCountingProxy(returns = {}) {
+    const counts = {};
+    const fns = new Map();
+    return new Proxy({}, {
+        get(target, prop) {
+            if (prop === "counts") return counts;
+            if (typeof prop === "symbol" || prop === "then" || prop === "toJSON") return undefined;
+            if (!fns.has(prop)) {
+                const value = returns[prop];
+                // No rest parameter: the per-frame stub calls must not skew the allocation baseline.
+                fns.set(prop, function countedCall(a, b, c) {
+                    counts[prop] = (counts[prop] ?? 0) + 1;
+                    return typeof value === "function" ? value(a, b, c) : value;
+                });
+            }
+            return fns.get(prop);
+        },
+    });
+}
+
+const CANVAS_KEYS = new Set(["minimap", "tacho", "garagePreview"]);
+const CONTEXT_KEYS = new Set(["mapContext", "tachoCtx"]);
+
+/** HUD handles: any property is a stub element (canvases and 2D contexts where the HUD expects them). */
+export function createStubUi() {
+    const cache = {};
+    return new Proxy(cache, {
+        get(target, prop) {
+            if (typeof prop === "symbol") return undefined;
+            if (prop in target) return target[prop];
+            if (prop.startsWith("_") || prop === "then" || prop === "toJSON") return undefined;
+            if (CONTEXT_KEYS.has(prop)) target[prop] = createStub2dContext();
+            else target[prop] = createStubElement(CANVAS_KEYS.has(prop) ? "canvas" : "div");
+            return target[prop];
+        },
+        set(target, prop, value) {
+            target[prop] = value;
+            return true;
+        },
+    });
+}
+
+export function createStubRenderer(THREE) {
+    return {
+        info: { autoReset: false, render: { calls: 0, triangles: 0, points: 0, lines: 0, frame: 0 }, memory: { geometries: 0, textures: 0 }, programs: [], reset() {} },
+        shadowMap: { enabled: true, type: THREE.PCFSoftShadowMap, autoUpdate: true, needsUpdate: false, render() {} },
+        domElement: createStubElement("canvas"),
+        toneMapping: THREE.ACESFilmicToneMapping,
+        toneMappingExposure: 1.08,
+        outputColorSpace: THREE.SRGBColorSpace,
+        compile() {},
+        compileAsync: async () => {},
+        render() {},
+        getPixelRatio: () => 1,
+        setPixelRatio() {},
+        setSize() {},
+        setClearColor() {},
+        dispose() {},
+        capabilities: { isWebGL2: true, maxTextureSize: 4096 },
+    };
+}
+
+/** Deterministic performance.now(): advanced by step(), restored by dispose(). */
+function installFakeClock() {
+    const clock = { ms: 0, advance(ms) { clock.ms += ms; } };
+    const hadOwn = Object.prototype.hasOwnProperty.call(performance, "now");
+    const previous = performance.now;
+    performance.now = () => clock.ms;
+    clock.restore = () => {
+        if (hadOwn) performance.now = previous;
+        else delete performance.now;
+    };
+    return clock;
+}
+
+/** 32-bit FNV-1a over a string. */
+export function fnv1a(text) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < text.length; i += 1) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16).padStart(8, "0");
+}
+
+/** Runs `steps` headless steps in a fresh Node process and returns { hash, snapshot }. */
+export function hashInFreshProcess(seed = HEADLESS_SEED, steps = 600) {
+    const script = fileURLToPath(new URL("./headlessHashRun.mjs", import.meta.url));
+    const output = execFileSync(process.execPath, [script, String(seed), String(steps)], { encoding: "utf8" });
+    return JSON.parse(output);
+}
+
+/** Allocation baseline in a fresh process with a 64 MB young generation (see headlessAllocRun.mjs). */
+export function allocInFreshProcess(seed = HEADLESS_SEED) {
+    const script = fileURLToPath(new URL("./headlessAllocRun.mjs", import.meta.url));
+    const flags = ["--expose-gc", "--max-semi-space-size=64", "--min-semi-space-size=64"];
+    const output = execFileSync(process.execPath, [...flags, script, String(seed)], { encoding: "utf8" });
+    return JSON.parse(output);
+}
+
+const round = (value) => (typeof value === "number" ? Number(value.toFixed(5)) : value);
+
+/**
+ * Options: seed, tier, freshStorage (clear localStorage), fakeClock, and `audio`: a real audio director
+ * (e.g. createAudioDirector() over the audio mock) instead of the counting proxy.
+ */
+export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "medium", freshStorage = true, fakeClock = true, audio: customAudio = null } = {}) {
+    const dom = installDomStub();
+    if (freshStorage) dom.storage.clear();
+    const { installSeededRandom } = await import("../../src/core/rng.js");
+    installSeededRandom(seed);
+    const clock = fakeClock ? installFakeClock() : { ms: 0, advance() {}, restore() {} };
+
+    const THREE = await import("three");
+    const { QUALITY_LEVELS } = await import("../../src/render.js");
+    const { createLights, createSceneAndCamera, createSharedMaterials } = await import("../../src/core/sceneSetup.js");
+    const { createWorld } = await import("../../src/world.js");
+    const { createInitialState } = await import("../../src/state.js");
+    const { createGameRuntime } = await import("../../src/systems.js");
+    const { createFakeInput, weaveInput } = await import("../../src/core/fakeInput.js");
+
+    const { scene, camera } = createSceneAndCamera(16 / 9);
+    const lights = createLights(scene);
+    const sharedMaterials = createSharedMaterials();
+    const renderer = createStubRenderer(THREE);
+    const world = createWorld(scene, sharedMaterials);
+    const ui = createStubUi();
+    const state = createInitialState();
+    const audio = customAudio ?? createCountingProxy();
+    let quality = QUALITY_LEVELS[tier] ? tier : "medium";
+    const shadowStats = { calls: 0, triangles: 0, reset() {} };
+    const post = createCountingProxy({
+        getQuality: () => quality,
+        getQualityConfig: () => QUALITY_LEVELS[quality],
+        setQuality: (level) => {
+            if (QUALITY_LEVELS[level]) quality = level;
+        },
+        cycleQuality: () => {
+            const keys = Object.keys(QUALITY_LEVELS);
+            quality = keys[(keys.indexOf(quality) + 1) % keys.length];
+            return quality;
+        },
+        getShadowStats: () => shadowStats,
+    });
+
+    const runtime = createGameRuntime({ scene, camera, renderer, world, ui, state, sharedMaterials, audio, lights, post });
+    runtime.reset();
+
+    const input = createFakeInput({ throttle: true });
+    let steps = 0;
+
+    /** n x runtime.update(1/60, input). Without an input, a scripted full-throttle weave is used. */
+    function step(n = 1, customInput = null) {
+        for (let i = 0; i < n; i += 1) {
+            const active = customInput ?? weaveInput(input, steps);
+            clock.advance(STEP * 1000);
+            runtime.update(STEP, active);
+            steps += 1;
+        }
+        return game;
+    }
+
+    /** The simulation state that must be reproducible for a given seed. */
+    function snapshotState() {
+        const p = state.player;
+        const entities = runtime.entities;
+        const positions = (list) => list.map((item) => [round(item.x), round(item.z)]);
+        return {
+            steps,
+            screen: state.screen,
+            player: [p.x, p.z, p.rotation, p.vx, p.vz, p.speed, p.health, p.nitro, p.drift].map(round),
+            score: round(state.score),
+            cash: round(state.cash),
+            wanted: [state.wanted.level, state.wanted.status, round(state.wanted.decay)],
+            combo: [state.combo.chain, round(state.combo.multiplier)],
+            weather: [state.weather.mode, round(state.weather.timer)],
+            time: round(state.time.cycle),
+            mission: [state.mission.stage, state.mission.type, round(state.mission.progress ?? 0), round(state.mission.timer ?? 0)],
+            traffic: positions(entities.traffic),
+            police: positions(entities.police),
+            pickups: positions(entities.pickups),
+            roadblocks: positions(entities.roadblocks),
+            hazards: positions(entities.hazards),
+        };
+    }
+
+    function stateHash() {
+        return fnv1a(JSON.stringify(snapshotState()));
+    }
+
+    function dispose() {
+        clock.restore();
+    }
+
+    const game = { runtime, state, scene, camera, renderer, world, ui, audio, post, lights, input, clock, step, stateHash, snapshotState, dispose, get steps() { return steps; } };
+    return game;
+}

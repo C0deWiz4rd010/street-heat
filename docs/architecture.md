@@ -20,7 +20,7 @@ main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio un
  ├─ vehicles.js    Fahrzeug-Builder: baut aus Archetyp und Modell wenige gemergte Meshes plus Räder (gallery.js: Dev-Galerie mit ?gallery)
  ├─ ui.js          HUD, Menüs, Modals, Minimap (rein lesend auf dem State)
  ├─ input.js       Tastatur, Touch-Stick, Gamepad -> logische Tasten und analoge Achsen
- ├─ audio.js       Web-Audio-Mix, Motor, Effekte, Musik-Sequencer
+ ├─ audio.js       Web-Audio-Mix, Motor, Effekte, Musik-Sequencer, setSuspended() für verborgene Tabs
  └─ settings.js    Einstellungen (eigener Storage-Key)
 ```
 
@@ -46,6 +46,9 @@ Diese Module kennen weder DOM noch Three.js und laufen in `npm test` headless:
 | `onboarding.js`, `settings.js` | Tutorial-Schritte, Einstellungen mit Validierung |
 | `data/vehicles.js`, `vehicleParts.js` | Karosserie-Archetypen (Kontur, Kabine, Radlayout, auch Zweirad), Zivilflotte pro Bezirk (`CIVILIAN_TYPES`, `DISTRICT_FLEETS`, `PALETTES`, `pickCivilian`), Polizei-Looks (`POLICE_LOOKS`, `policeModelFor`, Zivilstreife mit verdeckten Lichtern), Rennrivalen (`pickRivalModels`), Teile-Bibliothek (Spoiler, Racks, Lichtbalken, Beds, Dachextras ...), Lichtstile, Felgenstile |
 | `util/math.js` | `clamp`, `wrapAngle`, `turnToward`, Achsen-Helfer |
+| `util/minimap.js` | Minimap-Geometrie, von HUD und Tests geteilt: `worldToMinimap` (Nord-oben, schreibt in ein Scratch-Objekt, keine Allokation pro Frame) und `minimapArrowAngle` (`PI - r`, Pfeil zeigt in Fahrtrichtung) |
+| `systems/missions.js` (`missionSlot`) | Missionsplan, rein: `missionSlot(chainIndex, bossCounter)` liefert die nächste Kettenmission (Bezirk, Stufe) oder einen Boss. `chainIndex` zählt verlassene reguläre Missionen, `bossCounter` verlassene Bosse; ein Boss ist eine zusätzliche Stufe (Anzeige 1/1) und verbraucht nie einen Kettenschritt |
+| `systems/traffic.js` (`laneCoordinate`) | Fahrspuren: `laneCoordinate(axis, street, direction)` = Straßenmitte + `direction * TRAFFIC_LANE_OFFSET` (1,35 m, Rechtsverkehr) |
 
 ## Muster für ausgelagerte Systeme
 
@@ -60,13 +63,20 @@ Helferfunktionen (`addScore`, `setStatus`, `spawnPopup` …) sind Funktionsdekla
 
 Noch in `systems.js`: Pickups, Welt-Events, Roadblocks und Gefahren, Helikopter, Scanner-Zonen, zerstörbare Props, Garage und Economy-Aktionen, Speichern, dazu die gemeinsamen Helfer (`addScore`, `setStatus`, `spawnParticle` ...), die alle Systeme hineingereicht bekommen. Die Datei ist damit vor allem noch Verdrahtung plus diese kleineren Systeme. `traffic`, `police`, `pickups` und `roadblocks` sind weiter Arrays der Runtime, die Kamera, Minimap und Audio mitlesen.
 
+Regeln an den Nahtstellen (Phase 0):
+- **E-Taste an POIs:** `missionSystem.interact(input)` läuft im Physikschritt vor `updatePoiEffects`. Eine abgabebereite Mission am POI bekommt E zuerst; `poiClaimedByMission(poi)` hält Garage und Safehouse dann still. Safehouse: kein Effekt während einer Verfolgung, sonst Heat −1 alle 4,5 s; E besticht für $120 (Sperre 1,8 s) und startet den Gratis-Takt neu, statt mit ihm zu stapeln.
+- **Hotkeys:** G und die Zifferntasten wirken in Menü und Garage, im Run nur innerhalb des Garagen-Rings (`state.atGarage`, `garageKeysAllowed()`); sonst meldet die Statuszeile den Grund. P schaltet nur die Run-Pause um (`state.running && state.screen === "playing"`), Menüs, Garage und Game Over behalten ihr eigenes `paused`. `openGarage()` nimmt das Game-Over-Overlay herunter.
+- **Verborgener Tab:** `visibilitychange` ruft `setHidden()`: Profil speichern, laufenden Run pausieren (bleibt nach dem Zurückkehren pausiert), `audio.setSuspended(hidden)`. Mit `keepRunningHidden` (main.js setzt es bei `?audiotest` und `?bench`) wird nur gespeichert, damit Pane-Skripte im verborgenen Pane weiterlaufen.
+- **Verkehr:** Jedes Auto hat `lane`; ein sanfter Zug hält es dort, nach Mauerkontakt springt es zurück. Gegenverkehr in der eigenen Spur wird weder getrennt noch zum Bremsen herangezogen; Autos in derselben Spur und Querverkehr an Kreuzungen lösen weiter das Vorausschau-Bremsen aus.
+- **Spieler-Effekte:** Nitro-Flammen hängen in `playerCar.userData.fx`, einer Gruppe mit `userData.persistent = true`. `replaceCarModel` (Reset, Autowechsel) lässt sie hängen und gibt sie nicht frei; Geometrie und Material sind geteilt (`markShared`).
+
 Hinweis zur Reihenfolge: Die Fabriken werden mitten in `createGameRuntime` aufgerufen. Was ihnen als Wert übergeben wird, muss dort schon existieren, deshalb sind die Helfer Funktionsdeklarationen (hoisted) und keine `const`-Pfeilfunktionen.
 
 ## Fixer Takt und Reihenfolge pro Frame
 
 1. `input.update(dt)`: Tastatur-Rampe, Gamepad lesen.
 2. `runtime.update(dt, input)`: Physik in festen Schritten (1/60 s), danach Partikel, Fahrzeug-Visuals, Kamera, Audio, HUD.
-3. `post.render(...)`: Composer rendert die Szene.
+3. `post.render(...)`: Composer rendert die Szene. Danach schließt `profiler.frame()` den Frame ab.
 
 ## Spielstand und Einstellungen
 
@@ -76,4 +86,24 @@ Hinweis zur Reihenfolge: Die Fabriken werden mitten in `createGameRuntime` aufge
 
 ## Tests
 
-`scripts/logic-smoke.mjs` ist ein einziges Skript ohne Framework, das mit `assert` prüft: Config-Konsistenz, Speicherformat und Migration, Fahrparcours pro Auto, Fahrzeugdaten (Archetypen, Flotten, Hitboxen, Kosmetik, Motorstimmen, Perks), Polizei-Navigation, Missionsdaten, Ruf und Tags, Settings, Onboarding, Musik- und Sirenenlogik, Bindings, Gamepad, Combo und Heat-Abklingen, Economy. Grafik, Ton und Spielgefühl sind nur im Browser prüfbar.
+`scripts/logic-smoke.mjs` gliedert sich in `node:test`-Blöcke (`describe`/`it`) und wird direkt ausgeführt: `npm test` = `node --expose-gc --max-semi-space-size=64 --min-semi-space-size=64 scripts/logic-smoke.mjs`. Geprüft werden Config-Konsistenz, Speicherformat und Migration, Fahrparcours pro Auto, Fahrzeugdaten (Archetypen, Flotten, Hitboxen, Kosmetik, Motorstimmen, Perks), Polizei-Navigation, Missionsdaten, Ruf und Tags, Settings, Onboarding, Musik- und Sirenenlogik, Bindings, Gamepad, Combo und Heat-Abklingen, Economy, Profiler und Seed.
+
+Test-Bibliotheken in `scripts/lib/` (ohne Abhängigkeiten):
+- `domStub.mjs`: `document`, `window = globalThis`, `localStorage`, `navigator`, Canvas mit No-op-2D-Kontext. Listener werden mitgeschrieben, `fireEvent()` löst sie aus.
+- `audioMock.mjs`: Mock-`AudioContext`, zählt `setTargetAtTime`, kennt `state`, `suspend()`, `resume()`.
+- `headlessAllocRun.mjs`: Allokations-Baseline in einem frischen Kindprozess (sauberer Heap, 64 MB junge Generation); der Test verlangt 0 GCs im Messfenster.
+- `headlessRuntime.mjs`: `createHeadlessRuntime({ seed })` baut die echte Runtime (`createGameRuntime`, Welt, Autos, KI) mit Stub-Renderer, No-op-Post, zählendem Audio-Proxy und Stub-HUD. `step(n, input)` ruft n-mal `runtime.update(1/60, input)`, `stateHash()` liefert einen Fingerabdruck des Sim-Zustands. `performance.now` läuft dabei auf einer Fake-Uhr.
+
+Determinismus: Three.js zieht Objekt-UUIDs aus `Math.random`. In einem langlebigen Prozess verschieben warme Geometrie-Caches deshalb den Zufallsstrom; der Seed-Vergleich läuft darum in frischen Kindprozessen (`headlessHashRun.mjs`), so wie ein frisch geladener Browser-Tab.
+
+## Messung
+
+- `src/core/profiler.js`: `begin/end(name)`, Ringpuffer über 120 Frames, Mittelwert und p95 für physics, ai, particles, hud, minimap, audio, submit. Ein Wrapper um `renderer.shadowMap.render` zählt die Schatten-Calls getrennt.
+- F3-Panel: Calls Haupt/Schatten, Dreiecke, Programme, Geometrien, Texturen, ms pro System, Entity-Zahlen, Tier, Seed. `window.__street.perf.snapshot()` liefert dasselbe als JSON.
+- `src/core/rng.js`: mulberry32 und `installSeededRandom(seed)`; aktiv mit `?seed=<n>`, `?bench` (Standard 1337) und im Headless-Runtime.
+- `src/core/bench.js`: `?bench=<menu|core|docks>&mode=poses|flight`, Ergebnis in `window.__street.bench`. Ablauf und Tabellen: `docs/perf-baseline.md`.
+- URL-Overrides ohne Speichern (`src/core/urlOverrides.js`): `?tier=low|medium|high|mobile`, `?dynres=0`, `?audiotest` (Master 0 statt stumm, Kontext läuft weiter, auch im verborgenen Tab).
+- Dev-Hook `window.__street` (nur `npm run dev`): `state`, `runtime`, `post`, `renderer`, `ui`, `audio`, das echte `input`, `perf`, `overrides`, `bench` und `fakeInput` (`create`, `weave` aus `src/core/fakeInput.js`). Pane-Skripte treiben die Schleife mit `__street.runtime.update(1 / 60, __street.fakeInput.create({ throttle: true }))`.
+- `runPoseBench` setzt am Ende den Profiler zurück, damit die headless gelaufenen Schritte F3 und `perf.snapshot()` nicht verfälschen.
+
+Grafik, Ton und Spielgefühl sind nur im Browser prüfbar.

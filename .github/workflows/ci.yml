@@ -1,0 +1,25 @@
+name: CI
+
+# Tests and build for branches and pull requests, without deploying.
+# Pushes to develop are covered by deploy.yml, which runs the same test step before deploying.
+on:
+  push:
+    branches-ignore:
+      - develop
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build

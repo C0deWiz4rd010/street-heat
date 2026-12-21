@@ -1,4 +1,5 @@
 import { DISTRICTS, REPUTATION_TIERS } from "./config.js";
+import { mulberry32 } from "./core/rng.js";
 
 /** Reputation points -> tier info for one district. */
 export function reputationTier(points, tiers = REPUTATION_TIERS) {
@@ -14,17 +15,6 @@ export function reputationTier(points, tiers = REPUTATION_TIERS) {
         next,
         toNext: next ? next.at - points : 0,
         progress: next ? (points - tier.at) / (next.at - tier.at) : 1,
-    };
-}
-
-function mulberry32(seed) {
-    let a = seed >>> 0;
-    return () => {
-        a = (a + 0x6d2b79f5) >>> 0;
-        let t = a;
-        t = Math.imul(t ^ (t >>> 15), t | 1);
-        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
 }
 

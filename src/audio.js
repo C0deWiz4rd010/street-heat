@@ -21,6 +21,7 @@ export function createAudioDirector() {
     let noiseBuffer = null;
     let unlocked = false;
     let muted = false;
+    let hidden = false;
     const volumes = { master: 0.8, music: 0.7, sfx: 0.9 };
     const listener = { x: 0, z: 0, rotation: 0 };
 
@@ -49,13 +50,14 @@ export function createAudioDirector() {
     // ------------------------------------------------------------------ setup
     function unlock() {
         if (unlocked) {
-            if (context?.state === "suspended") context.resume();
+            if (!hidden && context?.state === "suspended") context.resume();
             return;
         }
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
         if (!AudioContextClass) return;
         context = new AudioContextClass();
-        if (context.state === "suspended") context.resume();
+        if (hidden) context.suspend();
+        else if (context.state === "suspended") context.resume();
 
         master = context.createGain();
         master.gain.value = masterLevel();
@@ -90,6 +92,23 @@ export function createAudioDirector() {
         buildRotor();
         buildMusic();
         unlocked = true;
+    }
+
+    /**
+     * Hidden tab: suspend the context, so engine, siren and rotor drones do not hold their last level while
+     * rAF is stopped. Visible again: resume and restart the music schedule just ahead of the context clock.
+     */
+    function setSuspended(nextHidden) {
+        hidden = Boolean(nextHidden);
+        if (!context) return;
+        // No state checks: suspend()/resume() are async, so `state` lags behind a quick hide/show and a check
+        // would skip the call that matters. Both are idempotent and the context applies them in call order.
+        if (hidden) {
+            context.suspend();
+            return;
+        }
+        context.resume();
+        music.nextTime = context.currentTime + 0.1;
     }
 
     function noiseSource() {
@@ -626,7 +645,10 @@ export function createAudioDirector() {
         toggleMute,
         setMuted,
         setVolumes,
+        setSuspended,
         get musicBus() { return musicBus; },
+        /** Start time of the next scheduled music step (context clock), for tests. */
+        get musicNextTime() { return music.nextTime; },
         get analyser() { return analyser; },
         get context() { return context; },
         get isMuted() { return muted; },

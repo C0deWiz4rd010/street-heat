@@ -74,6 +74,9 @@ export function createInitialState() {
             maxRiskLevel: 2,
             isBoss: false,
             bossType: null,
+            // Schedule: regular missions and bosses already left this run (see missionSlot in systems/missions.js).
+            chainIndex: 0,
+            bossCounter: 0,
             bonus: {
                 id: "quickFinish",
                 label: "Tempo-Bonus",

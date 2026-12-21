@@ -571,13 +571,21 @@ export function updateCarVisuals(car, dt, { speed = 0, steer = 0, turn = 0, brak
     }
 }
 
+/**
+ * Swaps the car model inside `target` in place. Direct children flagged `userData.persistent`
+ * (the player's effect group) stay attached and are not disposed.
+ */
 export function replaceCarModel(target, nextModel, sharedMaterials, options = {}) {
     const hadSpot = Boolean(target.userData.parts?.spot);
-    target.traverse((node) => {
-        if (node.geometry && !node.geometry.userData.shared) node.geometry.dispose();
-        if (node.material && !node.material.userData.shared) node.material.dispose();
-    });
-    target.clear();
+    for (let index = target.children.length - 1; index >= 0; index -= 1) {
+        const child = target.children[index];
+        if (child.userData.persistent) continue;
+        child.traverse((node) => {
+            if (node.geometry && !node.geometry.userData.shared) node.geometry.dispose();
+            if (node.material && !node.material.userData.shared) node.material.dispose();
+        });
+        target.remove(child);
+    }
     const next = createCar(nextModel, sharedMaterials, { ...options, headlightSpot: hadSpot || options.headlightSpot });
     while (next.children.length > 0) {
         target.add(next.children[0]);

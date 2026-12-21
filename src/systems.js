@@ -4,7 +4,7 @@ import { clamp, distanceSq, axisYaw } from "./util/math.js";
 import { maxHealth, nitroCapacity } from "./economy.js";
 import { registerCombo, tickCombo } from "./scoring.js";
 import { carRequirement, reputationTier } from "./progression.js";
-import { applySpeedFactor } from "./physics/vehicle.js";
+import { applySpeedFactor, cancelNormalVelocity } from "./physics/vehicle.js";
 import { createCameraSystem } from "./systems/camera.js";
 import { createMissionSystem } from "./systems/missions.js";
 import { createPlayerSystem } from "./systems/player.js";
@@ -20,12 +20,14 @@ import { createEffects, disposeObject, markShared } from "./effects.js";
 import { LOOK_GROUPS, isUnlocked, resolveLook } from "./data/looks.js";
 import { applyLook, applyTuning, createCar, createMaterial, replaceCarModel, setHeadlightBeamLevel, updateCarVisuals } from "./vehicles.js";
 import { buildingsNear, insideBuilding, obstaclesNear, snapStreet } from "./world.js";
+import { profiler } from "./core/profiler.js";
+import { currentSeed } from "./core/rng.js";
 
 const PHYSICS_DT = 1 / 60;
 const PHYSICS_MAX_STEPS = 5;
 const PROFILE_FLUSH_MS = 2000;
 
-export function createGameRuntime({ scene, camera, renderer, world, ui, state, sharedMaterials, audio, lights, post }) {
+export function createGameRuntime({ scene, camera, renderer, world, ui, state, sharedMaterials, audio, lights, post, keepRunningHidden = false }) {
     const pickups = [];
     const police = [];
     const traffic = [];
@@ -49,9 +51,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     let profileDirty = false;
     let lastProfileFlush = 0;
     window.addEventListener("pagehide", () => flushProfile());
-    document.addEventListener("visibilitychange", () => {
-        if (document.hidden) flushProfile();
-    });
+    document.addEventListener("visibilitychange", () => setHidden(document.hidden));
     const playerCar = createCar(CAR_MODELS[state.playerModelIndex], sharedMaterials, { headlightSpot: true });
     playerCar.position.set(0, 0.38, 0);
     scene.add(playerCar);
@@ -129,6 +129,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         helicopter.visible = false;
         state.garageCooldown = 0;
         state.safehouseCooldown = 0;
+        state.safehouseBribeCooldown = 0;
+        state.atGarage = false;
         state.roadblockCooldown = 0;
         state.actionPrompt = "";
         state.cameraShake = 0;
@@ -164,7 +166,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         clearEntities(eventPickups);
         effects.clear();
 
-        missionSystem.set(1);
+        missionSystem.start();
         for (let index = 0; index < CONFIG.pickups.startCount; index += 1) spawnPickup();
         for (let index = 0; index < CONFIG.traffic.startCount; index += 1) trafficSystem.spawn();
         weatherFx.apply();
@@ -173,6 +175,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     }
 
     function stepPhysics(dt, input) {
+        profiler.begin("physics");
+        // Prompts are rebuilt every step by whoever owns the spot (boss mission, hand-in, garage, safehouse).
+        state.actionPrompt = "";
         updateCombo(dt);
         if (state.popup?.timer > 0) state.popup.timer = Math.max(0, state.popup.timer - dt);
         if (state.nearMiss?.streakTimer > 0) {
@@ -207,9 +212,13 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
         // Phase 7.1: wall-slide signal decays for audio
         if (state.wallSlide) state.wallSlide = Math.max(0, state.wallSlide - dt * 2.5);
+        profiler.end("physics");
 
+        profiler.begin("ai");
         trafficSystem.update(dt);
         policeSystem.update(dt);
+        profiler.end("ai");
+        profiler.begin("physics");
         playerSystem.update(dt, input);
         playerSystem.passiveRegen(dt);
         missionSystem.update(dt);
@@ -224,8 +233,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         updateRoadblocks(dt);
         updateHazards(dt);
         updateHelicopter(dt);
-        updatePoiEffects(dt, input);
         missionSystem.interact(input);
+        updatePoiEffects(dt, input);
+        profiler.end("physics");
     }
 
     function update(realDt, input) {
@@ -239,7 +249,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             state.saveSettings?.();
             setStatus(`Grafik: ${post.getQualityConfig().label}`, 1.6);
         }
-        if (input.consume("g")) toggleGarage();
+        if (input.consume("g")) {
+            if (garageKeysAllowed()) toggleGarage();
+            else if (state.screen === "playing") setStatus("Garage nur am Garagen-Ring (E oder G).", 1.4);
+        }
         if (input.consume("escape") && state.running && state.screen === "playing") {
             state.paused = !state.paused;
             setStatus(state.paused ? "Pause." : "Zurück auf der Straße.", 1.4);
@@ -253,7 +266,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             state.saveSettings?.();
             setStatus(`Kamera: ${{ near: "Nah", normal: "Normal", far: "Weit" }[nextMode]}`, 1.4);
         }
-        if (state.running && input.consume("p")) {
+        // P only toggles the in-run pause; menus, garage and game over keep their own flag (FLOW-P).
+        if (input.consume("p") && state.running && state.screen === "playing") {
             state.paused = !state.paused;
             setStatus(state.paused ? "Pause." : "Zurück auf der Straße.", 1.4);
         }
@@ -264,13 +278,13 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
 
         if (!state.running || state.paused || state.screen !== "playing") {
             physicsAccumulator = 0;
+            profiler.begin("particles");
             updateParticles(realDt);
+            profiler.end("particles");
             updateTimeOfDay(realDt, true);
             updateWeather(realDt, true);
             cameraSystem.update(realDt);
-            audio?.update(state, realDt);
-            renderHud(ui, state, world, traffic, police, roadblocks, eventPickups, hazards, helicopter);
-            post.render(realDt, state.player);
+            presentFrame(realDt);
             return;
         }
 
@@ -283,13 +297,101 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
         if (steps >= PHYSICS_MAX_STEPS) physicsAccumulator = 0;
 
+        profiler.begin("particles");
         updateParticles(realDt);
         updateSkidMarks(realDt);
+        profiler.end("particles");
         updateVehicleVisuals(realDt);
         cameraSystem.update(realDt);
+        presentFrame(realDt);
+    }
+
+    /** Audio, HUD and the render submit, each measured, then the profiler frame is closed. */
+    function presentFrame(realDt) {
+        profiler.begin("audio");
         audio?.update(state, realDt);
+        profiler.end("audio");
+        profiler.begin("hud");
         renderHud(ui, state, world, traffic, police, roadblocks, eventPickups, hazards, helicopter);
+        profiler.end("hud");
         post.render(realDt, state.player);
+        profiler.frame();
+    }
+
+    /**
+     * Bench support: runs `steps` fixed physics steps without rendering (camera and car meshes follow),
+     * so a pose can be reached quickly and then rendered once.
+     */
+    function simulate(steps, input) {
+        for (let i = 0; i < steps; i += 1) {
+            if (state.running && !state.paused && state.screen === "playing") stepPhysics(PHYSICS_DT, input);
+            updateParticles(PHYSICS_DT);
+            updateSkidMarks(PHYSICS_DT);
+            updateVehicleVisuals(PHYSICS_DT);
+            cameraSystem.update(PHYSICS_DT);
+        }
+    }
+
+    /** Places the player (bench poses): position, heading, standing still. */
+    function placePlayer(x, z, rotation) {
+        const player = state.player;
+        player.x = x;
+        player.z = z;
+        player.rotation = rotation;
+        player.vx = 0;
+        player.vz = 0;
+        player.speed = 0;
+        player.speedMag = 0;
+        playerCar.position.set(x, playerCar.position.y, z);
+        playerCar.rotation.y = rotation;
+    }
+
+    /** Sets the heat level directly (bench scenes, tests). */
+    function setHeat(level) {
+        updateWanted(level);
+    }
+
+    /** Forces a weather mode and holds it for `hold` seconds (bench scenes, tests). */
+    function setWeather(mode, hold = 600) {
+        if (!WEATHER_MODES[mode]) return;
+        state.weather.mode = mode;
+        state.weather.label = WEATHER_MODES[mode].label;
+        state.weather.timer = hold;
+        state.weather.intensity = mode === "clear" ? 0 : 1;
+        weatherFx.apply();
+    }
+
+    function entityCounts() {
+        return {
+            traffic: traffic.length,
+            police: police.length,
+            pickups: pickups.length,
+            roadblocks: roadblocks.length,
+            hazards: hazards.length,
+            eventPickups: eventPickups.length,
+        };
+    }
+
+    /** Everything the F3 panel shows, as plain JSON (window.__street.perf.snapshot()). */
+    function perfSnapshot() {
+        const info = renderer.info;
+        const shadow = post.getShadowStats?.() ?? null;
+        const shadowCalls = shadow?.calls ?? 0;
+        const shadowTriangles = shadow?.triangles ?? 0;
+        return {
+            tier: post.getQuality?.() ?? null,
+            seed: currentSeed(),
+            fps: state.debug.fps,
+            calls: { total: info.render.calls, main: info.render.calls - shadowCalls, shadow: shadowCalls },
+            triangles: { total: info.render.triangles, main: info.render.triangles - shadowTriangles, shadow: shadowTriangles },
+            programs: info.programs?.length ?? 0,
+            geometries: info.memory?.geometries ?? 0,
+            textures: info.memory?.textures ?? 0,
+            systems: profiler.snapshot(),
+            profiledFrames: profiler.frames,
+            entities: entityCounts(),
+            slipAngle: state.player.slipAngle ?? null,
+        };
     }
 
     function updatePickups(dt) {
@@ -407,6 +509,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
     }
 
+    // Persistent hazards (fallen lamp, closure barrier) hit at most once per cooldown and act as solid
+    // obstacles in between; before this every overlapping physics step dealt full damage (SIM-M1).
+    const HAZARD_HIT_COOLDOWN = 1.2;
+
     function updateHazards(dt) {
         for (let index = hazards.length - 1; index >= 0; index -= 1) {
             const hazard = hazards[index];
@@ -418,6 +524,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             }
             hazard.life -= dt;
             hazard.mesh.material.opacity = Math.max(0.18, hazard.life / hazard.maxLife);
+            if (hazard.hitCooldown > 0) hazard.hitCooldown = Math.max(0, hazard.hitCooldown - dt);
             if (distanceSq(state.player.x, state.player.z, hazard.x, hazard.z) < (hazard.radius + (state.player.radius ?? CONFIG.player.radius)) ** 2) {
                 if (hazard.type === "debris") {
                     playerSystem.damage((hazard.damage ?? 2.2) + Math.abs(state.player.speed) * 0.1, "hazard");
@@ -429,17 +536,21 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
                         hazards.splice(index, 1);
                     }
                 } else if (hazard.type === "fallenLamp") {
-                    playerSystem.damage(3.5 + Math.abs(state.player.speed) * 0.16, "hazard");
-                    applySpeedFactor(state.player, hazard.slowdown ?? 0.52);
-                    state.cameraShake = Math.max(state.cameraShake, 0.22);
-                    spawnParticle(hazard.x, hazard.z, hazard.color ?? "#ffe08a", 12);
-                    setStatus("Gefallene Laterne blockiert die Spur.", 1.4);
+                    const speed = Math.abs(state.player.speed);
+                    pushOutOfHazard(hazard);
+                    if (hitPersistentHazard(hazard, 3.5 + speed * 0.16, hazard.slowdown ?? 0.52)) {
+                        state.cameraShake = Math.max(state.cameraShake, 0.22);
+                        spawnParticle(hazard.x, hazard.z, hazard.color ?? "#ffe08a", 12);
+                        setStatus("Gefallene Laterne blockiert die Spur.", 1.4);
+                    }
                 } else if (hazard.type === "closureBarrier") {
-                    playerSystem.damage(4 + Math.abs(state.player.speed) * 0.2, "hazard");
-                    applySpeedFactor(state.player, 0.32);
-                    state.cameraShake = Math.max(state.cameraShake, 0.28);
-                    spawnParticle(hazard.x, hazard.z, "#ff9c45", 14);
-                    setStatus("Sperrung blockiert die Route.", 1.4);
+                    const speed = Math.abs(state.player.speed);
+                    pushOutOfHazard(hazard);
+                    if (hitPersistentHazard(hazard, 4 + speed * 0.2, 0.32)) {
+                        state.cameraShake = Math.max(state.cameraShake, 0.28);
+                        spawnParticle(hazard.x, hazard.z, "#ff9c45", 14);
+                        setStatus("Sperrung blockiert die Route.", 1.4);
+                    }
                 } else {
                     playerSystem.damage(5 + Math.abs(state.player.speed) * 0.28, "hazard");
                     applySpeedFactor(state.player, 0.35);
@@ -457,6 +568,38 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
                 hazards.splice(index, 1);
             }
         }
+    }
+
+    /**
+     * One hit from a hazard that stays on the road: damage once per HAZARD_HIT_COOLDOWN,
+     * the slowdown only on the very first contact. Returns true when it hit.
+     */
+    function hitPersistentHazard(hazard, damage, slowdown) {
+        if (hazard.hitCooldown > 0) return false;
+        hazard.hitCooldown = HAZARD_HIT_COOLDOWN;
+        playerSystem.damage(damage, "hazard");
+        if (!hazard.touched) applySpeedFactor(state.player, slowdown);
+        hazard.touched = true;
+        return true;
+    }
+
+    /** Pushes the player out of a hazard's circle along the hazard -> player normal and drops the inward velocity. */
+    function pushOutOfHazard(hazard) {
+        const player = state.player;
+        const radius = player.radius ?? CONFIG.player.radius;
+        const dx = player.x - hazard.x;
+        const dz = player.z - hazard.z;
+        const distance = Math.sqrt(dx * dx + dz * dz);
+        // Dead centre: leave backwards, against the heading.
+        const nx = distance > 0.001 ? dx / distance : -Math.sin(player.rotation);
+        const nz = distance > 0.001 ? dz / distance : -Math.cos(player.rotation);
+        const overlap = hazard.radius + radius - distance + 0.05;
+        if (overlap <= 0) return;
+        player.x += nx * overlap;
+        player.z += nz * overlap;
+        cancelNormalVelocity(player, nx, nz);
+        player.speed = Math.sin(player.rotation) * player.vx + Math.cos(player.rotation) * player.vz;
+        player.speedMag = Math.sqrt(player.vx * player.vx + player.vz * player.vz);
     }
 
     function updateHelicopter(dt) {
@@ -495,26 +638,38 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
     }
 
+    /**
+     * True when the active mission owns the E key at this POI: a hand-in that is ready there.
+     * (A failed mission retries with X anywhere, so it never claims E at a POI.)
+     */
+    function poiClaimedByMission(poi) {
+        const mission = state.mission;
+        if (mission.failed || !mission.turnInReady) return false;
+        const target = missionSystem.currentTurnInTarget();
+        return Boolean(target) && distanceSq(target.x, target.z, poi.x, poi.z) < 1;
+    }
+
+    // Runs after missionSystem.interact, so a mission hand-in at a POI gets E first (BUG-POI1).
     function updatePoiEffects(dt, input) {
         state.garageCooldown = Math.max(0, state.garageCooldown - dt);
         state.safehouseCooldown = Math.max(0, state.safehouseCooldown - dt);
-        state.actionPrompt = "";
+        state.safehouseBribeCooldown = Math.max(0, (state.safehouseBribeCooldown ?? 0) - dt);
 
         const garage = getPoi("garage");
         const safehouse = getPoi("safehouse");
         const fuel = getPoi("fuel");
         const nearGarage = distanceTo(garage.x, garage.z) < CONFIG.map.poiRadius;
         const nearSafehouse = distanceTo(safehouse.x, safehouse.z) < CONFIG.map.poiRadius;
-        const missionTurnInTarget = missionSystem.currentTurnInTarget();
-        const missionUsesSafehouse = missionTurnInTarget && distanceSq(missionTurnInTarget.x, missionTurnInTarget.z, safehouse.x, safehouse.z) < 1;
+        const chased = state.wanted.status === "CHASE";
+        state.atGarage = nearGarage;
 
-        if (nearGarage) {
+        if (nearGarage && !poiClaimedByMission(garage)) {
             state.actionPrompt = "E Garage öffnen";
             if (input.consume("e")) openGarage();
-        }
 
-        if (nearGarage && state.garageCooldown <= 0) {
-            if (state.player.health < getMaxHealth() || state.player.nitro < getNitroMax() - 4) {
+            // No free repairs in the middle of a chase (GP-EXPL-GARAGE).
+            const needsService = state.player.health < getMaxHealth() || state.player.nitro < getNitroMax() - 4;
+            if (state.garageCooldown <= 0 && !chased && needsService) {
                 state.mission.repairCount += 1;
                 state.player.health = Math.min(getMaxHealth(), state.player.health + 18);
                 state.player.nitro = Math.min(getNitroMax(), state.player.nitro + 20);
@@ -522,28 +677,48 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
                 setStatus("Garage: Reparatur und Nitro aufgefüllt.", 2);
             }
         }
-        if (nearSafehouse && state.wanted.level > 0 && !missionUsesSafehouse) {
-            state.actionPrompt = state.safehouseCooldown > 0
-                ? "E Safehouse: Kontakt für $120 bestechen"
-                : "Safehouse: Heat-Kontakt aktiv";
-            if (input.consume("e")) {
-                if (spendCash(120)) {
-                    updateWanted(state.wanted.level - 1);
-                    state.safehouseCooldown = 1.8;
-                    setStatus("Safehouse: Heat reduziert.", 2);
-                    audio?.upgrade();
-                } else {
-                    setStatus("Nicht genug Cash für den Safehouse-Kontakt.", 1.6);
-                    audio?.denied();
-                }
-            } else if (state.safehouseCooldown <= 0) {
-                updateWanted(state.wanted.level - 1);
-                state.safehouseCooldown = 4.5;
-                setStatus("Safehouse: Heat reduziert.", 2);
-            }
+        if (nearSafehouse && state.wanted.level > 0 && !poiClaimedByMission(safehouse)) {
+            updateSafehouse(input, chased);
         }
         if (distanceTo(fuel.x, fuel.z) < CONFIG.map.poiRadius && state.player.nitro < getNitroMax()) {
             state.player.nitro = Math.min(getNitroMax(), state.player.nitro + dt * 16);
+        }
+    }
+
+    // Safehouse contact (GP-EXPL-SAFEHOUSE): nothing while cops are on you. Otherwise heat drops by one
+    // every 4.5 s, and E pays $120 to skip that wait, at most once per bribe cooldown.
+    const SAFEHOUSE_TICK = 4.5;
+    const SAFEHOUSE_BRIBE_COOLDOWN = 1.8;
+
+    function updateSafehouse(input, chased) {
+        if (chased) {
+            state.actionPrompt = "Safehouse: erst die Verfolger abschütteln";
+            input.consume("e");
+            return;
+        }
+        state.actionPrompt = state.safehouseBribeCooldown > 0
+            ? "Safehouse: Kontakt meldet sich gleich wieder"
+            : "E Safehouse: Kontakt für $120 bestechen";
+        if (input.consume("e")) {
+            if (state.safehouseBribeCooldown > 0) {
+                audio?.denied();
+            } else if (spendCash(120)) {
+                updateWanted(state.wanted.level - 1);
+                state.safehouseBribeCooldown = SAFEHOUSE_BRIBE_COOLDOWN;
+                // The bribe replaces the free tick instead of stacking with it.
+                state.safehouseCooldown = SAFEHOUSE_TICK;
+                setStatus("Safehouse: Heat reduziert.", 2);
+                audio?.upgrade();
+            } else {
+                setStatus("Nicht genug Cash für den Safehouse-Kontakt.", 1.6);
+                audio?.denied();
+            }
+            return;
+        }
+        if (state.safehouseCooldown <= 0) {
+            updateWanted(state.wanted.level - 1);
+            state.safehouseCooldown = SAFEHOUSE_TICK;
+            setStatus("Safehouse: Heat reduziert.", 2);
         }
     }
 
@@ -1247,7 +1422,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             return;
         }
         state.upgrades[id] += 1;
-        if (id === "armor") state.player.health = Math.min(getMaxHealth(), state.player.health + 28);
+        // Armor raises max health only; it is no instant repair (GP-EXPL-GARAGE).
         if (id === "nitro") state.player.nitro = Math.min(getNitroMax(), state.player.nitro + 34);
         spawnParticle(state.player.x, state.player.z, "#c9a5ff", 18);
         setStatus(`${UPGRADES[id].label} Level ${state.upgrades[id]} installiert.`, 2);
@@ -1289,7 +1464,40 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         persistProfile();
     }
 
+    /** G and the number keys work in menu and garage, and during a run only inside the garage ring (BUG-UI1). */
+    function garageKeysAllowed() {
+        if (state.screen === "garage" || state.screen === "menu") return true;
+        return state.screen === "playing" && Boolean(state.atGarage);
+    }
+
+    /** Number-key car swap: refused mid-run away from the garage. */
+    function switchCarByKey(index) {
+        if (!garageKeysAllowed()) {
+            if (state.screen === "playing") setStatus("Autowechsel nur in der Garage.", 1.4);
+            return;
+        }
+        playerSystem.switchCar(index);
+    }
+
+    /**
+     * Tab hidden: flush the save, pause a running run (rAF stops, the chase must not continue unseen)
+     * and suspend the audio context. Visible again: audio resumes, the run stays paused until the player continues.
+     * With keepRunningHidden (?audiotest, ?bench) only the save is flushed.
+     */
+    function setHidden(hidden) {
+        if (hidden) flushProfile();
+        // ?audiotest / ?bench: the Browser pane is often hidden; scripted checks need a live run and audio graph.
+        if (keepRunningHidden) return;
+        if (hidden && state.running && state.screen === "playing" && !state.paused) {
+            state.paused = true;
+            setStatus("Pause.", 1.4);
+        }
+        audio?.setSuspended?.(hidden);
+    }
+
     function openGarage() {
+        // Opening from the game-over screen must take its overlay down (BUG-R4).
+        if (state.screen === "gameover") hideGameOver(ui);
         state.lastScreen = state.screen === "garage" ? state.lastScreen : state.screen;
         state.screen = "garage";
         state.paused = true;
@@ -1426,11 +1634,19 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         depthWrite: false,
     });
     const flameGeometry = new THREE.ConeGeometry(0.16, 1, 8).rotateX(-Math.PI / 2);
+    markShared(flameGeometry, flameMaterial);
+    // Player effects live in a group flagged persistent: replaceCarModel (reset, car switch) keeps it
+    // attached and does not dispose it (BUG-FX1: the flames used to be detached on the first reset).
+    const playerFx = new THREE.Group();
+    playerFx.name = "playerFx";
+    playerFx.userData.persistent = true;
+    playerCar.add(playerFx);
+    playerCar.userData.fx = playerFx;
     const flames = [-1, 1].map((side) => {
         const flame = new THREE.Mesh(flameGeometry, flameMaterial);
         flame.visible = false;
         flame.userData.side = side;
-        playerCar.add(flame);
+        playerFx.add(flame);
         return flame;
     });
     let trailTimer = 0;
@@ -1525,6 +1741,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             state.debug.triangles = renderer.info.render.triangles;
             state.debug.geometries = renderer.info.memory.geometries;
             state.debug.textures = renderer.info.memory.textures;
+            // The full snapshot (ms per system, shadow calls, programs) only while the F3 panel is open.
+            if (state.debug.enabled) {
+                state.debug.perf = perfSnapshot();
+                state.debug.revision = (state.debug.revision ?? 0) + 1;
+            }
             debugClock.frames = 0;
             debugClock.timer = 0;
         }
@@ -1717,10 +1938,24 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
     }
 
+    // The pole (5.8 m) falls sideways, away from the car that hit it: its contact circle sits beside the
+    // car's line instead of on top of it, and a short warning keeps the breaking impact from also counting as a hit.
+    const FALLEN_LAMP = { length: 5.8, offset: 3.6, radius: 2, warn: 0.6 };
+
     function spawnFallenLampHazard(obstacle, color) {
-        const horizontal = Math.random() < 0.5;
+        const player = state.player;
+        const moving = (player.speedMag ?? 0) > 0.5;
+        const travelX = moving ? player.vx / player.speedMag : Math.sin(player.rotation);
+        const travelZ = moving ? player.vz / player.speedMag : Math.cos(player.rotation);
+        // Perpendicular to the travel direction, flipped to the side the player is not on.
+        let sideX = travelZ;
+        let sideZ = -travelX;
+        if ((player.x - obstacle.x) * sideX + (player.z - obstacle.z) * sideZ > 0) {
+            sideX = -sideX;
+            sideZ = -sideZ;
+        }
         const mesh = new THREE.Mesh(
-            horizontal ? new THREE.BoxGeometry(5.8, 0.22, 0.34) : new THREE.BoxGeometry(0.34, 0.22, 5.8),
+            new THREE.BoxGeometry(0.34, 0.22, FALLEN_LAMP.length),
             createMaterial("#2d333b", {
                 roughness: 0.52,
                 metalness: 0.22,
@@ -1730,15 +1965,20 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
                 opacity: 0.82,
             })
         );
-        mesh.position.set(obstacle.x, 0.18, obstacle.z);
+        // The pole's foot stays at the lamp's base; the box's long axis points along the fall direction.
+        mesh.position.set(obstacle.x + sideX * FALLEN_LAMP.length / 2, 0.18, obstacle.z + sideZ * FALLEN_LAMP.length / 2);
+        mesh.rotation.y = Math.atan2(sideX, sideZ);
         scene.add(mesh);
         hazards.push({
             mesh,
-            x: obstacle.x,
-            z: obstacle.z,
-            radius: horizontal ? 2.8 : 2.1,
+            x: obstacle.x + sideX * FALLEN_LAMP.offset,
+            z: obstacle.z + sideZ * FALLEN_LAMP.offset,
+            radius: FALLEN_LAMP.radius,
             life: 8.5,
             maxLife: 8.5,
+            warn: FALLEN_LAMP.warn,
+            hitCooldown: 0,
+            touched: false,
             type: "fallenLamp",
             color,
             slowdown: 0.42,
@@ -1839,7 +2079,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     return {
         reset,
         update,
-        switchCar: playerSystem.switchCar,
+        switchCar: switchCarByKey,
+        setHidden,
         startRun,
         openMenu,
         openGarage,
@@ -1848,6 +2089,16 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         buyOrSelectCar,
         setLookOption,
         resetProfile,
+        // Measurement and bench hooks (also used by the headless test runtime).
+        simulate,
+        placePlayer,
+        setHeat,
+        setWeather,
+        perfSnapshot,
+        entityCounts,
+        entities: { traffic, police, pickups, roadblocks, hazards, eventPickups },
+        playerCar,
+        missions: missionSystem,
         // Dev-only handles for in-browser checks.
         debug: import.meta.env?.DEV ? { startRace: raceSystem.start, tags: tagSystem.tags, traffic, police, missions: missionSystem } : null,
     };

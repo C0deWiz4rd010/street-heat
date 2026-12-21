@@ -5,6 +5,7 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { installShadowCounter, profiler } from "./core/profiler.js";
 
 const QUALITY_KEY = "street-heat-quality";
 
@@ -120,6 +121,7 @@ function loadQuality() {
 export function createRenderPipeline({ renderer, scene, camera, sun }) {
     let quality = loadQuality();
     renderer.info.autoReset = false;
+    const shadowStats = installShadowCounter(renderer);
 
     const composer = new EffectComposer(renderer);
     composer.addPass(new RenderPass(scene, camera));
@@ -188,13 +190,16 @@ export function createRenderPipeline({ renderer, scene, camera, sun }) {
         }
     }
 
-    function setQuality(level) {
+    /** `persist: false` is used by URL overrides (?tier), which must not touch the saved choice. */
+    function setQuality(level, { persist = true } = {}) {
         if (!QUALITY_LEVELS[level]) return;
         quality = level;
-        try {
-            localStorage.setItem(QUALITY_KEY, level);
-        } catch {
-            // ignore blocked storage
+        if (persist) {
+            try {
+                localStorage.setItem(QUALITY_KEY, level);
+            } catch {
+                // ignore blocked storage
+            }
         }
         applyQuality();
     }
@@ -276,7 +281,10 @@ export function createRenderPipeline({ renderer, scene, camera, sun }) {
         sky.position.copy(camera.position);
 
         renderer.info.reset();
+        shadowStats.reset();
+        profiler.begin("submit");
         composer.render(dt);
+        profiler.end("submit");
         renderer.toneMappingExposure = baseExposure;
     }
 
@@ -306,6 +314,8 @@ export function createRenderPipeline({ renderer, scene, camera, sun }) {
         cycleQuality,
         getQuality: () => quality,
         getQualityConfig: () => QUALITY_LEVELS[quality],
+        /** Draw calls and triangles of the shadow pass in the last rendered frame. */
+        getShadowStats: () => shadowStats,
         setAtmosphere,
         setDaylight,
         setSpeed,

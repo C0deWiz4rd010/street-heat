@@ -4,21 +4,11 @@ import { markShared } from "./effects.js";
 import { clamp } from "./util/math.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { createMaterial } from "./vehicles.js";
+import { mulberry32 } from "./core/rng.js";
 
 const WORLD_SEED = 0x57ee7;
 const NEON_COLORS = [[1.7, 0.18, 0.95], [0.15, 1.3, 1.7], [0.95, 0.35, 1.8]];
 const LAMP_TINTS = { downtown: "#ff7ad9", industrial: "#ff9a3c", park: "#ffd9a0", harbor: "#7fc4ff" };
-
-function mulberry32(seed) {
-    let a = seed >>> 0;
-    return () => {
-        a = (a + 0x6d2b79f5) >>> 0;
-        let t = a;
-        t = Math.imul(t ^ (t >>> 15), t | 1);
-        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-}
 
 let random = mulberry32(WORLD_SEED);
 
