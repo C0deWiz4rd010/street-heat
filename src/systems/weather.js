@@ -1,70 +1,75 @@
 import * as THREE from "three";
 import { WEATHER_MODES } from "../config.js";
 import { distanceSq } from "../util/math.js";
+import { dawnFactor } from "./night.js";
 
 /**
- * Atmosphere: day/night easing, weather colours and lights, wet roads, storm lightning, industrial steam.
- * `apply()` re-evaluates the visuals (called on weather and phase changes); `update(dt)` runs every frame.
+ * Atmosphere under permanent night: weather colours and fog, moonlight and hemisphere fill, wet roads,
+ * storm lightning, industrial steam. Over the last 10 % of the night only the hemisphere colour brightens
+ * towards dawn (no sun path). `apply()` re-evaluates the visuals; `update(dt)` runs every frame.
  */
 export function createWeatherSystem({ state, scene, renderer, lights, post, audio, world, effects }) {
     const visualColor = new THREE.Color();
     const NIGHT_TINT = new THREE.Color("#071018");
-    const SUN_DAY = new THREE.Color("#fff7df");
-    const SUN_DUSK = new THREE.Color("#ff8a4a");
-    const GLOW_DAY = new THREE.Color("#63c8ff");
-    const GLOW_NIGHT = new THREE.Color("#69d0ff");
-    const lerp = (a, b, t) => a + (b - a) * t;
+    const HEMI_NIGHT = new THREE.Color("#cfd8ff");
+    const HEMI_DAWN = new THREE.Color("#ffd9b8");
+    const MOON = new THREE.Color("#fff7df");
     let lightningTimer = 0;
     let secondFlash = 0;
+    // The per-frame call only re-evaluates when the weather mode or the dawn factor changed (no garbage).
+    let appliedMode = null;
+    let appliedDawn = -1;
 
-    function apply() {
+    /** `force` false: skip unless the mode changed or dawn moved by more than 0.002. */
+    function apply(force = true) {
         const mode = state.weather.mode;
+        const dawn = dawnFactor(state.time.cycle ?? 0);
+        if (!force && mode === appliedMode && Math.abs(dawn - appliedDawn) <= 0.002) return;
+        appliedMode = mode;
+        appliedDawn = dawn;
         const weather = WEATHER_MODES[mode] ?? WEATHER_MODES.clear;
-        const day = state.time.daylight ?? 1;
-        const smoothDay = day * day * (3 - 2 * day);
-        const n = 1 - smoothDay;
-        visualColor.set(weather.color).lerp(NIGHT_TINT, 0.38 * n);
+        visualColor.set(weather.color).lerp(NIGHT_TINT, 0.38);
         scene.background = visualColor;
         if (scene.fog) {
             scene.fog.color.copy(visualColor);
             const fogNear = mode === "fog" ? 20 : mode === "storm" ? 28 : 48;
             const fogFar = mode === "fog" ? 72 : mode === "storm" ? 102 : 130;
-            scene.fog.near = fogNear * (1 - 0.08 * n);
-            scene.fog.far = fogFar * (1 - 0.1 * n);
+            scene.fog.near = fogNear * 0.92;
+            scene.fog.far = fogFar * 0.9;
         }
         if (lights) {
-            lights.ambient.intensity = lerp(mode === "storm" ? 0.92 : 1.25, 0.7, n);
-            lights.sun.intensity = lerp(mode === "storm" ? 2.6 : 4.8, mode === "storm" ? 0.85 : 0.55, n);
-            lights.sun.color.copy(SUN_DAY).lerp(SUN_DUSK, 4 * smoothDay * n * 0.9);
-            lights.nightGlow.intensity = lerp(mode === "fog" ? 1.05 : 0.9, 1.7, n);
-            lights.nightGlow.color.copy(GLOW_DAY).lerp(GLOW_NIGHT, n);
+            // +0.1 over the old night fill: it replaces the ambient specular of the removed scene.environment (GPU-M1).
+            lights.ambient.intensity = 0.8;
+            lights.ambient.color.copy(HEMI_NIGHT).lerp(HEMI_DAWN, dawn);
+            lights.sun.intensity = mode === "storm" ? 0.85 : 0.55;
+            lights.sun.color.copy(MOON);
         }
-        renderer.toneMappingExposure = lerp(mode === "storm" ? 0.98 : 1.08, 0.92, n);
-        post.setAtmosphere(visualColor, n, mode);
-        post.setDaylight(smoothDay);
+        renderer.toneMappingExposure = 0.92;
+        post.setAtmosphere(visualColor, mode);
     }
 
-    /** Per-frame: ease day/night and wetness, run storm lightning, animate the world. */
+    /** Per-frame: ease wetness, run storm lightning, animate the world. */
     // Industrial steam: smokestack and tank vents puff while the player is nearby.
     const steamSources = [{ x: -38, z: 38, y: 15 }, ...world.obstacles.filter((o) => o.type === "tank").map((o) => ({ x: o.x, z: o.z, y: 3.9 }))];
+    // Puff options per source, built once (no object per puff).
+    for (const source of steamSources) {
+        const tall = source.y > 8;
+        source.puff = Object.freeze({ y: source.y, color: "#dfe4ea", alpha: 0.22, size: tall ? 3.2 : 1.6, grow: 2.4, life: 2.2, rise: tall ? 2.2 : 1.1 });
+    }
     let steamTimer = 0;
 
     function updateSteam(dt) {
         steamTimer -= dt;
         if (steamTimer > 0) return;
-        steamTimer = 0.32 / Math.max(0.3, post.getQualityConfig().particleDensity ?? 1);
+        steamTimer = 0.32 / Math.max(0.3, post.getQualityConfig().particleScale ?? 1);
         for (const source of steamSources) {
             if (distanceSq(state.player.x, state.player.z, source.x, source.z) > 70 * 70) continue;
-            effects.spawnSmoke(source.x, source.z, { y: source.y, color: "#dfe4ea", alpha: 0.22, size: source.y > 8 ? 3.2 : 1.6, grow: 2.4, life: 2.2, rise: source.y > 8 ? 2.2 : 1.1 });
+            effects.spawnSmoke(source.x, source.z, source.puff);
         }
     }
 
     function update(dt) {
         updateSteam(dt);
-        const targetDay = state.time.phase === "night" ? 0 : 1;
-        const day = state.time.daylight ?? targetDay;
-        const step = dt / 9;
-        state.time.daylight = day < targetDay ? Math.min(targetDay, day + step) : Math.max(targetDay, day - step);
 
         const mode = state.weather.mode;
         const wetTarget = mode === "rain" || mode === "storm" ? 1 : mode === "fog" ? 0.35 : 0;
@@ -87,8 +92,8 @@ export function createWeatherSystem({ state, scene, renderer, lights, post, audi
             if (secondFlash <= 0) post.flashLightning(0.7);
         }
 
-        apply();
-        world.updateVisuals(dt, 1 - state.time.daylight, state.weather.wetness);
+        apply(false);
+        world.updateVisuals(dt, 1, state.weather.wetness);
     }
 
     return { apply, update };

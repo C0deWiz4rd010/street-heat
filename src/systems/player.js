@@ -1,6 +1,6 @@
 import { CAR_MODELS, CONFIG, DISTRICTS, VEHICLE_PHYSICS, WEATHER_MODES } from "../config.js";
 import { cancelNormalVelocity, deriveSpec, glancingWallImpact, headOnDamp, applyOffroadPerk, damageLevel, playerRadius, stepVehicle, surfaceAt, trackDriftSession } from "../physics/vehicle.js";
-import { resolveLook } from "../data/looks.js";
+import { currentLook } from "../state.js";
 import { armorDamageFactor } from "../economy.js";
 import { clamp, lerp, wrapAngle } from "../util/math.js";
 import { createContact, propContact, pushOutCar, setCarCircles } from "../world/collision.js";
@@ -35,6 +35,9 @@ const WALL_ALIGN_RATE = 10;
 // Crash effects: crashFx strength = inward speed / sound, plus a spark burst.
 const WALL_FX = { sound: 22, color: "#ff6a4f", particles: 16 };
 const PROP_FX = { sound: 26, color: "#ffc64d", particles: 18 };
+// Damage smoke (constant options: no object per puff).
+const SMOKE_WRECKED = Object.freeze({ color: "#15171c", y: 1.1, alpha: 0.55, size: 1.7, life: 0.9 });
+const SMOKE_DAMAGED = Object.freeze({ color: "#4a4e57", y: 1.0, alpha: 0.38, size: 1.4, life: 0.8 });
 
 /**
  * Stick/touch steering: |s|^1.6 response, scaled down to 65 % at top speed, smoothed at 18/s.
@@ -91,6 +94,10 @@ export function createPlayerSystem({
     const stepOut = { fwd: 0, lat: 0, fwdX: 0, fwdZ: 1, latX: 1, latZ: 0, sliding: false };
     const wallContact = createContact();
     const propHit = { obstacle: null, cx: 0, cz: 0, radius: 0 };
+    // deriveSpec input and output, the off-road blended surface: one object each, rewritten every step (PERF-R6).
+    const specInput = { upgrades: null, weatherGrip: 1, surface: null, inShortcut: false, shortcutBoost: 0, noBrake: false };
+    const spec = {};
+    const perkSurface = {};
 
     function update(dt, input) {
         const model = CAR_MODELS[state.playerModelIndex];
@@ -102,19 +109,18 @@ export function createPlayerSystem({
         player.wallHitCooldown = Math.max(0, (player.wallHitCooldown ?? 0) - dt);
         const district = state.district ?? DISTRICTS[0];
         const inShortcut = district.id === "park" && isInsideShortcutZone(player.x, player.z);
-        const surface = applyOffroadPerk(surfaceAt(player.x, player.z, district.id, inShortcut), model);
+        const surface = applyOffroadPerk(surfaceAt(player.x, player.z, district.id, inShortcut), model, perkSurface);
         const gripLevel = state.upgrades.grip;
         const nitroLevel = state.upgrades.nitro;
         const weatherGrip = WEATHER_MODES[state.weather.mode]?.grip ?? 1;
         const mass = model.mass ?? 1.0;
-        const spec = deriveSpec(model, {
-            upgrades: state.upgrades,
-            weatherGrip,
-            surface,
-            inShortcut,
-            shortcutBoost: district.shortcutBoost ?? 0,
-            noBrake: Math.abs(state.modifiers?.noBrake ?? 0) > 0,
-        });
+        specInput.upgrades = state.upgrades;
+        specInput.weatherGrip = weatherGrip;
+        specInput.surface = surface;
+        specInput.inShortcut = inShortcut;
+        specInput.shortcutBoost = district.shortcutBoost ?? 0;
+        specInput.noBrake = Math.abs(state.modifiers?.noBrake ?? 0) > 0;
+        deriveSpec(model, specInput, spec);
         const maxSpeed = spec.maxSpeed;
         player.surface = surface.id;
         // The car's normal cap with engine upgrades (no surface, nitro or shortcut): camera FOV and shake (CAM-4).
@@ -164,7 +170,7 @@ export function createPlayerSystem({
 
         if (nitro) {
             player.nitro = Math.max(0, player.nitro - (dt * CONFIG.player.nitroBurn) / (model.perks?.nitroTime ?? 1));
-            spawnParticle(player.x - newFwdX * 2, player.z - newFwdZ * 2, resolveLook(state.look, state.unlocks).flame.color, 2);
+            spawnParticle(player.x - newFwdX * 2, player.z - newFwdZ * 2, currentLook(state).flame.color, 2);
         } else {
             const districtNitro = district.nitroRegenBonus ?? 0;
             const shortcutNitro = inShortcut ? 0.95 : 0;
@@ -341,10 +347,10 @@ export function createPlayerSystem({
         if (level === 2) {
             player.damageTimer = 0.16;
             effects.spawnSparks(x, z, 2, 0.4);
-            effects.spawnSmoke(x, z, { color: "#15171c", y: 1.1, alpha: 0.55, size: 1.7, life: 0.9 });
+            effects.spawnSmoke(x, z, SMOKE_WRECKED);
         } else {
             player.damageTimer = 0.22;
-            effects.spawnSmoke(x, z, { color: "#4a4e57", y: 1.0, alpha: 0.38, size: 1.4, life: 0.8 });
+            effects.spawnSmoke(x, z, SMOKE_DAMAGED);
         }
     }
 
@@ -421,7 +427,7 @@ export function createPlayerSystem({
         const driftIntensity = Math.min(1, player.drift);
         const rearX = player.x - Math.sin(player.rotation) * 1.7;
         const rearZ = player.z - Math.cos(player.rotation) * 1.7;
-        effects.addSkid(rearX, rearZ, player.rotation, model.width * 0.45, 0.2 + driftIntensity * 0.1);
+        effects.addSkid(rearX, rearZ, player.rotation, model.width * 0.45, 0.2 + driftIntensity * 0.1, player);
     }
 
     function spawnDriftSmoke(x, z) {

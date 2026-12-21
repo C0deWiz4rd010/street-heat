@@ -7,7 +7,7 @@ const lerp = (a, b, t) => a + (b - a) * t;
  * Derives the per-frame vehicle parameters from the car model, upgrades and the environment.
  * Pure data in, pure data out, so the physics can be tested without a renderer.
  */
-export function deriveSpec(model, { upgrades = {}, weatherGrip = 1, surface, inShortcut = false, shortcutBoost = 0, noBrake = false }) {
+export function deriveSpec(model, { upgrades = {}, weatherGrip = 1, surface, inShortcut = false, shortcutBoost = 0, noBrake = false }, out = {}) {
     const engineLevel = upgrades.engine ?? 0;
     const gripLevel = upgrades.grip ?? 0;
     const nitroLevel = upgrades.nitro ?? 0;
@@ -16,32 +16,32 @@ export function deriveSpec(model, { upgrades = {}, weatherGrip = 1, surface, inS
     const brakeFactor = model.brakeFactor ?? 0.68;
     // The grip upgrade is tyre grip (and brakes), not a sharper steering rack.
     const tyreMu = P.tyreMu * (1 + gripLevel * P.tyreMuPerLevel);
-    return {
-        model,
-        mass,
-        engineLevel,
-        gripLevel,
-        nitroLevel,
-        weatherGrip,
-        surfaceGrip: surface.grip,
-        rolling: surface.rolling,
-        noBrake,
-        reverseFactor: CONFIG.player.reverseFactor,
-        maxSpeed: model.maxSpeed * engineMult * surface.speed + (inShortcut ? shortcutBoost : 0),
-        // Steering sharpness is judged against the road top speed, so grass or nitro do not change the rack.
-        steerRefSpeed: model.maxSpeed * engineMult,
-        acceleration: (model.acceleration / Math.sqrt(mass)) * (1 + engineLevel * P.accelPerLevel) * (0.92 + weatherGrip * 0.08) * surface.speed,
-        turnPower: model.turn * wheelbaseTurnFactor(model) * weatherGrip * (inShortcut ? 1.08 : 1),
-        tyreMu,
-        // Sideways force the tyres can hold with full rear grip (m/s^2).
-        maxLatAccel: tyreMu * P.tyreAccel * weatherGrip * surface.grip,
-        brakePower: (P.brakeBase + gripLevel * P.brakePerLevel) * brakeFactor * weatherGrip,
-        handbrakePower: P.handbrakeShare * P.brakeBase * brakeFactor * weatherGrip * surface.grip,
-        coastFriction: P.coastBase,
-        reverseAccel: ((model.acceleration * P.reverseAccelShare) / Math.sqrt(mass)) * (1 + engineLevel * 0.1),
-        tierEngineNitroBoost: engineLevel >= 3 ? 0.05 : 0,
-        tierGripBonus: gripLevel >= 3 ? 1 : 0,
-    };
+    // Written field by field into `out` (the player keeps one spec object: no 20-field object per step, PERF-R6).
+    out.model = model;
+    out.mass = mass;
+    out.engineLevel = engineLevel;
+    out.gripLevel = gripLevel;
+    out.nitroLevel = nitroLevel;
+    out.weatherGrip = weatherGrip;
+    out.surfaceGrip = surface.grip;
+    out.rolling = surface.rolling;
+    out.noBrake = noBrake;
+    out.reverseFactor = CONFIG.player.reverseFactor;
+    out.maxSpeed = model.maxSpeed * engineMult * surface.speed + (inShortcut ? shortcutBoost : 0);
+    // Steering sharpness is judged against the road top speed, so grass or nitro do not change the rack.
+    out.steerRefSpeed = model.maxSpeed * engineMult;
+    out.acceleration = (model.acceleration / Math.sqrt(mass)) * (1 + engineLevel * P.accelPerLevel) * (0.92 + weatherGrip * 0.08) * surface.speed;
+    out.turnPower = model.turn * wheelbaseTurnFactor(model) * weatherGrip * (inShortcut ? 1.08 : 1);
+    out.tyreMu = tyreMu;
+    // Sideways force the tyres can hold with full rear grip (m/s^2).
+    out.maxLatAccel = tyreMu * P.tyreAccel * weatherGrip * surface.grip;
+    out.brakePower = (P.brakeBase + gripLevel * P.brakePerLevel) * brakeFactor * weatherGrip;
+    out.handbrakePower = P.handbrakeShare * P.brakeBase * brakeFactor * weatherGrip * surface.grip;
+    out.coastFriction = P.coastBase;
+    out.reverseAccel = ((model.acceleration * P.reverseAccelShare) / Math.sqrt(mass)) * (1 + engineLevel * 0.1);
+    out.tierEngineNitroBoost = engineLevel >= 3 ? 0.05 : 0;
+    out.tierGripBonus = gripLevel >= 3 ? 1 : 0;
+    return out;
 }
 
 /**
@@ -326,12 +326,17 @@ export function cancelNormalVelocity(p, nx, nz) {
  * Pulls a soft surface toward asphalt by the car's `perks.offroad` share (0 = no help, 1 = grass drives like road).
  * Returns the surface unchanged for cars without the perk.
  */
-export function applyOffroadPerk(surface, model) {
+export function applyOffroadPerk(surface, model, out = null) {
     const share = model?.perks?.offroad ?? 0;
     if (!share) return surface;
     const road = SURFACES.road;
-    const mix = (key) => surface[key] + (road[key] - surface[key]) * share;
-    return { ...surface, grip: mix("grip"), rolling: mix("rolling"), speed: mix("speed") };
+    // `out` (optional) receives the blended surface instead of a new object.
+    const target = out ?? {};
+    for (const key in surface) target[key] = surface[key];
+    target.grip = surface.grip + (road.grip - surface.grip) * share;
+    target.rolling = surface.rolling + (road.rolling - surface.rolling) * share;
+    target.speed = surface.speed + (road.speed - surface.speed) * share;
+    return target;
 }
 
 /** 0 = fine, 1 = smoking (below half health), 2 = sparking (below a quarter). */

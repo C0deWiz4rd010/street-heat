@@ -5,7 +5,7 @@ Street Heat ist ein Neon-Noir-Fluchtspiel im Browser, gebaut mit Three.js und Vi
 ## Features
 
 - **Fahren:** Velocity-basierte Physik mit Drift, Trail-Braking, Nitro, Untergründen (Straße, Pflaster, Schotter, Dock, Gras) und zehn Autos mit eigenem Charakter (vier Klassiker, Hornet, vier Bezirks-Signaturautos freischaltbar über Ruf, das Endgame-Auto Wraith) samt kleinen Perks (Wraith: Polizei sieht dich schlechter, Scarab: Offroad-Grip, Forge: längerer Nitro). Beschädigte Autos qualmen und funken.
-- **Stadt:** Vier Bezirke (Downtown, Industrial, Park, Harbor) mit eigener Tonart, Lichtfarbe und Details. Tag/Nacht-Übergang, Regen, Nebel und Gewitter mit Blitzen. Fester Seed, die Karte sieht immer gleich aus.
+- **Stadt:** Vier Bezirke (Downtown, Industrial, Park, Harbor) mit eigener Tonart, Lichtfarbe und Details. Dauer-Nacht (eine Nacht von 22:00 bis zum Morgengrauen), Regen, Nebel und Gewitter mit Blitzen. Fester Seed, die Karte sieht immer gleich aus.
 - **Polizei:** Verfolgung über das Straßennetz (A\*), Sichtlinie und Suchverhalten, Rollen (Tail, Flank, Ram, PIT, Zange, Blocker), Roadblocks, Spike-Strips mit Vorwarnung, EMP, Helikopter bei Heat 5.
 - **Missionen:** Missionsketten pro Bezirk (deklarativ in `src/data/missions.js`), Boss-Aufträge, Modifier („Nachtfahrt“, „Keine Bremse“, „Erzwungene Verfolgung“, „Zeitangriff“) und ein echter Fail-State mit Wiederholen gegen Cash.
 - **Events und Sammelobjekte:** Welt-Events, illegale Straßenrennen gegen KI-Rivalen, 40 Graffiti-Tags (10 pro Bezirk).
@@ -34,7 +34,7 @@ Im Controller-Menü bewegt das Steuerkreuz den Fokus, A bestätigt, B geht zurü
 
 ## Einstellungen
 
-Lautstärke (Gesamt, Musik, Effekte), Grafikqualität (Niedrig, Mittel, Hoch), Kamera, Screen-Shake, reduzierte Bewegung (folgt `prefers-reduced-motion`), Ton aus, Tastenbelegung und Tutorial zurücksetzen. Sie liegen unter dem eigenen Storage-Key `street-heat-settings`.
+Lautstärke (Gesamt, Musik, Effekte), Grafikqualität (Automatisch, Hoch, Niedrig, Mobil; `?tier=high|low|mobile` überschreibt sie nur für die Sitzung), Bildrate begrenzen (30 FPS, auf Touch-Geräten standardmäßig an), Kamera, Screen-Shake, reduzierte Bewegung (folgt `prefers-reduced-motion`), Ton aus, Tastenbelegung und Tutorial zurücksetzen. Sie liegen unter dem eigenen Storage-Key `street-heat-settings`.
 
 ## Entwicklung
 

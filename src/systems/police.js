@@ -51,6 +51,18 @@ export function createPoliceSystem({
 }) {
     const bodyContact = createBodyContact();
     let nextPoliceId = 0;
+    // Scratch objects reused every step (PERF-R6, PERF-2): the move target, the retired list and the
+    // offset to the nearest cop (state.nearestPoliceOffset points at it while a cop exists).
+    const next = { x: 0, z: 0 };
+    const retiredAgents = [];
+    const nearestOffset = { x: 0, z: 0 };
+
+    /** Cops that are not driving off (counted with a loop, no filtered array). */
+    function countActive() {
+        let active = 0;
+        for (let i = 0; i < police.length; i += 1) if (!police[i].leaving) active += 1;
+        return active;
+    }
 
     function assignPoliceRoles() {
         // Re-assigned every ~2 s so cops don't dogpile; rebuilt fresh so removed cops leave no entries.
@@ -60,7 +72,8 @@ export function createPoliceSystem({
         let tailers = 0;
         let pits = 0;
         let pincers = 0;
-        for (const agent of police) {
+        for (let iAgent = 0; iAgent < police.length; iAgent += 1) {
+            const agent = police[iAgent];
             const id = agent.id ?? (agent.id = `cop-${Math.random().toString(36).slice(2, 8)}`);
             if (agent.unitType === "motorcycle") {
                 const role = leftFlank <= rightFlank ? "flank-left" : "flank-right";
@@ -92,11 +105,12 @@ export function createPoliceSystem({
 
     /** Cops outside the view and furthest away are the ones that leave; they drive off instead of vanishing. */
     function retireExcessPolice(targetPolice) {
-        let active = police.filter((agent) => !agent.leaving).length;
+        let active = countActive();
         while (active > targetPolice) {
             let pick = null;
             let pickScore = -Infinity;
-            for (const agent of police) {
+            for (let iAgent = 0; iAgent < police.length; iAgent += 1) {
+                const agent = police[iAgent];
                 if (agent.leaving) continue;
                 const score = distanceTo(agent.x, agent.z) + (agent.los ? 0 : 60);
                 if (score > pickScore) {
@@ -113,11 +127,18 @@ export function createPoliceSystem({
     function update(dt) {
         const heatTier = getHeatTier();
         const visibilityFactor = getPoliceVisibilityFactor();
-        const retiredAgents = [];
+        retiredAgents.length = 0;
         state.wanted.emp = Math.max(0, state.wanted.emp - dt);
         const targetPolice = Math.max(0, heatTier.police - (state.wanted.emp > 0 ? 6 : 0));
-        while (police.filter((agent) => !agent.leaving).length < targetPolice && police.length < CONFIG.police.maxCount) spawnPolice(true);
-        retireExcessPolice(targetPolice);
+        // Frozen spawns (bench/steady-state tests): the cop count stays as it is.
+        if (!state.spawnsFrozen) {
+            let active = countActive();
+            while (active < targetPolice && police.length < CONFIG.police.maxCount) {
+                spawnPolice(true);
+                active += 1;
+            }
+            retireExcessPolice(targetPolice);
+        }
 
         // Phase 5.3: re-assign roles periodically
         state.policeAssignmentTimer = (state.policeAssignmentTimer ?? 0) - dt;
@@ -136,7 +157,8 @@ export function createPoliceSystem({
         const playerSideZ = -playerVxNorm;
 
         let near = false;
-        for (const agent of police) {
+        for (let iAgent = 0; iAgent < police.length; iAgent += 1) {
+            const agent = police[iAgent];
             agent.cooldown = Math.max(0, agent.cooldown - dt);
             agent.closeCooldown = Math.max(0, agent.closeCooldown - dt);
             agent.deployCooldown = Math.max(0, (agent.deployCooldown ?? 0) - dt);
@@ -214,7 +236,7 @@ export function createPoliceSystem({
                     break;
                 case "pit":
                     // Aim for the rear quarter so the contact spins the player out.
-                    agent.pitSide = agent.pitSide ?? (Math.random() < 0.5 ? -1 : 1);
+                    if (!agent.pitSide) agent.pitSide = Math.random() < 0.5 ? -1 : 1;
                     aheadOffset = -2.4;
                     flank = agent.pitSide * 1.5;
                     break;
@@ -268,7 +290,8 @@ export function createPoliceSystem({
 
             const preX = agent.x + Math.sin(agent.rotation) * agent.speed * dt;
             const preZ = agent.z + Math.cos(agent.rotation) * agent.speed * dt;
-            const next = { x: preX, z: preZ };
+            next.x = preX;
+            next.z = preZ;
             const wallHit = pushOutBuildings(world, next, Math.max(1, agent.radius * 0.9));
             const obstacleHit = obstacleAt(world, next.x, next.z, Math.max(0.9, agent.radius * 0.8));
             if (wallHit || obstacleHit) {
@@ -321,7 +344,8 @@ export function createPoliceSystem({
             }
 
             // Police scatters nearby traffic cars out of the way
-            for (const car of traffic) {
+            for (let iCar = 0; iCar < traffic.length; iCar += 1) {
+                const car = traffic[iCar];
                 const tdx = car.x - agent.x;
                 const tdz = car.z - agent.z;
                 const td2 = tdx * tdx + tdz * tdz;
@@ -377,7 +401,7 @@ export function createPoliceSystem({
 
                     // PIT manoeuvre: a rear-quarter hit at speed spins the player out.
                     if (role === "pit" && agent.speed > 6 && playerSpeedMag > 6) {
-                        addPitSpin(state.player, agent.pitSide ?? 1);
+                        addPitSpin(state.player, agent.pitSide || 1);
                         spawnPopup("PIT-Manöver!", "bounty");
                     }
                 }
@@ -411,11 +435,16 @@ export function createPoliceSystem({
             }
         }
 
-        for (const agent of retiredAgents) {
-            const agentIndex = police.indexOf(agent);
-            if (agentIndex >= 0) {
-                removeMesh(agent.mesh);
-                police.splice(agentIndex, 1);
+        // Frozen spawns (bench/steady-state tests) also freeze removals: leaving cops keep driving and knocked-out
+        // motorcycles stay, so the cop count is fixed for the measurement.
+        if (!state.spawnsFrozen) {
+            for (let i = 0; i < retiredAgents.length; i += 1) {
+                const agent = retiredAgents[i];
+                const agentIndex = police.indexOf(agent);
+                if (agentIndex >= 0) {
+                    removeMesh(agent.mesh);
+                    police.splice(agentIndex, 1);
+                }
             }
         }
 
@@ -431,7 +460,7 @@ export function createPoliceSystem({
             state.wanted.decay = decayStep.decay;
             // Mini-pursuit wave during decay at heat >= 3
             state.miniPursuitTimer = (state.miniPursuitTimer ?? 0) + dt;
-            if (state.wanted.level >= 3 && state.miniPursuitTimer > 5 && Math.random() < 0.1) {
+            if (!state.spawnsFrozen && state.wanted.level >= 3 && state.miniPursuitTimer > 5 && Math.random() < 0.1) {
                 state.miniPursuitTimer = 0;
                 if (police.length < CONFIG.police.maxCount) {
                     spawnPolice(true, "motorcycle");
@@ -447,7 +476,8 @@ export function createPoliceSystem({
 
         let nearestDist = Infinity;
         let nearestAgent = null;
-        for (const agent of police) {
+        for (let iAgent = 0; iAgent < police.length; iAgent += 1) {
+            const agent = police[iAgent];
             const d = distanceTo(agent.x, agent.z);
             if (d < nearestDist) {
                 nearestDist = d;
@@ -455,7 +485,11 @@ export function createPoliceSystem({
             }
         }
         state.nearestPoliceDistance = nearestDist;
-        state.nearestPoliceOffset = nearestAgent ? { x: nearestAgent.x - state.player.x, z: nearestAgent.z - state.player.z } : null;
+        if (nearestAgent) {
+            nearestOffset.x = nearestAgent.x - state.player.x;
+            nearestOffset.z = nearestAgent.z - state.player.z;
+        }
+        state.nearestPoliceOffset = nearestAgent ? nearestOffset : null;
         state.nearestPoliceClosing = nearestAgent ? radialClosing(state.player, nearestAgent) : 0;
         state.nearestPoliceId = nearestAgent ? nearestAgent.id : null;
     }
@@ -464,7 +498,8 @@ export function createPoliceSystem({
         if (police.length >= CONFIG.police.maxCount) return;
         const unitType = forcedUnitType ?? pickPoliceUnitType();
         const model = createPoliceUnitModel(unitType);
-        const mesh = createCar(model, sharedMaterials, { police: true, lightbar: model.lightbar, hidden: model.hidden });
+        // Spawned as the 2-draw LOD; the runtime switches near cops to full detail before the next render.
+        const mesh = createCar(model, sharedMaterials, { police: true, lightbar: model.lightbar, hidden: model.hidden, lod: "low" });
         const angle = Math.random() * Math.PI * 2;
         const dist = near ? CONFIG.police.spawnDistance + Math.random() * 28 : CONFIG.map.size * 0.45;
         let x = state.player.x + Math.cos(angle) * dist;
@@ -494,6 +529,25 @@ export function createPoliceSystem({
             cooldown: 0,
             closeCooldown: 0,
             deployCooldown: unitType === "van" ? 3 : 0,
+            // Every field the AI writes later is declared here, so all cops share one object shape and the
+            // update loop stays optimized (lazily added fields deoptimized it: allocations per step, PERF-2).
+            losTimer: 0,
+            stuckTimer: 0,
+            swarmTimer: 0,
+            swarmX: x,
+            swarmZ: z,
+            wpTimer: 0,
+            wpX: x,
+            wpZ: z,
+            wpGoalX: NaN,
+            wpGoalZ: NaN,
+            pitSide: 0,
+            pincerSide: 1,
+            prevX: x,
+            prevZ: z,
+            prevRot: mesh.rotation.y,
+            skidX: Infinity,
+            skidZ: Infinity,
         };
         // Spawned mid-step: drawn at its spawn point, not lerped from nowhere.
         savePose(agent);
@@ -518,12 +572,14 @@ export function createPoliceSystem({
         const unit = POLICE_UNITS[agent.unitType] ?? POLICE_UNITS.patrol;
         if (agent.state === "leave") return unit.idleSpeed * 0.8;
         if (agent.state !== "chase") return unit.idleSpeed;
+        // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
         const night = state.time.phase === "night" ? unit.nightBonus : 0;
         return unit.chaseSpeed + state.wanted.level * unit.chaseSpeedPerHeat + night;
     }
 
     function getPoliceVisibilityFactor() {
         let factor = 1;
+        // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
         if (state.time.phase === "night") factor += 0.14;
         if (state.weather.mode === "fog") factor -= 0.34;
         if (state.weather.mode === "storm") factor -= 0.16;

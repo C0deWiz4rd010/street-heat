@@ -62,10 +62,7 @@ canvas.game-canvas {
 }
 
 .panel {
-    backdrop-filter: blur(18px);
-    background:
-        linear-gradient(180deg, rgba(20, 28, 39, 0.88), rgba(8, 11, 17, 0.78)),
-        rgba(8, 11, 17, 0.78);
+    background: linear-gradient(180deg, rgba(20, 28, 39, 0.88), rgba(8, 11, 17, 0.88));
     border: 1px solid var(--line);
     border-radius: 8px;
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
@@ -184,13 +181,16 @@ canvas.game-canvas {
     overflow: hidden;
 }
 
+/* Fills scale on the compositor (transform: scaleX from src/ui/dom.js setScaleX), never through layout. */
 .progress-fill,
 .bar-fill {
     background: linear-gradient(90deg, var(--blue), var(--green));
     border-radius: inherit;
     height: 100%;
-    transition: width 0.18s ease;
-    width: 0;
+    transform: scaleX(0);
+    transform-origin: left center;
+    transition: transform 0.18s ease;
+    width: 100%;
 }
 
 .center-strip {
@@ -202,8 +202,7 @@ canvas.game-canvas {
 
 .chip {
     align-items: center;
-    backdrop-filter: blur(16px);
-    background: rgba(7, 10, 15, 0.72);
+    background: rgba(7, 10, 15, 0.88);
     border: 1px solid var(--line);
     border-radius: 8px;
     display: flex;
@@ -324,37 +323,6 @@ canvas.game-canvas {
     margin-top: 6px;
 }
 
-.upgrade-grid {
-    display: grid;
-    gap: 6px;
-    grid-template-columns: 1fr 1fr;
-    margin-top: 12px;
-}
-
-.upgrade-grid div {
-    background: rgba(255, 255, 255, 0.07);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 7px;
-    display: flex;
-    justify-content: space-between;
-    min-width: 0;
-    padding: 7px 8px;
-}
-
-.upgrade-grid span,
-.upgrade-grid strong {
-    font-size: 11px;
-    line-height: 1;
-}
-
-.upgrade-grid span {
-    color: var(--muted);
-}
-
-.upgrade-grid strong {
-    color: #ffffff;
-}
-
 #minimap {
     background: #091017;
     border: 1px solid rgba(255, 255, 255, 0.12);
@@ -366,8 +334,7 @@ canvas.game-canvas {
 }
 
 #status {
-    backdrop-filter: blur(18px);
-    background: rgba(7, 10, 15, 0.76);
+    background: rgba(7, 10, 15, 0.88);
     border: 1px solid var(--line);
     border-radius: 8px;
     bottom: 22px;
@@ -382,16 +349,6 @@ canvas.game-canvas {
     text-align: center;
     transform: translateX(-50%);
     z-index: 20;
-}
-
-#speedLines {
-    background: radial-gradient(ellipse 55% 60% at center, transparent 48%, rgba(180, 210, 255, 0.06) 70%, rgba(140, 180, 255, 0.12) 100%);
-    inset: 0;
-    opacity: 0;
-    pointer-events: none;
-    position: fixed;
-    transition: opacity 0.22s ease;
-    z-index: 5;
 }
 
 #popup {
@@ -424,8 +381,7 @@ canvas.game-canvas {
 }
 
 #actionPrompt {
-    backdrop-filter: blur(18px);
-    background: rgba(255, 198, 77, 0.13);
+    background: linear-gradient(rgba(255, 198, 77, 0.13), rgba(255, 198, 77, 0.13)), rgba(7, 10, 15, 0.88);
     border: 1px solid rgba(255, 198, 77, 0.38);
     border-radius: 8px;
     bottom: 70px;
@@ -447,29 +403,8 @@ canvas.game-canvas {
     display: block;
 }
 
-#garageHint {
-    backdrop-filter: blur(16px);
-    background: rgba(7, 10, 15, 0.7);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 8px;
-    bottom: 22px;
-    color: rgba(245, 247, 251, 0.62);
-    font-size: 11px;
-    line-height: 1.45;
-    padding: 10px 12px;
-    pointer-events: none;
-    position: fixed;
-    right: 20px;
-    text-align: right;
-    text-transform: uppercase;
-    width: 260px;
-    z-index: 20;
-    display: none;
-}
-
 #gameOver {
     align-items: center;
-    backdrop-filter: blur(12px);
     background: rgba(0, 0, 0, 0.76);
     display: none;
     flex-direction: column;
@@ -511,7 +446,6 @@ canvas.game-canvas {
 
 #pauseOverlay {
     align-items: center;
-    backdrop-filter: blur(10px);
     background: rgba(2, 4, 8, 0.55);
     display: none;
     flex-direction: column;
@@ -566,7 +500,6 @@ canvas.game-canvas {
 }
 
 .menu-panel {
-    backdrop-filter: blur(18px);
     background: rgba(9, 14, 22, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 8px;
@@ -657,7 +590,6 @@ canvas.game-canvas {
 }
 
 .side-drawer {
-    backdrop-filter: blur(18px);
     background: rgba(9, 14, 22, 0.92);
     border-left: 1px solid rgba(255, 255, 255, 0.16);
     bottom: 0;
@@ -785,8 +717,7 @@ canvas.game-canvas {
 }
 
 .mute-btn {
-    backdrop-filter: blur(16px);
-    background: rgba(7, 10, 15, 0.72);
+    background: rgba(7, 10, 15, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.16);
     border-radius: 8px;
     color: #ffffff;
@@ -819,8 +750,7 @@ canvas.game-canvas {
 
 .tacho-chip {
     align-items: center;
-    backdrop-filter: blur(16px);
-    background: rgba(7, 10, 15, 0.72);
+    background: rgba(7, 10, 15, 0.88);
     border: 1px solid var(--line);
     border-radius: 8px;
     display: flex;
@@ -939,8 +869,7 @@ canvas.game-canvas {
 }
 
 #touchControls button {
-    backdrop-filter: blur(14px);
-    background: rgba(7, 10, 15, 0.74);
+    background: rgba(7, 10, 15, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 8px;
     color: #ffffff;
@@ -985,10 +914,6 @@ canvas.game-canvas {
 
     #minimap {
         height: 132px;
-    }
-
-    #garageHint {
-        display: none;
     }
 
     #touchControls {
@@ -1073,7 +998,6 @@ canvas.game-canvas {
         margin-top: 7px;
     }
 
-    .upgrade-grid,
     .event-strip,
     .contract-strip,
     #minimap {
@@ -1103,10 +1027,6 @@ canvas.game-canvas {
     }
 }
 
-#speedLines {
-    display: none;
-}
-
 .combo-name {
     color: #c9a5ff;
     display: block;
@@ -1130,7 +1050,9 @@ canvas.game-canvas {
     background: linear-gradient(90deg, #c9a5ff, #63c8ff);
     display: block;
     height: 100%;
-    width: 0;
+    transform: scaleX(0);
+    transform-origin: left center;
+    width: 100%;
 }
 
 .run-breakdown {
@@ -1191,7 +1113,6 @@ canvas.game-canvas {
 }
 
 .modal-card {
-    backdrop-filter: blur(18px);
     background: rgba(9, 14, 22, 0.94);
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 8px;
@@ -1349,10 +1270,6 @@ select:focus-visible,
 }
 
 
-.upgrade-grid {
-    display: none;
-}
-
 .contract-strip[hidden] {
     display: none;
 }
@@ -1497,4 +1414,21 @@ select:focus-visible,
     .look-studio {
         grid-template-columns: 1fr;
     }
+}
+
+/* ---- Phase 3: backdrop blur budget (PERF-R10, PERF-BACKDROP, GPU-R16) ---------------------- */
+/* The in-game HUD never blurs (alpha 0.88 backgrounds above). Menus and dialogs, where the scene behind
+   is paused or a slow orbit, blur only on the high tier: render.js applyQuality sets body.hud-blur. */
+body.hud-blur .menu-panel,
+body.hud-blur .side-drawer,
+body.hud-blur .modal-card {
+    backdrop-filter: blur(18px);
+}
+
+body.hud-blur #gameOver {
+    backdrop-filter: blur(12px);
+}
+
+body.hud-blur #pauseOverlay {
+    backdrop-filter: blur(10px);
 }

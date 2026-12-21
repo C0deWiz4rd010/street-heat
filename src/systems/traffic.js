@@ -1,5 +1,5 @@
 import { CAR_MODELS, CONFIG, DISTRICTS } from "../config.js";
-import { distanceSq, wrapAngle, axisVelocity, axisYaw } from "../util/math.js";
+import { distanceSq, wrapAngle, axisYaw } from "../util/math.js";
 import { pickCivilian } from "../data/vehicles.js";
 import { addCollisionSpin, vehicleRadius } from "../physics/vehicle.js";
 import { createCar } from "../vehicles.js";
@@ -30,9 +30,11 @@ export function createTrafficSystem({
     spawnParticle,
     registerTrafficCrash,
     sharedMaterials,
-    addAmbientHeadlights,
     scene,
 }) {
+    // Scratch position for the building push-out (no object per car and step, PERF-2).
+    const trafficPos = { x: 0, z: 0 };
+
     function resolveTrafficSeparation() {
         for (let i = 0; i < traffic.length; i++) {
             const a = traffic[i];
@@ -126,7 +128,8 @@ export function createTrafficSystem({
         const playerSpeedMag = state.player.speedMag ?? Math.abs(state.player.speed);
         const pushDecay = Math.max(0, 1 - dt * 5.5);
 
-        for (const car of traffic) {
+        for (let iCar = 0; iCar < traffic.length; iCar += 1) {
+            const car = traffic[iCar];
             car.cooldown = Math.max(0, car.cooldown - dt);
             car.nearMissCooldown = Math.max(0, car.nearMissCooldown - dt);
 
@@ -140,7 +143,8 @@ export function createTrafficSystem({
             const lookDist = 5.5 + car.speed * 0.45;
             const lookX = car.axis === "x" ? car.x + car.direction * lookDist : car.x;
             const lookZ = car.axis === "z" ? car.z + car.direction * lookDist : car.z;
-            for (const other of traffic) {
+            for (let iOther = 0; iOther < traffic.length; iOther += 1) {
+                const other = traffic[iOther];
                 if (other === car || (other.axis === car.axis && other.direction !== car.direction)) continue;
                 const ldx = other.x - lookX;
                 const ldz = other.z - lookZ;
@@ -154,13 +158,15 @@ export function createTrafficSystem({
             car.pushVx *= pushDecay;
             car.pushVz *= pushDecay;
 
-            // Axis-direction movement + any push
-            const { vx: axisVx, vz: axisVz } = axisVelocity(car.axis, car.speed, car.direction);
+            // Axis-direction movement + any push (axisVelocity inlined: no object per car and step)
+            const axisVx = car.axis === "x" ? car.speed * car.direction : 0;
+            const axisVz = car.axis === "z" ? car.speed * car.direction : 0;
             car.x += (axisVx + car.pushVx) * dt;
             car.z += (axisVz + car.pushVz) * dt;
 
             // Building collision — traffic can be knocked into walls by player
-            const trafficPos = { x: car.x, z: car.z };
+            trafficPos.x = car.x;
+            trafficPos.z = car.z;
             if (pushOutBuildings(world, trafficPos, car.radius ?? 2.1)) {
                 car.x = trafficPos.x;
                 car.z = trafficPos.z;
@@ -200,11 +206,6 @@ export function createTrafficSystem({
                 car.rotation += wrapAngle(targetAngle - car.rotation) * Math.min(1, dt * 6.5);
             }
 
-            if (car.headlights) {
-                const headlightIntensity = state.time.phase === "night" ? 0.85 : state.weather.mode === "fog" ? 0.55 : 0.2;
-                for (const light of car.headlights) light.material.emissiveIntensity = headlightIntensity;
-            }
-
             const distToPlayer = Math.sqrt(distanceSq(state.player.x, state.player.z, car.x, car.z));
             // Contact distance follows the footprint: a scooter is hit later than a bus (0.91 keeps the old feel for cars).
             const hitDist = (car.radius + (state.player.radius ?? CONFIG.player.radius)) * 0.91;
@@ -239,7 +240,8 @@ export function createTrafficSystem({
     function spawn() {
         const district = chooseTrafficDistrict();
         const model = pickCivilian(district.id);
-        const mesh = createCar(model, sharedMaterials);
+        // Spawned as the 2-draw LOD; the runtime switches near cars to full detail before the next render.
+        const mesh = createCar(model, sharedMaterials, { lod: "low" });
         const axis = Math.random() < 0.5 ? "x" : "z";
         const streetOptions = getDistrictTrafficStreets(axis, district);
         const street = streetOptions[Math.floor(Math.random() * streetOptions.length)];
@@ -251,12 +253,11 @@ export function createTrafficSystem({
         const z = axis === "z" ? pos : lane;
         mesh.position.set(x, 0.35, z);
         mesh.rotation.y = axisYaw(axis, direction);
-        const headlights = addAmbientHeadlights(mesh, model);
         scene.add(mesh);
         const baseSpeed = district.id === "park" ? 3.1 : district.id === "harbor" ? 3.8 : district.id === "industrial" ? 4.2 : 5.1;
         const naturalSpeed = baseSpeed + Math.random() * 3.2;
         const carRadius = vehicleRadius(model);
-        const car = { mesh, x, z, rotation: mesh.rotation.y, axis, direction, lane, speed: naturalSpeed, naturalSpeed, pushVx: 0, pushVz: 0, radius: carRadius, model, cooldown: 0, nearMissCooldown: 0, districtId: district.id, headlights };
+        const car = { mesh, x, z, rotation: mesh.rotation.y, axis, direction, lane, speed: naturalSpeed, naturalSpeed, pushVx: 0, pushVz: 0, radius: carRadius, model, cooldown: 0, nearMissCooldown: 0, districtId: district.id, skidX: Infinity, skidZ: Infinity };
         savePose(car);
         traffic.push(car);
         return car;

@@ -24,7 +24,9 @@ export function buildRoadGraph(streets = CONFIG.map.streets) {
 export function nearestNode(graph, x, z) {
     let best = graph.nodes[0];
     let bestDist = Infinity;
-    for (const node of graph.nodes) {
+    const nodes = graph.nodes;
+    for (let i = 0; i < nodes.length; i += 1) {
+        const node = nodes[i];
         const d = (node.x - x) ** 2 + (node.z - z) ** 2;
         if (d < bestDist) {
             bestDist = d;

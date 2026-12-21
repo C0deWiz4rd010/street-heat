@@ -89,7 +89,7 @@ export function createGaragePreview({ renderer, canvas, sharedMaterials }) {
     function setModel(model) {
         if (car && car.userData.model === model) return;
         if (!car) {
-            car = createCar(model, sharedMaterials, { headlightSpot: false });
+            car = createCar(model, sharedMaterials, { player: true, headlightSpot: false });
             stage.add(car);
         } else {
             car.position.y = 0;

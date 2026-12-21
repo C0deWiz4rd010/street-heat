@@ -6,7 +6,10 @@ Stand nach Phase 8 des Verbesserungsplans. Alles ist Vanilla-JavaScript (ES Modu
 
 ```
 main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio und Menüs
- ├─ render.js      EffectComposer (Bloom, Grading, Speed-Lines), Himmel, Env-Map, Schatten-Follow, Qualitätsstufen
+ ├─ render.js      Tiers high|low|mobile anwenden (Schattencaster: `userData.smallCaster`, NPC `userData.npcCaster`), Composer (Bloom, GradeOutputPass: Grade, Streaks, Tone Mapping, sRGB, FXAA; MSAA aus der Basis-Pixel-Ratio, dynres baut die Kette nie neu) oder Direktausgabe (Mobile), dyn. Auflösung mit Frame-Budget (`setFrameBudget`: der 30-FPS-Cap hebt die Schwellen von dynres und Probe an), Himmel, Schatten-Snap im Lichtraum, Pause-Gate, `countDrawables` (Draw-Schätzung headless)
+ │   ├─ render/quality.js    rein: Tier-Tabelle, Tier-Erkennung und 3-s-Probe, Post-Ketten-Plan, dyn. Auflösung, `frameTimeThresholds` (Schwellen relativ zum Frame-Cap), `markSmallCaster` (Laufzeit-Props lesen den Tier beim Spawn), Pause-Gate, 30-FPS-Cap
+ │   ├─ render/materials.js  rein: Env-Map nur für spiegelnde Materialien (markReflective), setFadeOpacity (visible=false bei 0)
+ │   └─ render/splats.js     instanzierte Boden-Decals in 2 Draws (additiv, multiplikativ) mit Typ-Registry: Polizei-Glow rot/blau (alle Tiers), Blob-Schatten und Scheinwerfer-Pool (Mobile)
  ├─ world.js       Karte (seeded), Instancing, Wasser, Tag/Nacht-Visuals der Welt
  │   └─ world/collision.js  Räumliches Gitter, Push-out aus Gebäuden, Props am Auto, Körpertrennung, nudgePlayer
  ├─ systems.js     Spiellogik in einer Closure: createGameRuntime(...); fester 60-Hz-Takt über core/loop.js, danach syncVisuals(alpha)
@@ -15,13 +18,17 @@ main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio un
  │   ├─ systems/police.js   Polizei: Rollen, Straßenverfolgung, Sichtlinie, Abgang, Kollisionen
  │   ├─ systems/player.js   Spielerauto: Steuerung zu Physik, Kollisionen, Nitro, Drift-Score, Schaden, Game Over, Provoke, Autowechsel
  │   ├─ systems/missions.js Missionen: Auswahl aus Daten, Modifier, Bonusziele, Abgabe, Bosse, Fail und Retry
- │   ├─ systems/weather.js  Tag/Nacht, Wetterfarben und -licht, Blitze, Dampf
+ │   ├─ systems/weather.js  Dauer-Nacht-Atmosphäre, Wetterfarben und -licht, Blitze, Dampf
+ │   ├─ systems/night.js    rein: Nachtuhr, time.cycle 0 (22:00) bis 2 (Morgengrauen), Dämmerungsfaktor
  │   ├─ systems/tags.js     Graffiti-Tags
  │   └─ systems/race.js     illegales Straßenrennen
- ├─ vehicles.js    Fahrzeug-Builder: baut aus Archetyp und Modell wenige gemergte Meshes plus Räder (gallery.js: Dev-Galerie mit ?gallery)
- ├─ ui.js          HUD, Menüs, Modals, Minimap (rein lesend auf dem State)
+ ├─ vehicles.js    Fahrzeug-Builder: Spielerauto (eigener Lack, Details und Lichter vertexfarbig pro Look, 4 drehende Räder mit je 1 Draw, ≤ 9 Draws) und NPCs (geteilte Materialien, ≤ 9 Draws, Polizei ≤ 11, LOD 2 Draws über setCarLod/npcLodDist) (gallery.js: Dev-Galerie mit ?gallery)
+ ├─ effects.js     Partikel als SoA-Pools mit Swap-Remove (Trümmer, Funken, Rauch als 2 InstancedMeshes, Regen), Kapazität je Tier; Bremsspuren in festen Slots mit addUpdateRange
+ ├─ ui.js          HUD, Menüs, Modals, Minimap (rein lesend auf dem State); Text, Tacho und Minimap im 30-Hz-Takt, Garage und Menü-Contract nur auf ihrem Screen
+ │   └─ ui/dom.js           Schreiben nur bei echter Änderung (setText, setHTML, setNumber, setScaleX, setOpacity, setClass ...), zählt DOM-Mutationen und innerHTML-Writes pro Frame
  ├─ input.js       Tastatur, Touch-Stick, Gamepad -> logische Tasten und analoge Achsen
- ├─ audio.js       Web-Audio-Mix, Motor, Effekte, Musik-Sequencer, setSuspended() für verborgene Tabs
+ ├─ audio.js       Web-Audio-Mix, Motor, Effekte, Musik-Sequencer; der Context läuft nur sichtbar und nicht stumm (setSuspended, setMuted → suspend)
+ │   └─ audio/params.js     setParam: setTargetAtTime nur bei einer Änderung über max(1e-4, 0,5 %), jumpParam für Sprünge
  └─ settings.js    Einstellungen (eigener Storage-Key)
 ```
 
@@ -48,8 +55,13 @@ Diese Module kennen weder DOM noch Three.js und laufen in `npm test` headless:
 | `onboarding.js`, `settings.js` | Tutorial-Schritte, Einstellungen mit Validierung |
 | `data/vehicles.js`, `vehicleParts.js` | Karosserie-Archetypen (Kontur, Kabine, Radlayout, auch Zweirad), Zivilflotte pro Bezirk (`CIVILIAN_TYPES`, `DISTRICT_FLEETS`, `PALETTES`, `pickCivilian`), Polizei-Looks (`POLICE_LOOKS`, `policeModelFor`, Zivilstreife mit verdeckten Lichtern), Rennrivalen (`pickRivalModels`), Teile-Bibliothek (Spoiler, Racks, Lichtbalken, Beds, Dachextras ...), Lichtstile, Felgenstile |
 | `util/math.js` | `clamp`, `wrapAngle`, `turnToward`, Achsen-Helfer |
+| `render/splats.js` | `registerSplatType(id, { layer, shape, color, intensity })`, `createSplats(scene)` → `begin()`, `push(type, x, z, yaw, width, length, intensity)`, `end()`, `setDensity(d)` (Mobile 0,5). Allokationsfrei, schreibt direkt in die Instanz-Matrizen |
+| `vehicles.js` (NPC-Teile) | NPCs: Lack (Schatten), Glas, Details (Trim/Stoßstangen/Akzente vertexfarbig gemergt), Scheinwerfer (`setNpcHeadlightLevel`, eine Materialinstanz pro Farbe), Rücklicht (`tail:off`/`tail:on` geteilt), Neon, Räder (ein gecachtes Mesh, 2 Gruppen), Lichtkegel; Polizei + Rot/Blau-Blitzer in 2 Phasengruppen (`updateSirenMaterials` einmal pro Frame). LOD: ein vertexfarbiger Körper + ein Licht-Mesh, gecacht pro Archetyp und Look. Statische NPC-Teile mit `matrixAutoUpdate = false` |
+| `effects.js` (`createParticlePool`) | SoA-Pool: ein Float32Array pro Feld, `spawn()` (voll: Ringindex überschreibt), `kill(i)` (Swap-Remove), `setLimit()` je Tier; Kapazität einmal auf das größte Tier (`PARTICLE_CAPACITY_MAX`) |
 | `core/loop.js` | Fester Takt: `createFixedLoop({ step, savePrev })` führt pro Frame ganze 1/60-s-Schritte aus und ruft vor jedem `savePrev()` (prev = cur für Spieler, Verkehr, Polizei, Rivalen, Event-Mover, Boss-Transporter); `alpha()` = Rest/Schritt. `interpolatePose` (Winkel über den kürzesten Weg, kein Lerp über 20 m), `savePose` (auch nach jedem Spawn, Teleport und Recycle), `createFrameTrace` (F3: Schritte/Frame, Mesh-Bewegung). Die Schritte schreiben keine Auto-Meshes, das macht nur `syncVisuals`; `state.renderPose` ist die gezeichnete Spielerpose für Kamera, Audio-Listener und Schatten |
 | `systems/camera.js` (Helfer) | `cameraYawTarget` (70 % Fahrtrichtung + 30 % Ausrichtung ab 4 m/s, im Rückwärtsgang die Ausrichtung), `stepCameraYaw` (Folgen 2,5/s, max. 2,5 rad/s; nach `cameraShake > 0,4` für 0,5 s nur 1,2), `cameraSpeedRatio` (Bezug `player.maxSpeed` mit Motor-Upgrades) |
+| `ui/dom.js` | `setText`, `setHTML`, `setNumber(el, n, format)` (formatiert nur bei neuer Zahl), `setScaleX` (Balken als `transform: scaleX`, 0,5-%-Schritte, vorgebaute Strings), `setOpacity`, `setClass`, `setClassName`, `setHidden`, `setAttr`. Jede Funktion merkt sich den letzten Wert am Element und schreibt nur bei einer Änderung; echte Writes zählt `domCounter` (Ring über 120 Frames: Mittel und Max pro Frame, innerHTML getrennt), zu sehen in F3 und `__street.perf.snapshot().dom` |
+| `audio/params.js` | `setParam(param, value, time, tc)` merkt sich das letzte Ziel am AudioParam und überspringt Ziele innerhalb von max(1e-4, 0,5 % des letzten); `jumpParam` springt (Doppler bei Cop-Wechsel) und hält das Gedächtnis aktuell |
 | `util/minimap.js` | Minimap-Geometrie, von HUD und Tests geteilt: `worldToMinimap` (Nord-oben, schreibt in ein Scratch-Objekt, keine Allokation pro Frame) und `minimapArrowAngle` (`PI - r`, Pfeil zeigt in Fahrtrichtung) |
 | `systems/missions.js` (`missionSlot`) | Missionsplan, rein: `missionSlot(chainIndex, bossCounter)` liefert die nächste Kettenmission (Bezirk, Stufe) oder einen Boss. `chainIndex` zählt verlassene reguläre Missionen, `bossCounter` verlassene Bosse; ein Boss ist eine zusätzliche Stufe (Anzeige 1/1) und verbraucht nie einen Kettenschritt |
 | `systems/traffic.js` (`laneCoordinate`) | Fahrspuren: `laneCoordinate(axis, street, direction)` = Straßenmitte + `direction * TRAFFIC_LANE_OFFSET` (1,35 m, Rechtsverkehr) |
@@ -81,8 +93,8 @@ Hinweis zur Reihenfolge: Die Fabriken werden mitten in `createGameRuntime` aufge
 ## Fixer Takt und Reihenfolge pro Frame
 
 1. `input.update(dt)`: Tastatur-Rampe, Gamepad lesen.
-2. `runtime.update(dt, input)`: Physik in festen Schritten (1/60 s), danach Partikel, Fahrzeug-Visuals, Kamera, Audio, HUD.
-3. `post.render(...)`: Composer rendert die Szene. Danach schließt `profiler.frame()` den Frame ab.
+2. `runtime.update(dt, input)`: Physik in festen Schritten (1/60 s), danach Partikel, Fahrzeug-Visuals, Kamera, Audio, HUD. Das HUD schreibt Text, Balken, Tacho und Minimap im 30-Hz-Takt (`HUD_HZ`), Popup-Ausblendung und Screen-Wechsel in jedem Frame; ein Screen-Wechsel rendert sofort.
+3. `post.render(...)`: Composer rendert die Szene. Danach schließen `profiler.frame()` und `domCounter.frame()` den Frame ab.
 
 ## Spielstand und Einstellungen
 
@@ -95,8 +107,8 @@ Hinweis zur Reihenfolge: Die Fabriken werden mitten in `createGameRuntime` aufge
 `scripts/logic-smoke.mjs` gliedert sich in `node:test`-Blöcke (`describe`/`it`) und wird direkt ausgeführt: `npm test` = `node --expose-gc --max-semi-space-size=64 --min-semi-space-size=64 scripts/logic-smoke.mjs`. Geprüft werden Config-Konsistenz, Speicherformat und Migration, Fahrparcours pro Auto, Fahrzeugdaten (Archetypen, Flotten, Hitboxen, Kosmetik, Motorstimmen, Perks), Polizei-Navigation, Missionsdaten, Ruf und Tags, Settings, Onboarding, Musik- und Sirenenlogik, Bindings, Gamepad, Combo und Heat-Abklingen, Economy, Profiler und Seed.
 
 Test-Bibliotheken in `scripts/lib/` (ohne Abhängigkeiten):
-- `domStub.mjs`: `document`, `window = globalThis`, `localStorage`, `navigator`, Canvas mit No-op-2D-Kontext. Listener werden mitgeschrieben, `fireEvent()` löst sie aus.
-- `audioMock.mjs`: Mock-`AudioContext`, zählt `setTargetAtTime`, kennt `state`, `suspend()`, `resume()`.
+- `domStub.mjs`: `document`, `window = globalThis`, `localStorage`, `navigator`, Canvas mit No-op-2D-Kontext. Listener werden mitgeschrieben, `fireEvent()` löst sie aus. `domWrites` zählt unabhängig vom Spiel jeden Write auf Stub-Elementen (textContent, innerHTML, className, hidden, style, setAttribute; classList nur echte Änderungen); damit prüft der Test das HUD-Budget (≤ 12 Writes pro Frame, 0 innerHTML im Spiel).
+- `audioMock.mjs`: Mock-`AudioContext`, zählt `setTargetAtTime`, kennt `state`, `suspend()`, `resume()`; `createAudioParam` für Einzeltests.
 - `headlessAllocRun.mjs`: Allokations-Baseline in einem frischen Kindprozess (sauberer Heap, 64 MB junge Generation); der Test verlangt 0 GCs im Messfenster.
 - `headlessRuntime.mjs`: `createHeadlessRuntime({ seed })` baut die echte Runtime (`createGameRuntime`, Welt, Autos, KI) mit Stub-Renderer, No-op-Post, zählendem Audio-Proxy und Stub-HUD. `step(n, input)` ruft n-mal `runtime.update(1/60, input)`, `stateHash()` liefert einen Fingerabdruck des Sim-Zustands. `performance.now` läuft dabei auf einer Fake-Uhr.
 
@@ -105,7 +117,7 @@ Determinismus: Three.js zieht Objekt-UUIDs aus `Math.random`. In einem langlebig
 ## Messung
 
 - `src/core/profiler.js`: `begin/end(name)`, Ringpuffer über 120 Frames, Mittelwert und p95 für physics, ai, particles, hud, minimap, audio, submit. Ein Wrapper um `renderer.shadowMap.render` zählt die Schatten-Calls getrennt.
-- F3-Panel: Calls Haupt/Schatten, Dreiecke, Programme, Geometrien, Texturen, ms pro System, Entity-Zahlen, Tier, Seed. `window.__street.perf.snapshot()` liefert dasselbe als JSON.
+- F3-Panel: Calls Haupt/Schatten, Dreiecke, Programme, Geometrien, Texturen, ms pro System, DOM-Writes pro Frame (Mittel/Max, innerHTML getrennt), Entity-Zahlen, Tier, Seed. `window.__street.perf.snapshot()` liefert dasselbe als JSON (`dom`: `mutationsPerFrame`, `htmlPerFrame`, Summen).
 - `src/core/rng.js`: mulberry32 und `installSeededRandom(seed)`; aktiv mit `?seed=<n>`, `?bench` (Standard 1337) und im Headless-Runtime.
 - `src/core/bench.js`: `?bench=<menu|core|docks>&mode=poses|flight`, Ergebnis in `window.__street.bench`. Ablauf und Tabellen: `docs/perf-baseline.md`.
 - URL-Overrides ohne Speichern (`src/core/urlOverrides.js`): `?tier=low|medium|high|mobile`, `?dynres=0`, `?audiotest` (Master 0 statt stumm, Kontext läuft weiter, auch im verborgenen Tab), `?simdt=<hz>|mix` (nur DEV: jeder Frame rückt fest 1/hz s vor bzw. abwechselnd 1/144 und 1/60, statt der Uhr; für das F3-Histogramm einer anderen Bildrate, das Spiel läuft dabei entsprechend schneller oder langsamer).

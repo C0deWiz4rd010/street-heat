@@ -49,7 +49,7 @@ function keepAlive(state) {
     if (state.player.health < 50) state.player.health = 100;
 }
 
-function placeMenuCamera(camera, orbit) {
+export function placeMenuCamera(camera, orbit) {
     camera.position.set(Math.cos(orbit) * 58, 42, Math.sin(orbit) * 58);
     camera.lookAt(0, 0, 0);
     camera.updateProjectionMatrix();
@@ -119,7 +119,9 @@ export function runPoseBench(context, { scene: sceneName, seed }) {
                 }
             }
             post.render(1 / 60, setup.menu ? null : state.player);
-            return { index, ...pose, screen: state.screen, ...readFrame(renderer, post), entities: runtime.entityCounts() };
+            // Headless estimate of the main-pass draws (render.js countDrawables), the Phase 4a baseline.
+            const drawables = context.countDrawables?.() ?? null;
+            return { index, ...pose, screen: state.screen, ...readFrame(renderer, post), drawables, entities: runtime.entityCounts() };
         });
     });
     // The headless steps never closed a profiler frame; drop that time so F3 and perf.snapshot() start clean.
@@ -128,6 +130,7 @@ export function runPoseBench(context, { scene: sceneName, seed }) {
         mainCalls: summarize(poses.map((pose) => pose.mainCalls)),
         shadowCalls: summarize(poses.map((pose) => pose.shadowCalls)),
         triangles: summarize(poses.map((pose) => pose.triangles)),
+        drawables: summarize(poses.map((pose) => pose.drawables ?? 0)),
     };
     return { scene: sceneName, mode: "poses", seed, tier: post.getQuality(), poses, totals, wallMs: Math.round(performance.now() - started) };
 }

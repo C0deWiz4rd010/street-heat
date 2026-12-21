@@ -1,6 +1,8 @@
 /**
  * Child process for the allocation baseline: `node --expose-gc --max-semi-space-size=64
- * --min-semi-space-size=64 headlessAllocRun.mjs <seed>` prints {kb, steps, collections, gcKinds, screen}.
+ * --min-semi-space-size=64 headlessAllocRun.mjs <seed> [scenario]` prints {kb, steps, collections, gcKinds, screen, ...}.
+ * Scenarios: "drive" (default: the scripted drive as it comes) and "steady" (Phase 3 steady state: heat 5,
+ * the cop count fixed once the cops are out, police/pickup/event spawns frozen).
  * A fresh process starts on a clean heap, so old-space garbage from earlier tests cannot trigger
  * collections inside the measured windows.
  */
@@ -19,15 +21,27 @@ const GC_KINDS = {
 if (typeof gc !== "function") throw new Error("headlessAllocRun needs --expose-gc");
 
 const seed = Number(process.argv[2] ?? 1337);
+const scenario = process.argv[3] ?? "drive";
+const steady = scenario === "steady";
 const game = await createHeadlessRuntime({ seed });
 // Keeps the run in the expensive "playing" branch: a wrecked car would end in the cheap game-over screen.
+// The steady scenario also pins heat 5 every step (the wanted level would otherwise decay or rise).
 const stepAlive = (count) => {
     for (let i = 0; i < count; i += 1) {
         if (game.state.player.health < 60) game.state.player.health = 100;
+        if (steady && game.state.wanted.level !== 5) game.runtime.setHeat(5);
         game.step(1);
     }
 };
-stepAlive(120); // warm up caches and pools
+if (steady) {
+    game.runtime.setHeat(5);
+    stepAlive(600); // the cops of heat 5 drive in
+    game.runtime.setSpawnsFrozen(true);
+    stepAlive(600); // warm up caches, pools and the LOD geometry of every car on screen
+} else {
+    stepAlive(120); // warm up caches and pools
+}
+const copsBefore = game.runtime.entities.police.length;
 
 // performance.now is faked inside the runtime; GC entries carry real timestamps.
 const realNow = () => Object.getPrototypeOf(performance).now.call(performance);
@@ -61,5 +75,9 @@ process.stdout.write(JSON.stringify({
     collections: inside.length,
     gcKinds,
     screen: game.state.screen,
+    scenario,
+    cops: copsBefore,
+    copsAfter: game.runtime.entities.police.length,
+    heat: game.state.wanted.level,
 }));
 game.dispose();

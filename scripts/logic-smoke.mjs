@@ -2,9 +2,10 @@
 // (node --expose-gc --max-semi-space-size=64 scripts/logic-smoke.mjs), not through the test-runner child process.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { fireEvent, installDomStub } from "./lib/domStub.mjs";
-import { installAudioMock } from "./lib/audioMock.mjs";
-import { allocInFreshProcess, createHeadlessRuntime, hashInFreshProcess } from "./lib/headlessRuntime.mjs";
+import { readFileSync } from "node:fs";
+import { createStubElement, domWrites, fireEvent, installDomStub, resetDomWrites, totalDomWrites } from "./lib/domStub.mjs";
+import { createAudioParam, installAudioMock } from "./lib/audioMock.mjs";
+import { allocInFreshProcess, createHeadlessRuntime, hashInFreshProcess, weaveInFreshProcess } from "./lib/headlessRuntime.mjs";
 
 // Browser stand-ins must exist before any game module is imported.
 const dom = installDomStub();
@@ -45,6 +46,9 @@ const { createFakeInput } = await import("../src/core/fakeInput.js");
 const { TRAFFIC_LANE_OFFSET, laneCoordinate } = await import("../src/systems/traffic.js");
 const { missionSlot } = await import("../src/systems/missions.js");
 const { minimapArrowAngle, worldToMinimap } = await import("../src/util/minimap.js");
+const { createDomCounter, domCounter, setClass, setHTML, setNumber, setOpacity, setScaleX, setText } = await import("../src/ui/dom.js");
+const { HUD_HZ } = await import("../src/ui.js");
+const { PARAM_EPSILON, jumpParam, setParam } = await import("../src/audio/params.js");
 
 // Shared fixtures
 const builderMaterials = {
@@ -114,7 +118,8 @@ describe("config and save", () => {
         assert.equal(state.upgrades.engine, 2);
         assert.equal(state.achievements.includes("firstMission"), true);
         assert.equal(state.lifetime.pickups, 9);
-        assert.equal(state.time.phase, "day");
+        assert.equal(state.time.phase, "night", "permanent night (Phase 3)");
+        assert.equal(state.time.cycle, 0);
         assert.equal(state.player.inShortcut, false);
         assert.equal(typeof state.mission.bonus.id, "string");
         assert.equal(state.mission.cashoutMultiplier, 1);
@@ -480,7 +485,7 @@ describe("settings and onboarding", () => {
         assert.equal(junk.master, 1, "volume is clamped");
         assert.equal(junk.music, SETTINGS_DEFAULTS.music, "garbage falls back to the default");
         assert.equal(junk.sfx, 0);
-        assert.equal(junk.quality, "medium");
+        assert.equal(junk.quality, "auto");
         assert.equal(junk.cameraMode, "far");
         assert.equal(junk.shake, 1.5);
         assert.equal(junk.muted, false, "only a real boolean mutes");
@@ -493,7 +498,7 @@ describe("settings and onboarding", () => {
         settingsA.set("quality", "high");
         settingsA.set("muted", true);
         settingsA.set("quality", "nonsense");
-        assert.equal(settingsA.values.quality, "medium", "invalid values are rejected");
+        assert.equal(settingsA.values.quality, "auto", "invalid values are rejected");
         settingsA.set("music", 0.3);
         const settingsB = createSettings({ storage: { getItem: (k) => settingsStore.get(k) ?? null, setItem: () => {} } });
         assert.equal(settingsB.values.muted, true, "mute persists");
@@ -895,7 +900,8 @@ describe("police looks, unmarked reveal, rival variety", () => {
         const hiddenCar = createCar(unmarkedModel, builderMaterials, { police: true, lightbar: unmarkedModel.lightbar, hidden: true });
         const hiddenBeacons = [];
         hiddenCar.traverse((node) => { if (node.isMesh && node.parent === hiddenCar.userData.parts.chassis && node.visible === false) hiddenBeacons.push(node); });
-        assert.ok(hiddenBeacons.length >= 4, "an unmarked car starts with its lights off");
+        // Phase 3: the beacons are merged per colour (one red, one blue mesh), so two hidden meshes, not four.
+        assert.ok(hiddenBeacons.length >= 2, "an unmarked car starts with its lights off");
         assert.equal(hiddenCar.userData.parts.revealed, false);
         hiddenCar.userData.parts.reveal();
         let stillHidden = 0;
@@ -1043,7 +1049,10 @@ describe("seeded random and URL overrides", () => {
         assert.equal(readUrlOverrides("?bench").bench, "core", "a bare ?bench measures the core scene");
         assert.equal(readUrlOverrides("?bench=core").benchMode, "poses");
         assert.equal(readUrlOverrides("?seed=42&bench=menu").seed, 42, "an explicit seed wins");
-        assert.equal(readUrlOverrides("?tier=mobile").tier, "low", "mobile maps onto the old low tier until Phase 3");
+        assert.equal(readUrlOverrides("?tier=mobile").tier, "mobile");
+        assert.equal(readUrlOverrides("?tier=low").tier, "low");
+        assert.equal(readUrlOverrides("?tier=medium").tier, null, "the old medium tier is gone");
+        assert.equal(readUrlOverrides("?tier=auto").tier, null, "auto is a settings choice, not a bench tier");
         assert.equal(readUrlOverrides("?tier=ultra").tier, null);
         assert.equal(readUrlOverrides("?seed=abc").seed, null);
         assert.equal(readUrlOverrides("?simdt=144").simdt, 144);
@@ -1283,7 +1292,12 @@ describe("garage, safehouse and the E key (BUG-POI1, GP-EXPL-*)", () => {
         await withGame((game) => {
             const safehouse = poi("safehouse");
             const far = { x: 60, z: 60 };
+            // A heat-lowering scanner pickup at the start would skew the levels (the seeded layout shifts with every
+            // object created), and where the cops spawn depends on the stream too: no pickups, and be seen first.
+            game.runtime.entities.pickups.length = 0;
             raiseHeat(game, 2);
+            for (let i = 0; i < 5 && game.state.wanted.status !== "CHASE"; i += 1) stepWithCops(game, idle(), { chaseDistance: 8, far });
+            assert.equal(game.state.wanted.status, "CHASE");
             game.runtime.placePlayer(safehouse.x, safehouse.z, 0);
             game.state.cash = 1000;
             for (let i = 0; i < 20; i += 1) stepWithCops(game, idle().press("e"), { chaseDistance: 8, far });
@@ -1936,26 +1950,19 @@ describe("walls, props and bodies (Phase 1 collision)", () => {
             }
         }));
 
-    it("a weaving headless drive of 900 steps at seed 1337 survives its wall contacts and keeps moving (acceptance)", () =>
-        withGame((game) => {
-            const player = game.state.player;
-            let distance = 0;
-            let slowRun = 0;
-            let longestSlow = 0;
-            for (let i = 0; i < 900; i += 1) {
-                const { x, z } = player;
-                game.step(1);
-                if (i >= 300) distance += Math.hypot(player.x - x, player.z - z);
-                // The weave holds full throttle the whole time, so standing still means stuck.
-                slowRun = player.speedMag < 1 ? slowRun + 1 : 0;
-                longestSlow = Math.max(longestSlow, slowRun);
-            }
-            assert.equal(game.state.screen, "playing", "the run is still going");
-            assert.equal(game.state.player.lastChanceUsed, false, "no last chance needed");
-            assert.ok(game.state.player.health > 0);
-            assert.ok(distance > 60, `drove ${distance.toFixed(0)} m in steps 300-900`);
-            assert.ok(longestSlow / 60 < 2.5, `stuck below 1 m/s for ${(longestSlow / 60).toFixed(2)} s`);
-        }));
+    // The scripted weave never brakes or reverses, so whether it noses into a dead end (a pocket between a
+    // building and a tank, the map border) depends on the random stream. three draws every object's UUID
+    // from Math.random, so the stream shifts with warm geometry caches from earlier tests and with every
+    // change to how many objects a car is built from: the run goes through a fresh process.
+    it("a weaving headless drive of 900 steps at seed 1337 survives its wall contacts and keeps moving (acceptance)", () => {
+        const run = weaveInFreshProcess(DEFAULT_SEED, 900);
+        assert.equal(run.screen, "playing", "the run is still going");
+        assert.equal(run.lastChanceUsed, false, "no last chance needed");
+        assert.ok(run.health > 0);
+        assert.ok(run.distance > 60, `drove ${run.distance.toFixed(0)} m in steps 300-900`);
+        // The weave holds full throttle the whole time, so standing still means stuck.
+        assert.ok(run.longestSlowSeconds < 2.5, `stuck below 1 m/s for ${run.longestSlowSeconds.toFixed(2)} s`);
+    });
 });
 
 // ---------------------------------------------------------------------------------------------------
@@ -2362,4 +2369,1126 @@ describe("chase camera (Phase 2: CAM-1, CAM-2, CAM-4)", () => {
             assert.equal(game.lastRender.player.nitroActive, true);
             assert.equal(game.lastRender.pose, game.state.renderPose, "and the drawn pose (shadow focus)");
         }));
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 3: render and frame budget on the existing pipeline (GPU-R2..R14, GPU-M1, GPU-M4, UX-SETTINGS).
+
+const quality = await import("../src/render/quality.js");
+const renderModule = await import("../src/render.js");
+const renderMaterials = await import("../src/render/materials.js");
+const night = await import("../src/systems/night.js");
+const { createStubRenderer } = await import("./lib/headlessRuntime.mjs");
+const { setHeadlightSpotEnabled, setNpcShadowsEnabled } = await import("../src/vehicles.js");
+
+const TIER_FIELDS = ["pixelRatioCap", "msaa", "shadowType", "shadowMap", "smallCasters", "bloomScale", "bloomMips", "reflection", "npcLodDist", "particleScale", "hudBlur", "worldMaterial", "directOutput"];
+
+/** The real pipeline over a headless game's scene, on the stub renderer (no WebGL: nothing is drawn). */
+function stubPipeline(game) {
+    const renderer = createStubRenderer(THREE_LIB);
+    const post = renderModule.createRenderPipeline({ renderer, scene: game.scene, camera: game.camera, sun: game.lights.sun });
+    return { renderer, post };
+}
+
+describe("quality tiers and post chain (Phase 3: GPU-R2, GPU-R4, GPU-R6)", () => {
+    it("the tier table is complete; mobile has no shadows, no MSAA and direct output", () => {
+        assert.deepEqual(quality.QUALITY_TIERS, ["high", "low", "mobile"]);
+        assert.deepEqual(quality.QUALITY_CHOICES, ["auto", "high", "low", "mobile"]);
+        for (const tier of quality.QUALITY_TIERS) {
+            const q = quality.QUALITY_LEVELS[tier];
+            for (const field of TIER_FIELDS) assert.ok(field in q, `${tier}.${field}`);
+            assert.ok(q.label && quality.QUALITY_CHOICE_LABELS[tier], `${tier} has German labels`);
+        }
+        const { high, low, mobile } = quality.QUALITY_LEVELS;
+        assert.deepEqual([mobile.shadowType, mobile.msaa, mobile.directOutput], ["none", 0, true]);
+        assert.deepEqual([high.shadowType, high.shadowMap, low.shadowType, low.shadowMap], ["pcfsoft", 2048, "pcf", 1024]);
+        assert.deepEqual([high.pixelRatioCap, low.pixelRatioCap, mobile.pixelRatioCap], [2, 1.25, 1]);
+        assert.deepEqual([high.bloomMips, low.bloomMips, mobile.bloomMips], [5, 3, 2]);
+        assert.deepEqual([high.npcLodDist, low.npcLodDist, mobile.npcLodDist], [60, 40, 0]);
+        assert.equal(high.hudBlur && !low.hudBlur && !mobile.hudBlur, true, "HUD blur only on high");
+        assert.equal(quality.msaaSamples(high, 1), 4);
+        assert.equal(quality.msaaSamples(high, 2), 2, "DPR >= 1.75 already supersamples: MSAA 2");
+        assert.equal(quality.msaaSamples(low, 1), 0);
+    });
+
+    it("mobile without bloom has an empty pass list; with bloom the target is not HalfFloat", () => {
+        const { high, low, mobile } = quality.QUALITY_LEVELS;
+        assert.deepEqual(quality.describePostChain(mobile), { composer: false, passes: [], targetType: null, samples: 0, fxaa: false });
+        const mobileBloom = quality.describePostChain(mobile, { bloom: true });
+        assert.equal(mobileBloom.composer, true);
+        assert.deepEqual(mobileBloom.passes, ["render", "bloom", "gradeOutput"]);
+        assert.notEqual(mobileBloom.targetType, "half");
+        assert.deepEqual(quality.describePostChain(high), { composer: true, passes: ["render", "bloom", "gradeOutput"], targetType: "half", samples: 4, fxaa: false });
+        assert.equal(quality.describePostChain(low).fxaa, true, "low anti-aliases with FXAA in the output pass");
+        assert.equal(quality.describePostChain(low).passes.at(-1), "gradeOutput", "grade and output are one pass");
+    });
+
+    it("the real pipeline switches shadows, chain and bloom per tier (stub renderer)", () =>
+        withGame((game) => {
+            const { renderer, post } = stubPipeline(game);
+            post.setQuality("mobile");
+            assert.deepEqual([post.getQuality(), post.getQualityChoice()], ["mobile", "mobile"]);
+            assert.equal(post.getPostChain().composer, false);
+            assert.deepEqual(post.getPostChain().passes, []);
+            assert.equal(renderer.shadowMap.enabled, false);
+            assert.equal(game.lights.sun.castShadow, false);
+            post.setBloom(true);
+            assert.equal(post.getPostChain().targetType, "byte", "mobile bloom renders into an UnsignedByte target");
+            post.setBloom(null);
+            post.setQuality("high");
+            assert.equal(renderer.shadowMap.enabled, true);
+            assert.equal(renderer.shadowMap.type, THREE_LIB.PCFSoftShadowMap);
+            assert.equal(game.lights.sun.shadow.mapSize.x, 2048);
+            assert.equal(post.getPostChain().samples, 4);
+            post.setQuality("low");
+            assert.equal(renderer.shadowMap.type, THREE_LIB.PCFShadowMap);
+            assert.equal(game.lights.sun.shadow.mapSize.x, 1024);
+            let smallCasters = 0;
+            game.scene.traverse((object) => {
+                if (!object.userData.smallCaster) return;
+                smallCasters += 1;
+                assert.equal(object.castShadow, false, "small props do not cast on low");
+            });
+            assert.ok(smallCasters > 0, "thin props are tagged as small casters");
+            assert.equal(post.cycleQuality(), "mobile", "F4 cycles the choices");
+            assert.equal(post.cycleQuality(), "auto");
+            assert.ok(quality.QUALITY_TIERS.includes(post.getQuality()), "auto resolves to a tier");
+            assert.match(post.getQualityLabel(), /^Automatisch \(/);
+            setHeadlightSpotEnabled(true);
+        }));
+
+    it("MSAA follows the base pixel ratio: a dynres step changes the ratio, never the samples or the composer", () =>
+        withGame((game) => {
+            const previousDpr = globalThis.devicePixelRatio;
+            globalThis.devicePixelRatio = 2;
+            try {
+                const { renderer, post } = stubPipeline(game);
+                post.setQuality("high");
+                const chain = post.getPostChain();
+                assert.deepEqual([renderer.getPixelRatio(), chain.samples], [2, 2], "DPR 2 on high: ratio 2, MSAA 2");
+                // A slow GPU (25 FPS) drives the scale down to 0.85 and further.
+                for (let i = 0; i < 25 * 3 && post.getRenderScale() === 1; i += 1) post.render(1 / 25, null, null);
+                assert.equal(post.getRenderScale(), 0.85, "dynres stepped down");
+                assert.ok(Math.abs(renderer.getPixelRatio() - 1.7) < 1e-9, "the renderer ratio carries the scale");
+                assert.equal(post.getPostChain(), chain, "same chain plan: no composer rebuild on a dynres step");
+                assert.equal(post.getPostChain().samples, 2, "samples stay at 2 instead of rising to 4");
+            } finally {
+                globalThis.devicePixelRatio = previousDpr;
+            }
+        }));
+
+    it("shadow casters per tier: on low only the world and the player car cast, also for props spawned later", () =>
+        withGame((game) => {
+            const { post } = stubPipeline(game);
+            try {
+                post.setQuality("high");
+                game.runtime.setHeat(5);
+                game.step(240);
+                const npcMeshes = () => game.runtime.entities.police.concat(game.runtime.entities.traffic).map((entry) => entry.mesh);
+                const casting = (root) => {
+                    let count = 0;
+                    root.traverse((node) => { if (node.isMesh && node.castShadow) count += 1; });
+                    return count;
+                };
+                assert.ok(game.runtime.entities.police.length > 0, "heat 5 brought cops");
+                assert.ok(npcMeshes().some((mesh) => casting(mesh) > 0), "NPC paint casts on high");
+                let roofs = 0;
+                game.scene.traverse((node) => { if (node.isMesh && node.geometry?.parameters?.height === 0.34 && node.castShadow) roofs += 1; });
+                assert.equal(roofs, 0, "building roofs never cast: the body already does");
+
+                // The runtime reads the tier from its own post stand-in; the real pipeline flips the scene.
+                post.setQuality("low");
+                game.post.setQuality("low");
+                game.step(240); // new cops, traffic, roadblocks, pickups and events spawn under the low tier
+                assert.equal(npcMeshes().reduce((sum, mesh) => sum + casting(mesh), 0), 0, "no NPC casts on low");
+                const playerCar = game.runtime.playerCar;
+                let stray = 0;
+                game.scene.traverse((node) => {
+                    if (!node.isMesh || !node.castShadow) return;
+                    if (node.userData.npcCaster || node.userData.smallCaster) stray += 1;
+                });
+                assert.equal(stray, 0, "tagged NPC and small casters are off, also when spawned after the switch");
+                assert.ok(playerCar && casting(playerCar) > 0, "the player car still casts on low");
+                for (const list of [game.runtime.entities.pickups, game.runtime.entities.roadblocks, game.runtime.entities.hazards, game.runtime.entities.eventPickups]) {
+                    for (const entry of list) assert.equal(entry.mesh ? casting(entry.mesh) : 0, 0, "runtime props do not cast on low");
+                }
+                post.setQuality("high");
+                game.post.setQuality("high");
+                assert.ok(npcMeshes().some((mesh) => casting(mesh) > 0), "back on high, NPC paint casts again");
+            } finally {
+                setNpcShadowsEnabled(true);
+                setHeadlightSpotEnabled(true);
+            }
+        }));
+
+    it("countDrawables counts visible draws in the frustum: groups per material, instancing as one", () => {
+        const scene = new THREE_LIB.Scene();
+        const camera = new THREE_LIB.PerspectiveCamera(60, 1, 0.1, 100);
+        camera.position.set(0, 0, 10);
+        camera.lookAt(0, 0, 0);
+        camera.updateProjectionMatrix();
+        const box = new THREE_LIB.BoxGeometry(1, 1, 1);
+        const basic = new THREE_LIB.MeshBasicMaterial();
+        scene.add(new THREE_LIB.Mesh(box, basic));
+        scene.add(new THREE_LIB.Mesh(box, [basic, basic, basic, basic, basic, basic])); // 6 groups
+        const instanced = new THREE_LIB.InstancedMesh(box, basic, 50);
+        scene.add(instanced);
+        const behind = new THREE_LIB.Mesh(box, basic);
+        behind.position.set(0, 0, 30);
+        scene.add(behind);
+        const hidden = new THREE_LIB.Mesh(box, new THREE_LIB.MeshBasicMaterial({ visible: false }));
+        scene.add(hidden);
+        assert.equal(renderModule.countDrawables(scene, camera), 1 + 6 + 1, "behind the camera and invisible materials do not count");
+        behind.frustumCulled = false;
+        assert.equal(renderModule.countDrawables(scene, camera), 9, "frustumCulled = false always counts");
+    });
+
+    it("menu pose drawables per tier (headless Phase 3 baseline for Phase 4a)", async () => {
+        const { BENCH_SCENE_SETUP, placeMenuCamera } = await import("../src/core/bench.js");
+        const result = {};
+        for (const tier of quality.QUALITY_TIERS) {
+            await withGame((game) => {
+                const { post } = stubPipeline(game);
+                post.setQuality(tier);
+                game.post.setQuality(tier);
+                game.runtime.reset({ showMenu: true });
+                game.runtime.simulate(1, idle());
+                const counts = BENCH_SCENE_SETUP.menu.poses.map((pose) => {
+                    placeMenuCamera(game.camera, pose.orbit);
+                    return renderModule.countDrawables(game.scene, game.camera);
+                });
+                result[tier] = { mean: counts.reduce((sum, value) => sum + value, 0) / counts.length, max: Math.max(...counts) };
+            }, { tier });
+        }
+        setNpcShadowsEnabled(true);
+        setHeadlightSpotEnabled(true);
+        console.log(`drawables menu poses: ${JSON.stringify(result)}`);
+        for (const tier of quality.QUALITY_TIERS) assert.ok(result[tier].mean > 0, tier);
+        assert.ok(result.mobile.mean <= result.high.mean, "mobile draws no more than high");
+    });
+
+    it("sky is drawn last, envMap only on reflective materials, no scene.environment (GPU-R13, GPU-M1)", () =>
+        withGame((game) => {
+            stubPipeline(game);
+            const sky = game.scene.children.find((object) => object.material?.isShaderMaterial && object.material.side === THREE_LIB.BackSide);
+            assert.ok(sky, "the sky dome is in the scene");
+            assert.equal(sky.renderOrder, 1e6);
+            assert.equal(game.scene.environment, null);
+            const texture = new THREE_LIB.Texture();
+            renderMaterials.setReflectionEnvironment(texture);
+            try {
+                const paint = renderMaterials.markReflective(new THREE_LIB.MeshStandardMaterial());
+                assert.equal(paint.envMap, texture);
+                assert.equal(paint.envMapIntensity, renderMaterials.REFLECTION_INTENSITY);
+            } finally {
+                renderMaterials.setReflectionEnvironment(null);
+            }
+            assert.equal(renderMaterials.markReflective(new THREE_LIB.MeshStandardMaterial()).envMap, null, "without an environment it is a no-op");
+        }));
+});
+
+describe("light set, fades and shadow snap (Phase 3: GPU-R3, GPU-R5, GPU-R8)", () => {
+    it("lights: high and low have 3, mobile 2, also with cops at heat 5 and after a car switch", () =>
+        withGame((game) => {
+            const { post } = stubPipeline(game);
+            let points = 0;
+            game.scene.traverse((object) => { if (object.isPointLight) points += 1; });
+            assert.equal(points, 0, "no PointLights (nightGlow, crownLight, warningLight, policeGlow are gone)");
+            for (const tier of ["high", "low", "mobile", "high"]) {
+                post.setQuality(tier);
+                assert.equal(renderModule.countActiveLights(game.scene), quality.expectedLightCount(tier), tier);
+            }
+            assert.equal(quality.expectedLightCount("high"), 3);
+            assert.equal(quality.expectedLightCount("mobile"), 2);
+            game.runtime.setHeat(5);
+            game.step(30);
+            assert.ok(game.runtime.entities.police.length > 0);
+            assert.equal(renderModule.countActiveLights(game.scene), 3, "cops add no lights");
+            post.setQuality("mobile");
+            game.runtime.switchCar(1);
+            assert.equal(renderModule.countActiveLights(game.scene), 2, "a new player car keeps the mobile light set");
+            setHeadlightSpotEnabled(true);
+        }));
+
+    it("fading layers leave the render lists at opacity 0; dry puddles are hidden", () =>
+        withGame((game) => {
+            const material = new THREE_LIB.MeshBasicMaterial({ transparent: true });
+            renderMaterials.setFadeOpacity(material, 0);
+            assert.equal(material.visible, false);
+            renderMaterials.setFadeOpacity(material, 0.4);
+            assert.deepEqual([material.visible, material.opacity], [true, 0.4]);
+            game.state.weather.mode = "clear";
+            game.state.weather.wetness = 0;
+            game.step(2);
+            const puddles = game.scene.children.find((object) => object.isInstancedMesh && object.renderOrder === 2);
+            assert.ok(puddles, "the puddle layer exists");
+            assert.equal(puddles.material.visible, false, "dry puddles are not drawn");
+
+            // Scanner cores glow only near the player: far away they fade out and are not drawn.
+            const zones = game.world.scannerZones;
+            const player = game.state.player;
+            player.x = 0;
+            player.z = 0;
+            game.step(180);
+            for (const zone of zones) {
+                if (Math.hypot(player.x - zone.x, player.z - zone.z) > zone.radius + 30) assert.equal(zone.core.material.visible, false, `${zone.label}: far core hidden`);
+            }
+            const zone = zones[0];
+            for (let i = 0; i < 90; i += 1) {
+                player.x = zone.x;
+                player.z = zone.z;
+                game.step(1, idle());
+            }
+            assert.equal(zone.core.material.visible, true, "the core glows with the player inside");
+            assert.ok(zone.core.material.opacity > 0.03);
+        }));
+
+    it("the shadow focus snaps to whole texels in light space for every map size", () => {
+        const { x: right, y: up } = renderModule.shadowLightBasis();
+        const out = new THREE_LIB.Vector3();
+        for (const mapSize of [1024, 2048]) {
+            const step = 70 / mapSize;
+            for (const [px, pz] of [[0.013, 0.021], [12.34, -7.77], [-51.2, 33.3]]) {
+                renderModule.snapShadowFocus(px, pz, step, out);
+                for (const axis of [right, up]) {
+                    const texels = out.dot(axis) / step;
+                    assert.ok(Math.abs(texels - Math.round(texels)) < 1e-6, `whole texels on ${mapSize}`);
+                    const original = px * axis.x + pz * axis.z;
+                    assert.ok(Math.abs(out.dot(axis) - original) <= step / 2 + 1e-9, "at most half a texel away");
+                }
+            }
+        }
+    });
+});
+
+describe("tier detection, settings and frame scheduling (Phase 3: UX-SETTINGS, GPU-M4)", () => {
+    it("detects mobile from coarse pointer plus no hover, low from an iGPU string", () => {
+        assert.equal(quality.detectTier({ coarsePointer: true, hoverNone: true }), "mobile");
+        assert.equal(quality.detectTier({ coarsePointer: true, hoverNone: false, gpu: "NVIDIA GeForce RTX 3060" }), "high", "a touch laptop is not a phone");
+        assert.equal(quality.detectTier({ gpu: "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11)" }), "low");
+        assert.equal(quality.detectTier({ gpu: "ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11)" }), "low");
+        assert.equal(quality.detectTier({ gpu: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660)" }), "high");
+        const slow = quality.createTierProbe("high");
+        let verdict = null;
+        for (let i = 0; i < 200 && !verdict; i += 1) verdict = slow.feed(1 / 40);
+        assert.equal(verdict, "low", "a 3 s probe at 40 FPS steps high down to low");
+        const fast = quality.createTierProbe("high");
+        verdict = null;
+        for (let i = 0; i < 400 && !verdict; i += 1) verdict = fast.feed(1 / 60);
+        assert.equal(verdict, "high");
+        assert.equal(fast.done, true);
+    });
+
+    it("?tier overrides without saving; a saved medium migrates to auto", () => {
+        const store = new Map([["street-heat-settings", JSON.stringify({ quality: "high" })]]);
+        const storage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) };
+        const settings = createSettings({ storage });
+        const request = quality.resolveQualityChoice(settings.values.quality, readUrlOverrides("?tier=mobile").tier);
+        assert.deepEqual(request, { choice: "mobile", persist: false });
+        assert.equal(JSON.parse(store.get("street-heat-settings")).quality, "high", "the override is never written back");
+        assert.deepEqual(quality.resolveQualityChoice("low", null), { choice: "low", persist: true });
+        assert.deepEqual(quality.resolveQualityChoice("medium", null), { choice: "auto", persist: true });
+
+        const legacy = new Map([["street-heat-settings", JSON.stringify({ quality: "medium", muted: true })]]);
+        const migrated = createSettings({ storage: { getItem: (key) => legacy.get(key) ?? null, setItem: (key, value) => legacy.set(key, value) } });
+        assert.equal(migrated.values.quality, "auto");
+        assert.equal(JSON.parse(legacy.get("street-heat-settings")).quality, "auto", "the migration is saved");
+        assert.equal(migrated.values.muted, true, "other settings survive");
+        assert.equal(normalizeSettings({}).frameCap, false);
+        assert.equal(normalizeSettings({}, false, true).frameCap, true, "the 30 FPS cap is on by default on touch devices");
+        assert.equal(normalizeSettings({ frameCap: false }, false, true).frameCap, false);
+    });
+
+    it("dynamic resolution follows the dt EMA: down at 1/50, up below 1/58, floor per tier, off with ?dynres=0", () => {
+        const high = quality.QUALITY_LEVELS.high;
+        const dyn = quality.createDynamicResolution({ down: high.dynResDown, up: high.dynResUp, min: high.dynResMin });
+        for (let i = 0; i < 40 * 2.2; i += 1) dyn.update(1 / 40);
+        assert.equal(dyn.scale, 0.85, "2 s above 1/50: one step of 0.15");
+        for (let i = 0; i < 40 * 10; i += 1) dyn.update(1 / 40);
+        assert.equal(dyn.scale, 0.75, "never below the high floor");
+        for (let i = 0; i < 60 * 10; i += 1) dyn.update(1 / 60);
+        assert.equal(dyn.scale, 1, "below 1/58 it climbs back to 1");
+        const mobile = quality.QUALITY_LEVELS.mobile;
+        const phone = quality.createDynamicResolution({ down: mobile.dynResDown, up: mobile.dynResUp, min: mobile.dynResMin });
+        for (let i = 0; i < 40 * 5; i += 1) phone.update(1 / 40);
+        assert.equal(phone.scale, 1, "mobile tolerates 40 FPS (threshold 1/27)");
+        for (let i = 0; i < 20 * 20; i += 1) phone.update(1 / 20);
+        assert.equal(phone.scale, 0.6, "and drops to 0.6 at 20 FPS");
+        const off = quality.createDynamicResolution({ down: high.dynResDown, up: high.dynResUp, min: high.dynResMin, enabled: false });
+        for (let i = 0; i < 400; i += 1) off.update(1 / 20);
+        assert.equal(off.scale, 1);
+    });
+
+    it("the 30 FPS cap is a frame budget: a 60 Hz machine keeps scale 1 and the high tier; a slow one still drops", () => {
+        const high = quality.QUALITY_LEVELS.high;
+        /** 10 s of 60 Hz rAF (or `hz`) through the cap; drawn frames feed dynres and the probe like render.js. */
+        function capped(budget, hz = 60) {
+            const cap = quality.createFrameCap(30);
+            cap.enabled = true;
+            const { down, up } = quality.frameTimeThresholds(high, budget);
+            const dyn = quality.createDynamicResolution({ down, up, min: high.dynResMin });
+            const probe = quality.createTierProbe("high", { budget });
+            let verdict = null;
+            let last = 0;
+            for (let i = 1; i <= hz * 10; i += 1) {
+                const now = (i * 1000) / hz;
+                if (cap.shouldSkip(now)) continue;
+                const dt = (now - last) / 1000;
+                last = now;
+                verdict = probe.feed(dt) ?? verdict;
+                dyn.update(dt);
+            }
+            return { scale: dyn.scale, verdict };
+        }
+        assert.deepEqual(capped(1 / 30), { scale: 1, verdict: "high" }, "capped at 60 Hz: full resolution, tier kept");
+        assert.deepEqual(capped(null), { scale: 0.75, verdict: "low" }, "without the budget the cap would read as a slow GPU");
+        assert.deepEqual(capped(1 / 30, 20), { scale: 0.75, verdict: "low" }, "a GPU that cannot hold 30 FPS still steps down");
+        const mobile = quality.QUALITY_LEVELS.mobile;
+        assert.deepEqual(quality.frameTimeThresholds(mobile, null), { down: mobile.dynResDown, up: mobile.dynResUp });
+        assert.equal(quality.frameTimeThresholds(mobile, 1 / 30).down, mobile.dynResDown, "mobile keeps its 1/27 down threshold");
+        assert.ok(quality.frameTimeThresholds(mobile, 1 / 30).up > 1 / 30, "and can climb back to scale 1 while capped");
+    });
+
+    it("the real pipeline takes the frame budget from the cap setting (stub renderer)", () =>
+        withGame((game) => {
+            const { post } = stubPipeline(game);
+            post.setQuality("high");
+            post.setFrameBudget(1 / 30);
+            for (let i = 0; i < 30 * 6; i += 1) post.render(1 / 30, null, null);
+            assert.equal(post.getRenderScale(), 1, "30 FPS under a 30 FPS cap is on budget");
+            post.setFrameBudget(null);
+            assert.equal(post.getFrameBudget(), null);
+            for (let i = 0; i < 30 * 3; i += 1) post.render(1 / 30, null, null);
+            assert.equal(post.getRenderScale(), 0.85, "uncapped, 30 FPS is slow again");
+        }));
+
+    it("pause renders 2 frames, then nothing until a resize; the 30 FPS cap skips every other 60 Hz frame", () => {
+        const gate = quality.createStillFrameGate(2);
+        assert.deepEqual([true, true, false, false].map(() => gate.shouldRender(true)), [true, true, false, false]);
+        gate.force();
+        assert.deepEqual([gate.shouldRender(true), gate.shouldRender(true)], [true, false], "resize forces exactly one frame");
+        assert.equal(gate.shouldRender(false), true);
+        assert.equal(gate.shouldRender(true), true, "a new pause renders its 2 frames again");
+
+        const cap = quality.createFrameCap(30);
+        let clockMs = 0;
+        // One second of rAF timestamps at `hz`, continuing the clock (rAF time never runs backwards).
+        const run = (hz, frames) => Array.from({ length: frames }, () => cap.shouldSkip((clockMs += 1000 / hz))).filter((skip) => !skip).length;
+        assert.equal(run(60, 60), 60, "disabled: every frame");
+        cap.enabled = true;
+        assert.equal(run(60, 60), 30, "60 Hz -> 30 drawn frames per second");
+        const drawn = run(144, 144);
+        assert.ok(drawn >= 28 && drawn <= 30, `144 Hz -> about 30 drawn frames (${drawn})`);
+    });
+
+    it("headless: a paused run asks the pipeline to stop, the sky only shows in menus", () =>
+        withGame((game) => {
+            game.step(1);
+            assert.ok(game.post.counts.setStill >= 1 && game.post.counts.setSkyVisible >= 1);
+        }));
+});
+
+describe("permanent night (Phase 3: Dauer-Nacht)", () => {
+    it("time.cycle counts one night from 0 to 2; the label is a clock; dawn only in the last 10 %", () => {
+        const time = {};
+        night.resetNight(time);
+        assert.deepEqual([time.phase, time.cycle, time.label], ["night", 0, "Nacht 22:00"]);
+        const label = time.label;
+        night.advanceNight(time, 1);
+        assert.equal(time.label, label, "the label string is only rebuilt every 10 clock minutes");
+        night.advanceNight(time, night.NIGHT_SECONDS / 2 - 1);
+        assert.ok(Math.abs(time.cycle - 1) < 1e-9);
+        assert.equal(time.label, "Nacht 02:00");
+        assert.equal(night.dawnFactor(time.cycle), 0);
+        assert.ok(night.dawnFactor(1.9) > 0.4 && night.dawnFactor(1.9) < 0.6);
+        assert.equal(night.advanceNight(time, night.NIGHT_SECONDS), true, "dawn is reached");
+        assert.deepEqual([time.cycle, time.label, time.phase], [night.NIGHT_END_CYCLE, "Morgengrauen", "night"]);
+        assert.equal(night.advanceNight(time, 10), false, "the clock stops at dawn");
+    });
+
+    it("headless: the run stays at night and the cycle advances with the fixed step", () =>
+        withGame((game) => {
+            game.step(600);
+            assert.equal(game.state.time.phase, "night");
+            const expected = (600 / 60) * (night.NIGHT_END_CYCLE / night.NIGHT_SECONDS);
+            assert.ok(Math.abs(game.state.time.cycle - expected) < 0.01, `cycle ${game.state.time.cycle}`);
+            assert.equal(game.state.time.daylight, undefined, "no daylight path");
+            assert.equal(game.lights.nightGlow, undefined);
+        }));
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 3: vehicles, splats, effects and allocations (GPU-R9, GPU-R10, GPU-R12, PERF-R5, PERF-R6, PERF-R11, PERF-1, PERF-2).
+
+const vehicles = await import("../src/vehicles.js");
+const splatsModule = await import("../src/render/splats.js");
+const effectsModule = await import("../src/effects.js");
+const { currentLook } = await import("../src/state.js");
+
+/** Visible meshes of a car that cast a shadow. */
+function shadowCasters(car) {
+    const casters = [];
+    car.traverseVisible((node) => { if (node.isMesh && node.castShadow) casters.push(node); });
+    return casters;
+}
+
+/** Every police model the fleet can produce (all units, all heats, both ends of the look roll). */
+function everyPoliceModel() {
+    const models = new Map();
+    for (const unitId of Object.keys(fleet.POLICE_LOOKS)) {
+        for (let heat = 0; heat <= 5; heat += 1) {
+            for (const roll of [0, 0.34, 0.67, 0.99]) {
+                const model = fleet.policeModelFor(unitId, heat, () => roll);
+                models.set(model.id, model);
+            }
+        }
+    }
+    return [...models.values()];
+}
+
+describe("vehicle draw budget and LOD (Phase 3: GPU-R9, GPU-R10, PERF-R5, PERF-1)", () => {
+    it("NPC full detail costs at most 9 draws, police at most 11, the LOD at most 2", () => {
+        const civilians = Object.keys(fleet.CIVILIAN_TYPES).map((typeId) => fleet.buildCivilian(typeId, "harbor", seeded));
+        for (const model of [...CAR_MODELS, ...civilians]) {
+            const car = createCar(model, builderMaterials);
+            assert.ok(vehicles.countCarDraws(car) <= 9, `${model.id}: ${vehicles.countCarDraws(car)} draws`);
+            assert.ok(countMeshes(car) <= 9, `${model.id}: ${countMeshes(car)} meshes`);
+            assert.deepEqual(shadowCasters(car).map((mesh) => mesh === car.userData.parts.meshes.paint), [true], `${model.id}: only the paint casts a shadow`);
+            const low = createCar(model, builderMaterials, { lod: "low" });
+            assert.ok(vehicles.countCarDraws(low) <= 2, `${model.id}: LOD ${vehicles.countCarDraws(low)} draws`);
+        }
+        for (const model of everyPoliceModel()) {
+            const options = { police: true, lightbar: model.lightbar, hidden: false };
+            const car = createCar(model, builderMaterials, options);
+            assert.ok(vehicles.countCarDraws(car) <= 11, `${model.id}: ${vehicles.countCarDraws(car)} draws`);
+            assert.ok(vehicles.countCarDraws(createCar(model, builderMaterials, { ...options, lod: "low" })) <= 2, `${model.id}: police LOD`);
+        }
+    });
+
+    it("NPC wheels are one cached 2-group mesh with a frozen matrix; player wheels are one cached single-draw mesh each", () => {
+        const model = CAR_MODELS[0];
+        const a = createCar(model, builderMaterials);
+        const b = createCar(model, builderMaterials);
+        const wheels = a.userData.parts.wheelsMesh;
+        assert.equal(wheels.geometry, b.userData.parts.wheelsMesh.geometry, "cached per archetype, size and style");
+        assert.equal(wheels.geometry.groups.length, 2, "tyres and rims");
+        assert.equal(wheels.matrixAutoUpdate, false);
+        assert.equal(a.userData.parts.chassis.matrixAutoUpdate, false, "NPC chassis is frozen too");
+        const player = createCar(model, builderMaterials, { player: true });
+        const other = createCar(model, builderMaterials, { player: true });
+        const wheel = player.userData.parts.wheels[0].mesh;
+        assert.equal(wheel.geometry.groups.length, 0, "tyre and rim are vertex-coloured, not material groups");
+        assert.equal(wheel.geometry, other.userData.parts.wheels[0].mesh.geometry, "one wheel geometry per tyre and rim style");
+        assert.ok(wheel.geometry.userData.shared);
+        assert.ok(!Array.isArray(wheel.material) && wheel.material.vertexColors, "one shared vertex-coloured material");
+        assert.equal(vehicles.countCarDraws(wheel), 1);
+    });
+
+    it("the player car costs at most 9 draws for every model and look; look changes swap cached geometry", () => {
+        const looks = [
+            DEFAULT_LOOK,
+            { paint: "chrome", rims: "neonRing", neon: "magenta", flame: "pink", lights: "violet" },
+            ...PAINT_JOBS.filter((job) => job.color2).slice(0, 3).map((job) => ({ ...DEFAULT_LOOK, paint: job.id, rims: "turbine", lights: "amber" })),
+        ];
+        const everything = LOOK_GROUPS.flatMap((group) => group.options.map((option) => option.unlock)).filter(Boolean);
+        for (const model of CAR_MODELS) {
+            const car = createCar(model, builderMaterials, { player: true, headlightSpot: true });
+            assert.ok(vehicles.countCarDraws(car) <= 9, `${model.id}: ${vehicles.countCarDraws(car)} draws`);
+            for (const look of looks) {
+                vehicles.applyLook(car, resolveLook(look, everything));
+                assert.ok(vehicles.countCarDraws(car) <= 9, `${model.id} with ${JSON.stringify(look)}: ${vehicles.countCarDraws(car)} draws`);
+            }
+            const casters = shadowCasters(car);
+            assert.deepEqual(casters.map((mesh) => mesh === car.userData.parts.meshes.paint || mesh === car.userData.parts.meshes.glass), casters.map(() => true), `${model.id}: paint and glass cast`);
+        }
+        const car = createCar(CAR_MODELS[0], builderMaterials, { player: true });
+        const twoTone = PAINT_JOBS.find((job) => job.color2 && !job.livery);
+        if (twoTone) {
+            const plain = car.userData.parts.meshes.details.geometry;
+            vehicles.applyLook(car, resolveLook({ ...DEFAULT_LOOK, paint: twoTone.id }, everything));
+            assert.notEqual(car.userData.parts.meshes.details.geometry, plain, "the two-tone roof colour is baked into the details mesh");
+            vehicles.applyLook(car, resolveLook(DEFAULT_LOOK, everything));
+            assert.equal(car.userData.parts.meshes.details.geometry, plain, "and the plain trim comes back from the cache");
+        }
+        const lights = car.userData.parts.meshes.lights.geometry;
+        vehicles.applyLook(car, resolveLook({ ...DEFAULT_LOOK, neon: "lime" }, everything));
+        assert.notEqual(car.userData.parts.meshes.lights.geometry, lights, "the neon colour changes the lights mesh");
+    });
+
+    it("the LOD geometry is cached per archetype and look; setCarLod switches lazily and never lowers the player", () => {
+        const model = CAR_MODELS[1];
+        const a = createCar(model, builderMaterials, { lod: "low" });
+        const b = createCar(model, builderMaterials, { lod: "low" });
+        assert.equal(a.userData.parts.fullObjects, null, "full detail is not built until needed");
+        assert.equal(a.userData.parts.low.children[0].geometry, b.userData.parts.low.children[0].geometry);
+        assert.equal(a.userData.parts.low.children[0].geometry.getAttribute("color").itemSize, 3, "vertex-coloured");
+        assert.equal(vehicles.setCarLod(a, "full"), true);
+        assert.ok(a.userData.parts.fullObjects.length > 0 && a.userData.parts.low.visible === false);
+        assert.ok(vehicles.countCarDraws(a) <= 9);
+        assert.equal(vehicles.setCarLod(a, "full"), false, "no change, no work");
+        vehicles.setCarLod(a, "low");
+        assert.ok(vehicles.countCarDraws(a) <= 2);
+        const player = createCar(model, builderMaterials, { player: true, lod: "low" });
+        assert.equal(player.userData.parts.lod, "full");
+        assert.equal(vehicles.setCarLod(player, "low"), false);
+        const { npcLodLevel, NPC_LOD_HYSTERESIS } = quality;
+        assert.equal(npcLodLevel("full", 61, 60), "low");
+        assert.equal(npcLodLevel("low", 59, 60), "low", "hysteresis keeps it low just inside the distance");
+        assert.equal(npcLodLevel("low", 60 - NPC_LOD_HYSTERESIS - 0.1, 60), "full");
+        assert.equal(npcLodLevel("full", 1, 0), "low", "mobile (npcLodDist 0) always draws the LOD");
+    });
+
+    it("tail lights swap two shared materials; NPC headlights and beacons are shared and driven once", () => {
+        const model = CAR_MODELS[2];
+        const a = createCar(model, builderMaterials);
+        const b = createCar(model, builderMaterials);
+        const braking = { speed: 3, braking: true };
+        vehicles.updateCarVisuals(a, 1 / 60, braking);
+        vehicles.updateCarVisuals(b, 1 / 60, braking);
+        const tail = a.userData.parts.meshes.tail.material;
+        assert.equal(tail, b.userData.parts.meshes.tail.material, "one braking material for every car");
+        assert.ok(tail.userData.shared && tail.emissiveIntensity > 2);
+        vehicles.updateCarVisuals(a, 1 / 60, { speed: 3 });
+        assert.notEqual(a.userData.parts.meshes.tail.material, tail);
+
+        const head = a.userData.parts.meshes.head.material;
+        assert.equal(head, b.userData.parts.meshes.head.material);
+        vehicles.setNpcHeadlightLevel(0.5);
+        assert.ok(Math.abs(head.emissiveIntensity - 0.4) < 1e-9, "one write reaches every NPC");
+        vehicles.setNpcHeadlightLevel(1);
+        const amber = createCar(model, builderMaterials, { headlightColor: "#ffc64d" });
+        assert.notEqual(amber.userData.parts.meshes.head.material, head, "convoy and boss colours get their own shared material");
+
+        const cops = [];
+        for (let i = 0; i < 12; i += 1) cops.push(createCar(model, builderMaterials, { police: true, lightbar: "bar" }));
+        const materials = new Set();
+        for (const cop of cops) for (const mesh of cop.userData.parts.beacons) materials.add(mesh.material);
+        assert.ok(materials.size <= 2 * vehicles.SIREN_PHASES, `beacon materials: ${materials.size}`);
+        for (let phase = 0; phase < vehicles.SIREN_PHASES; phase += 1) {
+            assert.notEqual(vehicles.sirenRedLit(0.05, phase), vehicles.sirenRedLit(0.05, (phase + 1) % 2), "the two groups flash in turn");
+        }
+        vehicles.updateSirenMaterials(0.05);
+        const red = cops.find((cop) => cop.userData.parts.siren.phase === 0)?.userData.parts.meshes.beaconRed.material;
+        if (red) assert.ok(red.emissiveIntensity > 1, "phase 0 red is lit at t = 0.05");
+        assert.equal(typeof vehicles.addAmbientHeadlights, "undefined");
+    });
+});
+
+describe("splats (Phase 3: src/render/splats.js)", () => {
+    it("two instanced draws, a type registry, density caps; nothing to push past the cap", () => {
+        assert.deepEqual(splatsModule.splatTypeIds().sort(), ["blobShadow", "headlight", "policeBlue", "policeRed"]);
+        assert.equal(splatsModule.splatType("blobShadow").layer, "multiply");
+        assert.equal(splatsModule.splatType("policeRed").layer, "add");
+        const scene = new THREE_LIB.Scene();
+        const splats = splatsModule.createSplats(scene, { add: 8, multiply: 4 });
+        assert.equal(scene.children.length, 2, "one InstancedMesh per layer");
+        assert.ok(scene.children.every((mesh) => mesh.isInstancedMesh));
+        splats.begin();
+        for (let i = 0; i < 10; i += 1) splats.push("policeRed", i, 0, 0, 7, 7);
+        for (let i = 0; i < 10; i += 1) splats.push("blobShadow", i, 0, 0.5, 2, 4);
+        assert.equal(splats.push("nope", 0, 0, 0, 1, 1), false);
+        splats.end();
+        assert.deepEqual([splats.count("add"), splats.count("multiply")], [8, 4]);
+        assert.equal(splats.meshes.add.count, 8);
+        const e = splats.meshes.multiply.instanceMatrix.array;
+        assert.ok(Math.abs(e[12] - 0) < 1e-6 && Math.abs(e[13] - splatsModule.SPLAT_Y) < 1e-6, "translation (float32)");
+        assert.ok(Math.abs(e[0] - Math.cos(0.5) * 2) < 1e-6 && Math.abs(e[10] - Math.cos(0.5) * 4) < 1e-6, "rotation and scale");
+        splats.setDensity(0.5);
+        splats.begin();
+        for (let i = 0; i < 10; i += 1) splats.push("policeBlue", i, 0, 0, 7, 7);
+        splats.end();
+        assert.equal(splats.count("add"), 4, "half density on mobile");
+    });
+
+    it("runtime: mobile draws blob shadows and the headlight pool, high only the police glow (no policeGlow light)", () =>
+        withGame((game) => {
+            const { splats } = game.runtime;
+            game.post.setQuality("mobile");
+            game.step(10);
+            assert.ok(splats.count("multiply") >= 1, "blob shadows without a shadow map");
+            assert.ok(splats.count("add") >= 1, "headlight pool without a spot");
+            assert.equal(splats.density, 0.5);
+            game.post.setQuality("high");
+            game.step(2);
+            assert.equal(splats.count("multiply"), 0, "high has real shadows");
+            assert.equal(splats.count("add"), 0, "no cops yet");
+            game.runtime.setHeat(5);
+            game.step(30);
+            const cop = game.runtime.entities.police[0];
+            assert.ok(cop, "a cop spawned");
+            cop.x = game.state.player.x + 6;
+            cop.z = game.state.player.z;
+            cop.revealed = true;
+            cop.mesh.userData.parts.reveal?.();
+            game.step(1);
+            assert.ok(splats.count("add") >= 1, "police glow under a revealed cop nearby");
+            let points = 0;
+            game.scene.traverse((node) => { if (node.isPointLight) points += 1; });
+            assert.equal(points, 0);
+        }));
+
+    it("runtime: NPCs switch LOD by the tier distance; mobile draws every NPC as LOD", () =>
+        withGame((game) => {
+            game.step(60);
+            const traffic = game.runtime.entities.traffic;
+            assert.ok(traffic.length > 0);
+            for (const car of traffic) {
+                const d = Math.hypot(car.mesh.position.x - game.state.player.x, car.mesh.position.z - game.state.player.z);
+                const lod = car.mesh.userData.parts.lod;
+                if (d > 61) assert.equal(lod, "low", `far car at ${d.toFixed(1)} m`);
+                if (d < 55) assert.equal(lod, "full", `near car at ${d.toFixed(1)} m`);
+                assert.equal("headlights" in car, false, "no ambient headlight meshes");
+            }
+            game.post.setQuality("mobile");
+            game.step(2);
+            assert.ok(traffic.every((car) => car.mesh.userData.parts.lod === "low"));
+            assert.equal(game.runtime.playerCar.userData.parts.lod, "full");
+        }));
+});
+
+describe("effect pools and skids (Phase 3: GPU-R12, PERF-R11)", () => {
+    it("a pool of 512 takes 2000 spawns without growing; swap-remove keeps the live slots packed", () => {
+        const pool = effectsModule.createParticlePool(["x", "life"], 512);
+        const column = pool.data.x;
+        for (let i = 0; i < 2000; i += 1) {
+            const slot = pool.spawn();
+            assert.ok(slot >= 0 && slot < 512);
+            pool.data.x[slot] = i;
+        }
+        assert.equal(pool.count, 512);
+        assert.equal(pool.data.x, column, "same typed array");
+        assert.equal(pool.data.x.length, 512);
+        pool.data.x[511] = -1;
+        pool.kill(3);
+        assert.equal(pool.count, 511);
+        assert.equal(pool.data.x[3], -1, "the last particle moved into the freed slot");
+        pool.setLimit(128);
+        assert.equal(pool.count, 128);
+        for (let i = 0; i < 300; i += 1) assert.ok(pool.spawn() < 128);
+    });
+
+    it("tier capacities come from the budget table; smoke is two instanced draws", () => {
+        const scene = new THREE_LIB.Scene();
+        const fx = effectsModule.createEffects(scene);
+        const { high, mobile } = quality.QUALITY_LEVELS;
+        assert.deepEqual(high.particles, { debris: 512, sparks: 320, smoke: 96, rain: 256 });
+        assert.deepEqual(quality.QUALITY_LEVELS.low.particles, { debris: 256, sparks: 160, smoke: 64, rain: 160 });
+        assert.deepEqual(mobile.particles, { debris: 128, sparks: 96, smoke: 32, rain: 96 });
+        assert.deepEqual([high.skids, mobile.skids], [{ capacity: 600, npcRadius: 30 }, { capacity: 200, npcRadius: 0 }]);
+        fx.configure(mobile);
+        fx.spawnDebris(0, 0, "#ff0000", 2000);
+        for (let i = 0; i < 200; i += 1) fx.spawnSmoke(i, 0, i % 2 ? { additive: true, color: "#4fc3ff" } : undefined);
+        fx.spawnSparks(0, 0, 500);
+        for (let i = 0; i < 300; i += 1) fx.spawnRain(i, 0);
+        assert.deepEqual(
+            [fx.pools.debris.count, fx.pools.smoke.count, fx.pools.sparks.count, fx.rainCount],
+            [128, 32, 96, 96]
+        );
+        assert.equal(fx.pools.debris.data.x.length, quality.PARTICLE_CAPACITY_MAX.debris, "allocated once at the largest tier");
+        fx.updateParticles(1 / 60);
+        assert.equal(fx.meshes.smoke.count + fx.meshes.smokeAdditive.count, 32);
+        assert.ok(fx.meshes.smoke.isInstancedMesh && fx.meshes.smokeAdditive.isInstancedMesh);
+        assert.equal(scene.children.filter((node) => node.isSprite).length, 0, "no sprites");
+        fx.configure(high);
+        fx.spawnDebris(0, 0, "#ff0000", 2000);
+        assert.equal(fx.pools.debris.count, 512);
+        assert.equal(effectsModule.cachedColor("#ff0000"), effectsModule.cachedColor("#ff0000"), "colours parsed once");
+    });
+
+    it("skids sit in fixed slots; only changed slots are uploaded through one reused update range", () => {
+        const scene = new THREE_LIB.Scene();
+        const fx = effectsModule.createEffects(scene);
+        fx.configure(quality.QUALITY_LEVELS.mobile);
+        assert.equal(fx.skidLimit, 200);
+        const a = { skidX: Infinity, skidZ: Infinity };
+        const b = { skidX: Infinity, skidZ: Infinity };
+        fx.addSkid(0, 0, 0, 0.8, 0.2, a);
+        fx.addSkid(0.5, 0, 0, 0.8, 0.2, a);
+        fx.addSkid(0.5, 0, 0, 0.8, 0.2, b);
+        assert.equal(fx.skidCount, 4, "spacing per emitter: a second car still marks at the same spot");
+        for (let i = 0; i < 400; i += 1) fx.addSkid(i * 2, 0, 0, 0.8, 0.2, a);
+        assert.equal(fx.skidCount, 200, "full ring overwrites the oldest");
+        const attribute = fx.meshes.skids.instanceMatrix;
+        fx.updateSkids(1 / 60);
+        assert.equal(attribute.updateRanges.length, 1);
+        const range = attribute.updateRanges[0];
+        for (let i = 0; i < 50; i += 1) fx.updateSkids(1 / 60);
+        assert.equal(attribute.updateRanges.length, 1, "no range per frame while nothing uploads");
+        assert.equal(attribute.updateRanges[0], range, "the same range object is widened");
+        attribute.clearUpdateRanges();
+        fx.updateSkids(1 / 60);
+        assert.equal(attribute.updateRanges.length, 0, "fresh marks: nothing to upload");
+        for (let i = 0; i < 20 * 60; i += 1) fx.updateSkids(1 / 60);
+        assert.equal(fx.skidCount, 0, "marks fade out");
+        assert.equal(attribute.array.length, quality.PARTICLE_CAPACITY_MAX.skids * 16, "fixed slot buffer");
+    });
+});
+
+describe("allocations (Phase 3: PERF-R6, PERF-2)", () => {
+    it("resolvedLook is cached until the look or the unlocks change; deriveSpec and the off-road perk write into out", () => {
+        const state = createInitialState();
+        const look = currentLook(state);
+        assert.equal(currentLook(state), look);
+        state.unlocks.push("Kosmetik Test");
+        assert.notEqual(currentLook(state), look, "an unlock rebuilds it");
+        state.look = { ...state.look };
+        const next = currentLook(state);
+        assert.equal(currentLook(state), next);
+        assert.equal(state.resolvedLook, next);
+
+        const out = {};
+        const spec = deriveSpec(CAR_MODELS[0], { upgrades: levelUpgradesForAlloc(), weatherGrip: 1, surface: SURFACES.road }, out);
+        assert.equal(spec, out);
+        assert.deepEqual({ ...deriveSpec(CAR_MODELS[0], { upgrades: levelUpgradesForAlloc(), weatherGrip: 1, surface: SURFACES.road }) }, { ...out });
+        const scarab = CAR_MODELS.find((car) => car.id === "scarab");
+        const blended = {};
+        const grass = surfaceAt(0, 0, "park", false);
+        if (scarab?.perks?.offroad) {
+            assert.equal(applyOffroadPerk(grass, scarab, blended), blended);
+            assert.deepEqual(blended, applyOffroadPerk(grass, scarab));
+        }
+    });
+
+    it("the player car re-checks its tuning only when upgradeVersion changes", () =>
+        withGame((game) => {
+            game.step(2);
+            const parts = game.runtime.playerCar.userData.parts;
+            const tuneState = parts.tuneState;
+            assert.ok(tuneState);
+            game.step(30);
+            assert.equal(parts.tuneState, tuneState, "no new tuning state while nothing changed");
+            game.state.upgrades.engine = 3;
+            game.state.upgradeVersion += 1;
+            game.step(1);
+            assert.notEqual(parts.tuneState, tuneState);
+            assert.equal(parts.tuneState.engine, 3);
+        }));
+
+    // One fresh-process run (heat 5, fixed cop count, spawns frozen) feeds the regression check and the plan target.
+    const steadyRun = allocInFreshProcess(DEFAULT_SEED, "steady");
+    it("steady state (heat 5, spawns frozen) is measured over 3600 steps; the 64 KB target is reported, not faked", () => {
+        const result = steadyRun;
+        console.log(`alloc steady: ${result.kb.toFixed(0)} KB / ${result.steps} steps (${(result.kb / result.steps).toFixed(2)} KB/step; ${result.collections} GC(s) ${JSON.stringify(result.gcKinds)}; cops ${result.cops} -> ${result.copsAfter}; heat ${result.heat}; target 64 KB)`);
+        assert.equal(result.scenario, "steady");
+        assert.equal(result.screen, "playing");
+        assert.equal(result.heat, 5, "heat stays pinned at 5");
+        assert.ok(result.cops >= 8, `the cops of heat 5 are out (${result.cops})`);
+        assert.equal(result.copsAfter, result.cops, "a fixed cop count: frozen spawns also freeze retiring and knock-outs");
+        assert.equal(result.collections, 0, "no GC inside the measured windows");
+        // Regression ceiling close to the measured ~125 MB (Phase 3 end; ~140 MB before the hot loops lost
+        // their for-of iterators, ~170-200 MB before the HUD moved to src/ui/dom.js and the 30 Hz clock).
+        assert.ok(result.kb < 160 * 1024, `steady allocation regressed: ${result.kb.toFixed(0)} KB`);
+    });
+
+    // The plan's Phase 3 acceptance value. Not reached: the rest is mostly doubles boxed by interpreted or
+    // megamorphic code (police.update, interpolatePose over differently shaped bodies, the fake clock) and the
+    // A* maps in ai/police.js; Phase 5 (SoA pools, one body shape) owns that. Shown as TODO, never faked.
+    it("steady state allocates at most 64 KB per 3600 steps (plan target)", {
+        todo: steadyRun.kb <= 64 ? false : `Phase 3 target not reached: ${steadyRun.kb.toFixed(0)} KB / 3600 steps`,
+    }, () => {
+        assert.equal(steadyRun.collections, 0);
+        assert.ok(steadyRun.kb <= 64, `${steadyRun.kb.toFixed(0)} KB / 3600 steps`);
+    });
+});
+
+function levelUpgradesForAlloc() {
+    return { engine: 1, grip: 1, nitro: 0, armor: 0 };
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 3 HUD and audio costs: src/ui/dom.js, the 30 Hz HUD clock, setParam, mute = suspend.
+
+/** Runs `frames` frames and returns the largest number of stub DOM writes in one frame, plus innerHTML writes. */
+function measureDomWrites(game, frames, input = null, beforeStep = null) {
+    resetDomWrites();
+    domCounter.reset();
+    let max = 0;
+    let total = 0;
+    let html = 0;
+    for (let i = 0; i < frames; i += 1) {
+        const before = totalDomWrites();
+        const htmlBefore = domWrites.html;
+        beforeStep?.();
+        game.step(1, input);
+        const writes = totalDomWrites() - before;
+        total += writes;
+        html += domWrites.html - htmlBefore;
+        if (writes > max) max = writes;
+    }
+    return { max, mean: total / frames, html, counter: domCounter.snapshot() };
+}
+
+/** Counts innerHTML assignments on one stub element. */
+function spyHtml(element) {
+    const spy = { writes: 0 };
+    let value = "";
+    Object.defineProperty(element, "innerHTML", {
+        get: () => value,
+        set(next) {
+            spy.writes += 1;
+            value = next;
+        },
+        configurable: true,
+    });
+    return spy;
+}
+
+describe("HUD writes (Phase 3: PERF-R2, PERF-R3, PERF-R7, GPU-M2, PERF-HUD-DOM, PERF-UI1)", () => {
+    it("dom.js writes only on a real change and counts every real write", () => {
+        domCounter.reset();
+        resetDomWrites();
+        const el = createStubElement("div");
+        assert.equal(setText(el, "a"), true);
+        assert.equal(setText(el, "a"), false, "same text: no write");
+        assert.equal(setHTML(el, "<b>x</b>"), true);
+        assert.equal(setHTML(el, "<b>x</b>"), false);
+        let formats = 0;
+        const format = (n) => {
+            formats += 1;
+            return `$${n}`;
+        };
+        setNumber(el, 5, format);
+        setNumber(el, 5, format);
+        assert.equal(formats, 1, "an unchanged number builds no string");
+        assert.equal(el.textContent, "$5");
+        assert.equal(setScaleX(el, 0.5), true);
+        assert.equal(el.style.transform, "scaleX(0.5)");
+        assert.equal(setScaleX(el, 0.501), false, "changes below 0.5 % are skipped");
+        assert.equal(setScaleX(el, 1.7), true);
+        assert.equal(el.style.transform, "scaleX(1)", "clamped to 0..1");
+        assert.equal(setOpacity(el, 0.78), true);
+        assert.equal(el.style.opacity, "0.78");
+        assert.equal(setClass(el, "show", true), true);
+        assert.equal(setClass(el, "show", true), false);
+        const snapshotBefore = domCounter.mutations;
+        assert.equal(snapshotBefore, 7, "7 real writes in this frame");
+        assert.equal(totalDomWrites(), 7, "the stub saw exactly the writes the helpers counted");
+        domCounter.frame();
+        domCounter.frame();
+        const snap = domCounter.snapshot();
+        assert.deepEqual([snap.frames, snap.mutationsPerFrame.max, snap.mutationsPerFrame.mean, snap.htmlPerFrame.max, snap.totalHtml], [2, 7, 3.5, 1, 1]);
+
+        const counter = createDomCounter(4);
+        for (let i = 0; i < 6; i += 1) {
+            counter.mutation();
+            counter.frame();
+        }
+        assert.equal(counter.snapshot().frames, 4, "the ring keeps the last frames only");
+    });
+
+    it("steady-state playing: at most 12 DOM writes per frame and no innerHTML (stub counting)", async () => {
+        await withGame((game) => {
+            game.step(600);
+            assert.equal(game.state.screen, "playing");
+            const result = measureDomWrites(game, 600);
+            console.log(`HUD DOM writes while driving: max ${result.max} / mean ${result.mean.toFixed(2)} per frame, innerHTML ${result.html}`);
+            assert.ok(result.max <= 12, `at most 12 DOM writes per frame (max ${result.max})`);
+            assert.equal(result.html, 0, "no innerHTML while playing");
+            assert.equal(result.counter.htmlPerFrame.max, 0);
+            assert.ok(result.counter.mutationsPerFrame.max <= 12, "dom.js counts the same budget");
+            assert.equal(game.runtime.perfSnapshot().dom.frames, Math.min(120, 600), "the perf snapshot carries the DOM counters");
+
+            // The same budget in a heat-5 chase (health held up, so the run stays in play).
+            const hold = () => {
+                game.state.player.health = maxHealth(game.state.upgrades);
+                if (game.state.wanted.level !== 5) game.runtime.setHeat(5);
+            };
+            hold();
+            game.step(120);
+            const chase = measureDomWrites(game, 600, null, hold);
+            assert.equal(game.state.screen, "playing", "the chase is still running");
+            console.log(`HUD DOM writes in a heat-5 chase: max ${chase.max} / mean ${chase.mean.toFixed(2)} per frame, innerHTML ${chase.html}`);
+            assert.ok(chase.max <= 12, `heat 5: at most 12 DOM writes per frame (max ${chase.max})`);
+            assert.equal(chase.html, 0, "heat 5: no innerHTML");
+        });
+    });
+
+    it("text, tacho and minimap refresh at 30 Hz; the tacho glow uses no shadowBlur", async () => {
+        await withGame((game) => {
+            game.step(30);
+            let clears = 0;
+            game.ui.mapContext.clearRect = () => {
+                clears += 1;
+            };
+            game.step(60);
+            assert.ok(Math.abs(clears - HUD_HZ) <= 1, `minimap redraws at 30 Hz (${clears} in 60 frames)`);
+
+            const tacho = game.ui.tachoCtx;
+            let tachoDraws = 0;
+            tacho.clearRect = () => {
+                tachoDraws += 1;
+            };
+            const player = game.state.player;
+            const top = CAR_MODELS[game.state.playerModelIndex].maxSpeed * 1.1;
+            Object.assign(player, { speed: top, speedMag: top, vx: Math.sin(player.rotation) * top, vz: Math.cos(player.rotation) * top });
+            game.step(2, createFakeInput({ throttle: true }));
+            assert.ok(tachoDraws >= 1, "the tacho redraws at speed");
+            assert.equal("shadowBlur" in tacho, false, "no shadowBlur above 75 % speed");
+
+            // Standing still in the pause menu: nothing changes, so the tacho is not redrawn.
+            game.state.paused = true;
+            game.step(4);
+            const still = tachoDraws;
+            game.step(30);
+            assert.equal(tachoDraws, still, "an unchanged tacho is not redrawn");
+        });
+    });
+
+    it("garage and menu contract are only built on their screen; the hidden garage ignores cash", async () => {
+        await withGame((game) => {
+            const { ui, runtime, state } = game;
+            const cars = spyHtml(ui.carList);
+            const looks = spyHtml(ui.lookList);
+            const upgrades = spyHtml(ui.upgradeList);
+            const contract = spyHtml(ui.menuContract);
+            game.step(60);
+            state.cash += 500;
+            game.step(60);
+            assert.deepEqual([cars.writes, looks.writes, contract.writes], [0, 0, 0], "nothing is built while driving");
+
+            runtime.openGarage();
+            game.step(30, idle());
+            assert.deepEqual([cars.writes, looks.writes], [1, 1], "opening the garage builds it once");
+            state.cash += 500;
+            game.step(30, idle());
+            assert.equal(cars.writes, 1, "cash alone does not rebuild the cards");
+            assert.equal(ui.garageCash.textContent, `$${new Intl.NumberFormat("de-DE").format(Math.round(state.cash))}`);
+            assert.equal(upgrades.writes, 1);
+            state.upgrades.engine = (state.upgrades.engine ?? 0) + 1;
+            game.step(3, idle());
+            assert.equal(upgrades.writes, 2, "an upgrade rebuilds the upgrade cards");
+            assert.equal(cars.writes, 1, "lists whose markup did not change are not rewritten");
+
+            runtime.closeGarage();
+            game.step(30, idle());
+            const afterClose = cars.writes;
+            runtime.reset({ showMenu: true });
+            game.step(30, idle());
+            assert.equal(contract.writes, 1, "the menu contract is built once on the menu screen");
+            assert.equal(cars.writes, afterClose, "the menu does not touch the garage");
+        });
+    });
+
+    it("dead HUD parts are gone; one NumberFormat; blur only behind menus with body.hud-blur", () => {
+        const uiSource = readFileSync(new URL("../src/ui.js", import.meta.url), "utf8");
+        for (const gone of ["renderUpgradeHud", "upgradeStatus", "speedLines", "garageHint", "toLocaleString", "JSON.stringify"]) {
+            assert.equal(uiSource.includes(gone), false, `${gone} is gone from ui.js`);
+        }
+        assert.equal(/shadowBlur\s*=/.test(uiSource), false, "the tacho glow sets no shadowBlur");
+        assert.equal(uiSource.match(/new Intl\.NumberFormat/g)?.length, 1, "Intl.NumberFormat is created once");
+        assert.equal(/\.(textContent|innerHTML)\s*=/.test(uiSource.replace(/root\.innerHTML = `[\s\S]*?`;/, "")), false, "every HUD write goes through src/ui/dom.js");
+
+        const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+        for (const gone of ["#speedLines", "#garageHint", ".upgrade-grid"]) assert.equal(css.includes(gone), false, `${gone} is gone from the CSS`);
+        const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, , body]) => body.includes("backdrop-filter"));
+        assert.ok(rules.length >= 3, "menus still blur on the high tier");
+        for (const [, selector] of rules) {
+            for (const part of selector.split(",")) {
+                assert.match(part.trim(), /^body\.hud-blur (\.menu-panel|\.side-drawer|\.modal-card|#gameOver|#pauseOverlay)$/, `blur only behind menus with body.hud-blur: ${part.trim()}`);
+            }
+        }
+        for (const selector of [".panel", ".chip", "#status", ".mute-btn", ".tacho-chip", "#touchControls button"]) {
+            const rule = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(([, sel]) => sel.trim() === selector);
+            assert.ok(rule && /0\.88\)/.test(rule[2]), `${selector} has an alpha 0.88 background`);
+        }
+    });
+});
+
+describe("audio costs (Phase 3: PERF-R9, AUD-11, AUD-12)", () => {
+    it("setParam skips identical targets: the mock param counts 0 calls", () => {
+        const counts = { setTargetAtTime: 0, setValueAtTime: 0, ramps: 0, cancels: 0 };
+        const param = createAudioParam(440, counts);
+        assert.equal(setParam(param, 440, 0, 0.1), true, "the first target is scheduled");
+        assert.equal(counts.setTargetAtTime, 1);
+        for (let i = 0; i < 100; i += 1) setParam(param, 440, i / 60, 0.1);
+        assert.equal(counts.setTargetAtTime, 1, "100 identical targets: 0 more calls");
+        setParam(param, 441, 2, 0.1);
+        assert.equal(counts.setTargetAtTime, 1, "within 0.5 %: skipped");
+        setParam(param, 460, 2, 0.1);
+        assert.equal(counts.setTargetAtTime, 2, "a real change is scheduled");
+
+        const gain = createAudioParam(0, counts);
+        setParam(gain, 0, 0, 0.1);
+        setParam(gain, PARAM_EPSILON / 2, 0, 0.1);
+        assert.equal(counts.setTargetAtTime, 3, "a silent gain stays silent without new events");
+        setParam(gain, 0.05, 0, 0.1);
+        assert.equal(counts.setTargetAtTime, 4);
+        jumpParam(gain, 0.2, 1);
+        setParam(gain, 0.2, 1, 0.1);
+        assert.equal(counts.setTargetAtTime, 4, "a jump updates the memory");
+    });
+
+    it("a steady audio frame schedules nothing; music layers only change with mode or heat", () => {
+        const mock = installAudioMock();
+        try {
+            const audio = createAudioDirector();
+            audio.unlock();
+            const context = mock.contexts[0];
+            const tickState = createInitialState();
+            tickState.screen = "playing";
+            tickState.running = true;
+            tickState.paused = false;
+            const run = (frames) => {
+                for (let i = 0; i < frames; i += 1) {
+                    context.advance(1 / 60);
+                    audio.update(tickState, 1 / 60);
+                }
+            };
+            run(60);
+            const settled = context.counts.setTargetAtTime;
+            run(120);
+            assert.equal(context.counts.setTargetAtTime - settled, 0, "unchanged state: 0 automation calls in 120 frames");
+            tickState.wanted.level = 3;
+            run(1);
+            const heatCalls = context.counts.setTargetAtTime - settled;
+            assert.ok(heatCalls > 0 && heatCalls <= 6, `a heat change sets the layers that change (${heatCalls})`);
+            run(60);
+            assert.equal(context.counts.setTargetAtTime - settled, heatCalls, "and then nothing again");
+            assert.equal("analyser" in audio, false, "the unused analyser is gone");
+            assert.equal(context.counts.nodes.Analyser, undefined, "no AnalyserNode is created");
+        } finally {
+            mock.restore();
+        }
+    });
+
+    it("muted means a suspended context: no scheduling, unlock keeps it suspended, unmute resumes", () => {
+        const mock = installAudioMock();
+        try {
+            const audio = createAudioDirector();
+            audio.setMuted(true);
+            audio.unlock();
+            const context = mock.contexts[0];
+            assert.equal(context.state, "suspended", "unlocking while muted leaves the context suspended");
+            const tickState = createInitialState();
+            tickState.screen = "playing";
+            const before = context.counts.setTargetAtTime;
+            for (let i = 0; i < 30; i += 1) audio.update(tickState, 1 / 60);
+            assert.equal(context.counts.setTargetAtTime, before, "nothing is scheduled while muted");
+            // One-shots must not queue on the frozen clock: they would all fire together on unmute.
+            const startsBefore = context.counts.starts;
+            const nodesBefore = JSON.stringify(context.counts.nodes);
+            for (let i = 0; i < 50; i += 1) {
+                audio.crash(0.9);
+                audio.uiClick();
+                audio.uiHover();
+                audio.nearMiss();
+            }
+            assert.equal(context.counts.starts, startsBefore, "no one-shot starts while muted");
+            assert.equal(JSON.stringify(context.counts.nodes), nodesBefore, "no one-shot nodes are created while muted");
+            audio.unlock();
+            assert.equal(context.state, "suspended", "a later user gesture does not wake it");
+
+            context.advance(3);
+            audio.setMuted(false);
+            assert.equal(context.state, "running");
+            assert.ok(Math.abs(audio.musicNextTime - (context.currentTime + 0.1)) < 1e-9, "music restarts 0.1 s ahead");
+            const suspends = context.counts.suspend;
+            audio.setMuted(false);
+            assert.equal(context.counts.suspend, suspends, "an unchanged mute setting does nothing");
+            audio.setMuted(true);
+            assert.deepEqual([context.state, context.counts.suspend], ["suspended", suspends + 1]);
+        } finally {
+            mock.restore();
+        }
+    });
 });

@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { ACHIEVEMENTS, CONFIG, CAR_MODELS, CONTRACTS, DISTRICTS, HEAT_TIERS, PICKUP_TYPES, POIS, REPUTATION_GAINS, UPGRADES, WEATHER_MODES, WORLD_EVENTS } from "./config.js";
-import { clamp, distanceSq, axisYaw } from "./util/math.js";
+import { clamp, distanceSq, axisYaw, wrapAngle } from "./util/math.js";
 import { maxHealth, nitroCapacity } from "./economy.js";
 import { registerCombo, tickCombo } from "./scoring.js";
 import { carRequirement, reputationTier } from "./progression.js";
@@ -13,19 +13,39 @@ import { createTrafficSystem } from "./systems/traffic.js";
 import { createRaceSystem } from "./systems/race.js";
 import { createTagSystem } from "./systems/tags.js";
 import { createWeatherSystem } from "./systems/weather.js";
+import { advanceNight, resetNight } from "./systems/night.js";
 import { buildRoadGraph } from "./ai/police.js";
 import { SAVE_VERSION, clearProfile, createDefaultProfile, saveProfile } from "./save.js";
 import { hideGameOver, renderHud } from "./ui.js";
+import { domCounter } from "./ui/dom.js";
 import { createEffects, disposeObject, markShared } from "./effects.js";
-import { LOOK_GROUPS, isUnlocked, resolveLook } from "./data/looks.js";
-import { applyLook, applyTuning, createCar, createMaterial, replaceCarModel, setHeadlightBeamLevel, updateCarVisuals } from "./vehicles.js";
+import { LOOK_GROUPS, isUnlocked } from "./data/looks.js";
+import { currentLook } from "./state.js";
+import {
+    applyLook, applyTuning, createCar, createMaterial, replaceCarModel, setCarLod, setHeadlightBeamLevel, setNpcHeadlightLevel,
+    sirenPulse, sirenRedLit, updateCarVisuals, updateSirenMaterials,
+} from "./vehicles.js";
+import { createSplats } from "./render/splats.js";
+import { markSmallCaster, npcLodLevel } from "./render/quality.js";
 import { buildingsNear, insideBuilding, obstaclesNear, snapStreet } from "./world.js";
 import { nudgePlayer } from "./world/collision.js";
 import { profiler } from "./core/profiler.js";
 import { currentSeed } from "./core/rng.js";
 import { PHYSICS_DT, applyPose, createFixedLoop, createFrameTrace, interpolatePose, savePose } from "./core/loop.js";
+import { setFadeOpacity } from "./render/materials.js";
 
 const PROFILE_FLUSH_MS = 2000;
+const NEON_UNLOCK = "Kosmetik Unterboden-Neon";
+// Splats (src/render/splats.js): police glow and blob shadows within these radii of the player (m).
+const POLICE_GLOW_RADIUS = 45;
+const BLOB_SHADOW_RADIUS = 48;
+// NPC skid marks: a cop turning harder than this lateral acceleration (m/s^2) above SKID_MIN_SPEED leaves marks,
+// a traffic car while it is shoved faster than SKID_PUSH_SPEED.
+const NPC_SKID_LATERAL = 14;
+const NPC_SKID_MIN_SPEED = 6;
+const NPC_SKID_PUSH_SPEED = 3;
+// Nitro exhaust trail (constant options: no object per puff).
+const NITRO_TRAIL = Object.freeze({ color: "#4fc3ff", additive: true, alpha: 0.5, size: 1.1, grow: 0.8, life: 0.35, rise: 0.1, y: 0.4 });
 // Ride heights of the car meshes (the sim is 2D; syncVisuals puts the meshes at these heights).
 const RIDE_HEIGHT = { player: 0.38, traffic: 0.35, police: 0.37, racer: 0.37, boss: 0.38 };
 
@@ -37,7 +57,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     const hazards = [];
     const eventPickups = [];
     const effects = createEffects(scene);
+    // Ground decals: police glow (all tiers), blob shadows and the headlight pool (tiers without shadows/spot).
+    const splats = createSplats(scene);
     const helicopter = createHelicopterMesh();
+    // What the HUD draws on the minimap (stable array references, built once).
+    const hudView = { world, traffic, police, roadblocks, eventPickups, hazards, helicopter };
     const pickupGeo = new THREE.OctahedronGeometry(0.55, 0);
     const eventGeo = new THREE.DodecahedronGeometry(0.85, 0);
     const hazardGeo = new THREE.BoxGeometry(4.8, 0.08, 0.7);
@@ -158,10 +182,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         state.weather.label = WEATHER_MODES.clear.label;
         state.weather.timer = 28;
         state.weather.intensity = 0;
-        state.time.phase = "day";
-        state.time.label = "Tag";
-        state.time.timer = 72;
-        state.time.cycle = 0;
+        resetNight(state.time);
+        currentLook(state);
         state.district = getDistrictAt(0, 0);
         scannerCharge = 0;
         activeScannerZoneId = null;
@@ -190,7 +212,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         for (let index = 0; index < CONFIG.traffic.startCount; index += 1) trafficSystem.spawn();
         weatherFx.apply();
         persistProfile();
-        renderHud(ui, state, world, traffic, police, roadblocks, eventPickups, hazards, helicopter);
+        renderHud(ui, state, hudView);
     }
 
     function stepPhysics(dt, input) {
@@ -236,6 +258,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         profiler.begin("ai");
         trafficSystem.update(dt);
         policeSystem.update(dt);
+        emitNpcSkids();
         profiler.end("ai");
         profiler.begin("physics");
         playerSystem.update(dt, input);
@@ -261,11 +284,12 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     function savePrevPoses() {
         savePose(state.player);
         state.player.prevSpeed = state.player.speed;
-        for (const car of traffic) savePose(car);
-        for (const agent of police) savePose(agent);
+        // Indexed loops: for-of allocates an iterator result per element until the optimizing tier runs (PERF-2).
+        for (let i = 0; i < traffic.length; i += 1) savePose(traffic[i]);
+        for (let i = 0; i < police.length; i += 1) savePose(police[i]);
         const racers = state.race?.racers;
-        if (racers) for (const racer of racers) savePose(racer);
-        for (const event of eventPickups) if (event.kind === "convoy") savePose(event);
+        if (racers) for (let i = 0; i < racers.length; i += 1) savePose(racers[i]);
+        for (let i = 0; i < eventPickups.length; i += 1) if (eventPickups[i].kind === "convoy") savePose(eventPickups[i]);
         const boss = missionSystem.mover();
         if (boss) savePose(boss);
     }
@@ -287,16 +311,16 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         interpolatePose(state.player, alpha, renderPose);
         playerCar.position.set(renderPose.x, RIDE_HEIGHT.player, renderPose.z);
         playerCar.rotation.y = renderPose.rotation;
-        for (const car of traffic) applyPose(car.mesh, car, alpha, RIDE_HEIGHT.traffic, poseScratch);
-        for (const agent of police) applyPose(agent.mesh, agent, alpha, RIDE_HEIGHT.police, poseScratch);
+        for (let i = 0; i < traffic.length; i += 1) applyPose(traffic[i].mesh, traffic[i], alpha, RIDE_HEIGHT.traffic, poseScratch);
+        for (let i = 0; i < police.length; i += 1) applyPose(police[i].mesh, police[i], alpha, RIDE_HEIGHT.police, poseScratch);
         const racers = state.race?.racers;
-        if (racers) for (const racer of racers) applyPose(racer.mesh, racer, alpha, RIDE_HEIGHT.racer, poseScratch);
-        for (const event of eventPickups) {
+        if (racers) for (let i = 0; i < racers.length; i += 1) applyPose(racers[i].mesh, racers[i], alpha, RIDE_HEIGHT.racer, poseScratch);
+        for (let i = 0; i < eventPickups.length; i += 1) {
+            const event = eventPickups[i];
             if (event.kind === "convoy") applyPose(event.mesh, event, alpha, event.baseY, poseScratch);
         }
         const boss = missionSystem.mover();
         if (boss) applyPose(boss.mesh, boss, alpha, RIDE_HEIGHT.boss, poseScratch);
-        lights.nightGlow.position.set(renderPose.x, 22, renderPose.z);
     }
 
     function update(realDt, input) {
@@ -304,10 +328,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (state.statusTimer > 0) state.statusTimer = Math.max(0, state.statusTimer - realDt);
         if (input.consume("f3")) state.debug.enabled = !state.debug.enabled;
         if (input.consume("f4")) {
-            post.cycleQuality();
-            if (state.settings) state.settings.quality = post.getQuality();
+            // F4 cycles the saved choice (auto, high, low, mobile).
+            const choice = post.cycleQuality();
+            if (state.settings) state.settings.quality = choice;
             state.saveSettings?.();
-            setStatus(`Grafik: ${post.getQualityConfig().label}`, 1.6);
+            setStatus(`Grafik: ${post.getQualityLabel?.() ?? post.getQualityConfig().label}`, 1.6);
         }
         if (input.consume("g")) {
             if (garageKeysAllowed()) toggleGarage();
@@ -334,6 +359,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         // Phase 6.1: Provoke key (Q) — handled outside physics step so it triggers once per real frame
         if (input.consume("q")) playerSystem.provoke();
         updateDebug(realDt);
+        // Particle pools and skid capacity follow the tier (allocated once at the largest size).
+        effects.configure(post.getQualityConfig());
         weatherFx.update(realDt);
 
         if (!state.running || state.paused || state.screen !== "playing") {
@@ -370,15 +397,20 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
 
     /** Audio, HUD and the render submit, each measured, then the profiler frame is closed. */
     function presentFrame(realDt) {
+        // Paused in a run the picture is still: the pipeline stops submitting after 2 frames (GPU-M4).
+        post.setStill?.(state.paused && state.screen === "playing");
+        // The sky is only visible from the menu and garage orbit (GPU-R13).
+        post.setSkyVisible?.(state.screen === "menu" || state.screen === "garage");
         profiler.begin("audio");
         audio?.update(state, realDt);
         profiler.end("audio");
         profiler.begin("hud");
-        renderHud(ui, state, world, traffic, police, roadblocks, eventPickups, hazards, helicopter);
+        renderHud(ui, state, hudView, realDt);
         profiler.end("hud");
         // The nitro grade reads the player; the shadow focus follows the drawn (interpolated) pose.
         post.render(realDt, state.player, renderPose);
         profiler.frame();
+        domCounter.frame();
     }
 
     /**
@@ -453,6 +485,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         const shadowTriangles = shadow?.triangles ?? 0;
         return {
             tier: post.getQuality?.() ?? null,
+            renderScale: post.getRenderScale?.() ?? 1,
             seed: currentSeed(),
             fps: state.debug.fps,
             calls: { total: info.render.calls, main: info.render.calls - shadowCalls, shadow: shadowCalls },
@@ -465,6 +498,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             entities: entityCounts(),
             slipAngle: state.player.slipAngle ?? null,
             stepsPerFrame: frameTrace.summary(),
+            // Real DOM writes per frame from src/ui/dom.js (mean / max over the last 120 frames).
+            dom: domCounter.snapshot(),
         };
     }
 
@@ -480,7 +515,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             }
         }
 
-        if (pickups.length < CONFIG.pickups.maxCount && Math.random() < dt * CONFIG.pickups.respawnRate) spawnPickup();
+        if (!state.spawnsFrozen && pickups.length < CONFIG.pickups.maxCount && Math.random() < dt * CONFIG.pickups.respawnRate) spawnPickup();
     }
 
     function collectPickup(index) {
@@ -516,14 +551,25 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
     }
 
+    // Scanner cores light up within this distance (m) of the zone edge.
+    const SCANNER_CORE_REACH = 24;
+
     function updateScannerZones(dt) {
         if (!world.scannerZones?.length) return;
         let insideZone = null;
         for (const zone of world.scannerZones) {
             zone.pulse += dt * 2;
             if (zone.ring?.material) zone.ring.material.opacity = 0.3 + Math.sin(zone.pulse) * 0.08;
-            if (zone.core?.material) zone.core.material.opacity = 0.07 + Math.sin(zone.pulse * 1.2) * 0.02;
-            if (distanceSq(state.player.x, state.player.z, zone.x, zone.z) < zone.radius * zone.radius) insideZone = zone;
+            const d2 = distanceSq(state.player.x, state.player.z, zone.x, zone.z);
+            if (zone.core?.material) {
+                // The core glows only while the player is close; far away it fades to 0 and leaves the
+                // render lists (GPU-R8). The ring keeps marking the zone.
+                const near = d2 < (zone.radius + SCANNER_CORE_REACH) * (zone.radius + SCANNER_CORE_REACH) ? 1 : 0;
+                zone.coreLevel += (near - zone.coreLevel) * Math.min(1, dt * 2.5);
+                if (zone.coreLevel < 0.05) zone.coreLevel = near ? zone.coreLevel : 0;
+                setFadeOpacity(zone.core.material, zone.coreLevel * (0.07 + Math.sin(zone.pulse * 1.2) * 0.02));
+            }
+            if (d2 < zone.radius * zone.radius) insideZone = zone;
         }
 
         if (!insideZone) {
@@ -537,6 +583,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             setStatus(`Scanner-Zone: ${insideZone.label}. Dispatch trackt dein Signal schneller.`, 1.9);
         }
 
+        // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
         scannerCharge += dt * insideZone.heatBoost * (state.time.phase === "night" ? 0.34 : 0.24);
         if (scannerCharge >= 1) {
             scannerCharge = 0;
@@ -573,6 +620,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
 
         if (
+            !state.spawnsFrozen &&
             state.wanted.level >= CONFIG.police.roadblockLevel &&
             roadblocks.length < CONFIG.police.roadblockMax &&
             state.roadblockCooldown <= 0
@@ -694,6 +742,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
 
         const inCone = distanceSq(state.player.x, state.player.z, state.helicopter.x, state.helicopter.z) < 15 * 15;
         const heliCoverFactor = getHeliCoverFactor();
+        // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
         const searchlightPressure = state.time.phase === "night" ? 0.4 : 0.28;
         state.helicopter.pressure = clamp(
             state.helicopter.pressure + (inCone ? dt * searchlightPressure * heliCoverFactor : -dt * (heliCoverFactor < 0.8 ? 0.26 : 0.18)),
@@ -810,7 +859,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     });
     const trafficSystem = createTrafficSystem({
         traffic, state, world, scene, sharedMaterials,
-        triggerNearMiss: playerSystem.nearMiss, damagePlayer: playerSystem.damage, crashFx, spawnParticle, registerTrafficCrash, addAmbientHeadlights,
+        triggerNearMiss: playerSystem.nearMiss, damagePlayer: playerSystem.damage, crashFx, spawnParticle, registerTrafficCrash,
     });
     // Events and the boss mission place their convoys on the same districts' streets.
     const getDistrictTrafficStreets = trafficSystem.streets;
@@ -818,7 +867,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     const missionSystem = createMissionSystem({
         state, scene, sharedMaterials, pickups, roadblocks,
         audio, updateWanted, spawnPopup, setStatus, spendCash, distanceTo, addScore, addCash, addReputation, refreshProgress,
-        getNitroMax, getPoi, sampleDistrictSpawnPosition, createPickupAt, createRoadblockMesh, addAmbientHeadlights, spawnParticle, removeMesh,
+        getNitroMax, getPoi, sampleDistrictSpawnPosition, createPickupAt, createRoadblockMesh, spawnParticle, removeMesh,
         getDistrictTrafficStreets, getDistrictTrafficPosition,
     });
     const policeSystem = createPoliceSystem({
@@ -837,27 +886,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
     }
 
+    /** Permanent night: the clock runs from 22:00 (cycle 0) to dawn (cycle 2) while the run is live. */
     function updateTimeOfDay(dt, passive = false) {
         if (passive) return;
-        if (state.modifiers.nightOnly) {
-            state.time.timer = Math.max(state.time.timer, 20);
-            return;
-        }
-        state.time.timer -= dt;
-        if (state.time.timer > 0) return;
-
-        const nextPhase = state.time.phase === "day" ? "night" : "day";
-        state.time.phase = nextPhase;
-        state.time.label = nextPhase === "night" ? "Nacht" : "Tag";
-        state.time.timer = nextPhase === "night" ? 56 : 74;
-        state.time.cycle += 1;
-        weatherFx.apply();
-        setStatus(
-            nextPhase === "night"
-                ? "Nacht fällt ein. Mehr Neon, mehr Suchlichter, höhere Event-Auszahlungen."
-                : "Morgengrauen. Sicht wird stabiler und die Stadt beruhigt sich etwas.",
-            2.8
-        );
+        advanceNight(state.time, dt);
     }
 
     function updateWeather(dt, passive = false) {
@@ -877,7 +909,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (state.weather.mode === "rain" || state.weather.mode === "storm") {
             // 180 (rain) / 300 (storm) drops per second, independent of the step size
             const rainRate = state.weather.mode === "storm" ? 300 : 180;
-            const rainBursts = Math.floor(rainRate * (post.getQualityConfig().particleDensity ?? 1) * dt + Math.random());
+            const rainBursts = Math.floor(rainRate * (post.getQualityConfig().particleScale ?? 1) * dt + Math.random());
             for (let i = 0; i < rainBursts; i += 1) {
                 effects.spawnRain(
                     state.player.x + (Math.random() - 0.5) * 54,
@@ -887,6 +919,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
         if (
             !passive &&
+            !state.spawnsFrozen &&
             state.weather.mode === "storm" &&
             pickups.length < CONFIG.pickups.maxCount &&
             Math.random() < dt * 0.16
@@ -899,9 +932,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
 
     function updateWorldEvents(dt) {
         if (!state.worldEvent.active) {
+            // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
             const nightRate = state.time.phase === "night" ? 1.15 : 1;
             state.worldEvent.timer -= dt * (state.district?.eventRate ?? 1) * nightRate;
-            if (state.worldEvent.timer <= 0) spawnWorldEvent();
+            if (state.worldEvent.timer <= 0 && !state.spawnsFrozen) spawnWorldEvent();
         }
 
         for (let index = eventPickups.length - 1; index >= 0; index -= 1) {
@@ -953,6 +987,14 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         createPickupAt(type, x, z, district);
     }
 
+    /**
+     * Pickups, roadblock parts, event meshes and barrier hazards are small shadow casters: tagged for
+     * applyTierToScene (tier changes) and switched for the active tier right away, since they spawn later.
+     */
+    function tierCaster(mesh) {
+        return markSmallCaster(mesh, post.getQualityConfig());
+    }
+
     function createPickupAt(type, x, z, district = getDistrictAt(x, z)) {
         const info = PICKUP_TYPES[type];
         if (!info) return null;
@@ -963,7 +1005,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             emissiveIntensity: 0.55,
         }));
         mesh.position.set(x, 1.35, z);
-        mesh.castShadow = true;
+        tierCaster(mesh);
         scene.add(mesh);
         const pickup = { mesh, type, x, z, baseY: 1.35, spin: 1.6 + Math.random() * 2.8, t: Math.random() * 10, districtId: district.id };
         pickups.push(pickup);
@@ -982,6 +1024,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         const district = chooseSpawnDistrict("event");
         const eventId = pickWeightedKey(district.eventWeights);
         const event = WORLD_EVENTS.find((entry) => entry.id === eventId) ?? WORLD_EVENTS[0];
+        // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
         const nightBonus = state.time.phase === "night" ? 1.22 : 1;
         const life = district.id === "harbor" ? 34 : 38;
         const eventState = createWorldEventState(event, district, life, nightBonus);
@@ -1021,10 +1064,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
                 : event.id === "vipConvoy"
                     ? { ...CAR_MODELS[2], name: "VIP", color: "#7fd6ff", trim: "#102534", roof: "sport" }
                     : { ...CAR_MODELS[2], name: "Street Racer", color: "#79ffb3", trim: "#14261e", roof: "sport" };
-            const mesh = createCar(model, sharedMaterials, { bodyColor: model.color, trimColor: model.trim });
+            // Headlights in the event colour (shared NPC headlight material per colour); LOD chosen per frame.
+            const mesh = createCar(model, sharedMaterials, { bodyColor: model.color, trimColor: model.trim, headlightColor: event.color, lod: "low" });
             mesh.position.set(x, 0.36, z);
             mesh.rotation.y = axisYaw(axis, direction);
-            const lights = addAmbientHeadlights(mesh, model, event.color);
             const mover = {
                 mesh,
                 x,
@@ -1032,9 +1075,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
                 rotation: mesh.rotation.y,
                 axis,
                 direction,
+                // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
                 speed: (event.speed ?? 5.2) * (state.time.phase === "night" ? 1.08 : 1),
                 baseY: 0.36,
-                headlights: lights,
                 nitro: event.kind === "race" ? 24 : 0,
                 ...common,
             };
@@ -1056,7 +1099,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             mesh = new THREE.Group();
             const core = new THREE.Mesh(new THREE.BoxGeometry(2.8, 1.1, 0.8), eventMaterial);
             core.position.y = 1.1;
-            core.castShadow = true;
+            tierCaster(core);
             mesh.add(core);
             const ring = new THREE.Mesh(new THREE.TorusGeometry(2.2, 0.16, 12, 28), createMaterial("#f7fbff", {
                 emissive: event.color,
@@ -1077,7 +1120,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             eventMaterial
         );
         mesh.position.set(x, 1.4, z);
-        mesh.castShadow = true;
+        tierCaster(mesh);
         return {
             mesh,
             x,
@@ -1214,20 +1257,20 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
 
         const main = new THREE.Mesh(new THREE.BoxGeometry(6.2, 0.54, 0.48), barrierMat);
         main.position.y = 0.34;
-        main.castShadow = true;
+        tierCaster(main);
         group.add(main);
 
         for (const offset of [-2.2, 0, 2.2]) {
             const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.6, 0.5), stripeMat);
             stripe.position.set(offset, 0.38, 0.02);
-            stripe.castShadow = true;
+            tierCaster(stripe);
             group.add(stripe);
         }
 
         for (const offset of [-3.6, 3.6]) {
             const cone = new THREE.Mesh(new THREE.ConeGeometry(0.36, 0.9, 12), coneMat);
             cone.position.set(offset, 0.46, 0.95);
-            cone.castShadow = true;
+            tierCaster(cone);
             group.add(cone);
             const coneBack = cone.clone();
             coneBack.position.z = -0.95;
@@ -1317,7 +1360,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     }
 
     function spawnParticle(x, z, color, count) {
-        const density = post.getQualityConfig().particleDensity ?? 1;
+        const density = post.getQualityConfig().particleScale ?? 1;
         const scaled = Math.max(1, Math.round(count * density));
         effects.spawnDebris(x, z, color, scaled);
         if (count >= 14) effects.spawnSparks(x, z, Math.round(count * 1.4 * density));
@@ -1371,7 +1414,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (after.index > before) {
             const name = DISTRICTS.find((district) => district.id === districtId)?.name ?? districtId;
             const unlock = after.tier.unlock;
-            if (unlock && !state.unlocks.includes(unlock)) state.unlocks.push(unlock);
+            if (unlock && !state.unlocks.includes(unlock)) {
+                state.unlocks.push(unlock);
+                state.upgradeVersion = (state.upgradeVersion ?? 0) + 1;
+            }
             setStatus(`Ruf in ${name}: ${after.tier.name}! ${unlock ? `Freigeschaltet: ${unlock}.` : ""}`, 4);
             spawnPopup(`RUF: ${after.tier.name.toUpperCase()}`, "bounty");
             audio?.upgrade?.();
@@ -1495,6 +1541,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             return;
         }
         state.upgrades[id] += 1;
+        state.upgradeVersion = (state.upgradeVersion ?? 0) + 1;
         // Armor raises max health only; it is no instant repair (GP-EXPL-GARAGE).
         if (id === "nitro") state.player.nitro = Math.min(getNitroMax(), state.player.nitro + 34);
         spawnParticle(state.player.x, state.player.z, "#c9a5ff", 18);
@@ -1599,6 +1646,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             return;
         }
         state.look = { ...state.look, [key]: option.id };
+        currentLook(state);
         persistProfile();
         setStatus(`${group.label}: ${option.label}.`, 1.4);
     }
@@ -1620,6 +1668,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
         state.lifetime = { ...fresh.lifetime };
         state.upgrades = { ...fresh.upgrades };
+        state.upgradeVersion = (state.upgradeVersion ?? 0) + 1;
+        currentLook(state);
         state.playerModelIndex = 0;
         state.profile = fresh;
         replaceCarModel(playerCar, CAR_MODELS[0], sharedMaterials);
@@ -1693,12 +1743,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         return `${obstacle.label ?? "Prop"} zerlegt. +${reward} Score.`;
     }
 
-    const policeGlow = [0, 1].map(() => {
-        const light = new THREE.PointLight("#ff2040", 0, 18, 2);
-        scene.add(light);
-        return light;
-    });
-
     const flameMaterial = new THREE.MeshBasicMaterial({
         color: new THREE.Color(0.5, 1.8, 3.2),
         transparent: true,
@@ -1740,73 +1784,141 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             if (trailTimer <= 0) {
                 trailTimer = 0.035;
                 const p = state.player;
-                effects.spawnSmoke(p.x - Math.sin(p.rotation) * 2.4, p.z - Math.cos(p.rotation) * 2.4, {
-                    color: "#4fc3ff",
-                    additive: true,
-                    alpha: 0.5,
-                    size: 1.1,
-                    grow: 0.8,
-                    life: 0.35,
-                    rise: 0.1,
-                    y: 0.4,
-                });
+                effects.spawnSmoke(p.x - Math.sin(p.rotation) * 2.4, p.z - Math.cos(p.rotation) * 2.4, NITRO_TRAIL);
             }
         }
     }
 
-    /** Wheel spin, steering, body roll/pitch, brake lights, lightbars and the shared police glow. */
+    // One reused options object for updateCarVisuals (a literal per car and frame would allocate).
+    const visualOpts = { speed: 0, steer: 0, turn: 0, braking: false, night: 0, tilt: false, accel: null };
+    let tunedParts = null;
+    let tunedVersion = -1;
+
+    /**
+     * Per frame: wheel spin, steering, body roll/pitch, brake lights, the beacon flash, NPC LOD by distance
+     * (tier npcLodDist) and the splats (police glow; blob shadows and the headlight pool on tiers without them).
+     */
     function updateVehicleVisuals(dt) {
         const player = state.player;
-        const night = 1 - (state.time.daylight ?? 1);
-        applyTuning(playerCar, { ...state.upgrades, neon: state.unlocks.includes("Kosmetik Unterboden-Neon") });
-        applyLook(playerCar, resolveLook(state.look, state.unlocks));
-        setHeadlightBeamLevel(Math.min(1, night + (state.weather.mode === "fog" ? 0.5 : 0)));
-        updateCarVisuals(playerCar, dt, {
-            speed: player.speed,
-            steer: state.lastTurnInput ?? 0,
-            turn: state.lastTurnInput ?? 0,
-            braking: Boolean(player.braking),
-            night: Math.min(1, night + (state.weather.mode === "fog" ? 0.5 : 0)),
-            tilt: true,
-            // Body pitch from the physics step's acceleration, not from per-frame speed deltas (0-step frames).
-            accel: (player.speed - (player.prevSpeed ?? player.speed)) / PHYSICS_DT,
-        });
+        const q = post.getQualityConfig();
+        applyLook(playerCar, currentLook(state));
+        const parts = playerCar.userData.parts;
+        if (parts !== tunedParts || state.upgradeVersion !== tunedVersion || !parts.tuneState) {
+            tunedParts = parts;
+            tunedVersion = state.upgradeVersion ?? 0;
+            applyTuning(playerCar, state.upgrades, state.unlocks.includes(NEON_UNLOCK));
+        }
+        // Permanent night: NPC beam decals, NPC headlights and the player's headlight are always fully on.
+        setHeadlightBeamLevel(1);
+        setNpcHeadlightLevel(1);
+        const seconds = performance.now() / 1000;
+        updateSirenMaterials(seconds);
+
+        visualOpts.speed = player.speed;
+        visualOpts.steer = state.lastTurnInput ?? 0;
+        visualOpts.turn = state.lastTurnInput ?? 0;
+        visualOpts.braking = Boolean(player.braking);
+        visualOpts.night = 1;
+        visualOpts.tilt = true;
+        // Body pitch from the physics step's acceleration, not from per-frame speed deltas (0-step frames).
+        visualOpts.accel = (player.speed - (player.prevSpeed ?? player.speed)) / PHYSICS_DT;
+        updateCarVisuals(playerCar, dt, visualOpts);
+        visualOpts.steer = 0;
+        visualOpts.turn = 0;
+        visualOpts.night = 0;
+        visualOpts.tilt = false;
+        visualOpts.accel = null;
         updateNitroFlame(dt);
-        for (const car of traffic) {
-            const dir = car.speed ?? 0;
-            updateCarVisuals(car.mesh, dt, { speed: dir, braking: car.speed < (car.naturalSpeed ?? 0) * 0.6 });
+
+        splats.setDensity(q.splatDensity ?? 1);
+        splats.begin();
+        const blobs = !(q.shadowMap > 0);
+        if (blobs) pushBlobShadow(playerCar);
+        if (!q.playerSpot) pushHeadlightPool();
+        const lodDist = q.npcLodDist;
+        for (let i = 0; i < traffic.length; i += 1) {
+            const car = traffic[i];
+            visualizeNpc(car.mesh, dt, car.speed ?? 0, car.speed < (car.naturalSpeed ?? 0) * 0.6, lodDist, blobs);
         }
         const racers = state.race?.racers;
         // A finished rival is parked at the finish: no wheel spin from its last cruise speed.
-        if (racers) for (const racer of racers) updateCarVisuals(racer.mesh, dt, { speed: racer.finished ? 0 : racer.speed });
-        let nearA = null;
-        let nearB = null;
-        let distA = Infinity;
-        let distB = Infinity;
-        for (const agent of police) {
-            updateCarVisuals(agent.mesh, dt, { speed: agent.speed ?? 0, braking: (agent.speed ?? 0) < 1.5 });
-            const d = distanceSq(player.x, player.z, agent.x, agent.z);
-            if (d < distA) {
-                nearB = nearA;
-                distB = distA;
-                nearA = agent;
-                distA = d;
-            } else if (d < distB) {
-                nearB = agent;
-                distB = d;
-            }
+        if (racers) for (let i = 0; i < racers.length; i += 1) visualizeNpc(racers[i].mesh, dt, racers[i].finished ? 0 : racers[i].speed, false, lodDist, blobs);
+        for (let i = 0; i < eventPickups.length; i += 1) {
+            const event = eventPickups[i];
+            if (event.kind === "convoy") visualizeNpc(event.mesh, dt, event.speed, false, lodDist, blobs);
         }
-        const flash = Math.floor(performance.now() / 140) % 2 === 0;
-        [nearA, nearB].forEach((agent, i) => {
-            const light = policeGlow[i];
-            if (!agent || (i === 0 ? distA : distB) > 45 * 45) {
-                light.intensity = 0;
-                return;
-            }
-            light.position.set(agent.mesh.position.x, 2.2, agent.mesh.position.z);
-            light.color.set(flash === (i === 0) ? "#ff2040" : "#2f6bff");
-            light.intensity = 9 + 6 * Math.abs(Math.sin(performance.now() / 70));
-        });
+        const boss = missionSystem.mover();
+        if (boss) visualizeNpc(boss.mesh, dt, boss.speed ?? 0, false, lodDist, blobs);
+        for (let i = 0; i < police.length; i += 1) {
+            const agent = police[i];
+            const distance = visualizeNpc(agent.mesh, dt, agent.speed ?? 0, (agent.speed ?? 0) < 1.5, lodDist, blobs);
+            pushPoliceGlow(agent.mesh, distance, seconds);
+        }
+        splats.end();
+    }
+
+    /** LOD switch, body animation and blob shadow of one NPC car; returns its distance to the drawn player. */
+    function visualizeNpc(mesh, dt, speed, braking, lodDist, blobs) {
+        const dx = mesh.position.x - renderPose.x;
+        const dz = mesh.position.z - renderPose.z;
+        const distance = Math.sqrt(dx * dx + dz * dz);
+        const parts = mesh.userData.parts;
+        if (parts) setCarLod(mesh, npcLodLevel(parts.lod, distance, lodDist));
+        visualOpts.speed = speed;
+        visualOpts.braking = braking;
+        updateCarVisuals(mesh, dt, visualOpts);
+        if (blobs && distance < BLOB_SHADOW_RADIUS) pushBlobShadow(mesh);
+        return distance;
+    }
+
+    function pushBlobShadow(mesh) {
+        const model = mesh.userData.model;
+        if (!model) return;
+        splats.push("blobShadow", mesh.position.x, mesh.position.z, mesh.rotation.y, model.width * 1.35, model.length * 1.2, 1);
+    }
+
+    /** Mobile has no headlight spot: a beam-shaped light pool ahead of the player instead. */
+    function pushHeadlightPool() {
+        const model = playerCar.userData.model;
+        const rotation = playerCar.rotation.y;
+        const length = 13;
+        const ahead = model.length / 2 + length / 2 - 0.5;
+        splats.push("headlight", playerCar.position.x + Math.sin(rotation) * ahead, playerCar.position.z + Math.cos(rotation) * ahead, rotation, 6.5, length, 1);
+    }
+
+    /** Red/blue ground glow under every revealed cop near the player, flashing with its beacon phase group. */
+    function pushPoliceGlow(mesh, distance, seconds) {
+        const parts = mesh.userData.parts;
+        if (!parts?.revealed || distance > POLICE_GLOW_RADIUS) return;
+        const phase = parts.siren?.phase ?? 0;
+        const type = sirenRedLit(seconds, phase) ? "policeRed" : "policeBlue";
+        splats.push(type, mesh.position.x, mesh.position.z, 0, 7.5, 7.5, 0.55 + 0.45 * sirenPulse(seconds, phase));
+    }
+
+    /** NPC skid marks within the tier radius (high 30 m, low 20 m, mobile none): hard-turning cops, shoved traffic. */
+    function emitNpcSkids() {
+        const radius = post.getQualityConfig().skids?.npcRadius ?? 0;
+        if (radius <= 0) return;
+        const radiusSq = radius * radius;
+        const player = state.player;
+        for (let i = 0; i < police.length; i += 1) {
+            const agent = police[i];
+            const speed = Math.abs(agent.speed ?? 0);
+            if (speed < NPC_SKID_MIN_SPEED || distanceSq(player.x, player.z, agent.x, agent.z) > radiusSq) continue;
+            const lateral = (Math.abs(wrapAngle(agent.rotation - (agent.prevRot ?? agent.rotation))) / PHYSICS_DT) * speed;
+            if (lateral > NPC_SKID_LATERAL) addNpcSkid(agent, agent.mesh.userData.model);
+        }
+        for (let i = 0; i < traffic.length; i += 1) {
+            const car = traffic[i];
+            if (Math.abs(car.pushVx) + Math.abs(car.pushVz) < NPC_SKID_PUSH_SPEED) continue;
+            if (distanceSq(player.x, player.z, car.x, car.z) > radiusSq) continue;
+            addNpcSkid(car, car.model);
+        }
+    }
+
+    function addNpcSkid(body, model) {
+        const back = (model?.length ?? 4.2) * 0.38;
+        effects.addSkid(body.x - Math.sin(body.rotation) * back, body.z - Math.cos(body.rotation) * back, body.rotation, (model?.width ?? 1.9) * 0.45, 0.24, body);
     }
 
     function updateDebug(dt) {
@@ -1914,22 +2026,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         return 1;
     }
 
-    function addAmbientHeadlights(mesh, model, color = "#fff6a8") {
-        const left = new THREE.Mesh(
-            new THREE.SphereGeometry(0.1, 8, 8),
-            createMaterial(color, { roughness: 0.18, metalness: 0.52, emissive: color, emissiveIntensity: 0.2 })
-        );
-        left.position.set(-model.width * 0.28, 0.16, model.length * 0.56);
-        const right = new THREE.Mesh(
-            new THREE.SphereGeometry(0.1, 8, 8),
-            createMaterial(color, { roughness: 0.18, metalness: 0.52, emissive: color, emissiveIntensity: 0.2 })
-        );
-        right.position.set(model.width * 0.28, 0.16, model.length * 0.56);
-        mesh.add(left);
-        mesh.add(right);
-        return [left, right];
-    }
-
     function createClosureEventBlocks(x, z) {
         const axis = Math.random() < 0.5 ? "x" : "z";
         const barriers = [];
@@ -1948,7 +2044,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
                 })
             );
             mesh.position.set(bx, 0.56, bz);
-            mesh.castShadow = true;
+            tierCaster(mesh);
             scene.add(mesh);
             const hazard = {
                 mesh,
@@ -1987,10 +2083,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
         // The mesh follows in syncVisuals (interpolated).
         event.rotation = axisYaw(event.axis, event.direction);
-        if (event.headlights) {
-            const headlightIntensity = state.time.phase === "night" ? 1 : state.weather.mode === "fog" ? 0.72 : 0.25;
-            for (const light of event.headlights) light.material.emissiveIntensity = headlightIntensity;
-        }
     }
 
     function triggerObstacleChainReaction(obstacle, impact, reaction) {
@@ -2177,11 +2269,17 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         entityCounts,
         entities: { traffic, police, pickups, roadblocks, hazards, eventPickups },
         playerCar,
+        splats,
+        effects,
+        /** Bench/tests: freeze police, pickup, roadblock and event spawns (steady-state measurements). */
+        setSpawnsFrozen(frozen) {
+            state.spawnsFrozen = Boolean(frozen);
+        },
         missions: missionSystem,
         // Fixed-step clock and chase camera (tests, F3).
         loop,
         cameraRig: cameraSystem,
         // Dev-only handles for in-browser checks.
-        debug: import.meta.env?.DEV ? { startRace: raceSystem.start, tags: tagSystem.tags, traffic, police, missions: missionSystem } : null,
+        debug: import.meta.env?.DEV ? { startRace: raceSystem.start, tags: tagSystem.tags, traffic, police, missions: missionSystem, splats, effects } : null,
     };
 }

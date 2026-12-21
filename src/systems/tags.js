@@ -27,12 +27,18 @@ export function createTagSystem({ state, scene, world, getDistrictAt, addCash, a
     for (const tag of tags) tag.mesh.visible = !tag.collected;
     world.tags = tags;
 
+    // Listed once: Object.values per step allocated a fresh array (PERF-2).
+    const tagMaterialList = Object.values(tagMaterials);
+
     function update(dt) {
-        const pulse = 0.7 + 0.3 * Math.sin(performance.now() / 280);
-        for (const material of Object.values(tagMaterials)) material.opacity = 0.55 + 0.4 * pulse;
-        for (const tag of tags) {
+        const now = performance.now();
+        const pulse = 0.7 + 0.3 * Math.sin(now / 280);
+        // Indexed loops: for-of allocates an iterator result per element until the optimizing tier runs (PERF-2).
+        for (let i = 0; i < tagMaterialList.length; i += 1) tagMaterialList[i].opacity = 0.55 + 0.4 * pulse;
+        for (let i = 0; i < tags.length; i += 1) {
+            const tag = tags[i];
             if (tag.collected) continue;
-            tag.mesh.position.y = tag.y + (tag.roof ? Math.sin(performance.now() / 500 + tag.x) * 0.12 : 0);
+            tag.mesh.position.y = tag.y + (tag.roof ? Math.sin(now / 500 + tag.x) * 0.12 : 0);
             if (distanceSq(state.player.x, state.player.z, tag.x, tag.z) > 4.2 * 4.2) continue;
             tag.collected = true;
             tag.mesh.visible = false;

@@ -2,13 +2,13 @@ import { DEFAULT_SEED } from "./rng.js";
 
 export const BENCH_SCENES = ["menu", "core", "docks"];
 export const BENCH_MODES = ["poses", "flight"];
-// Phase 0 still measures the old tiers; the new names map onto them until Phase 3 replaces the tiers.
-const TIER_ALIASES = { low: "low", medium: "medium", high: "high", mobile: "low" };
+// The quality tiers of render/quality.js (Phase 3); "auto" is a settings choice, not a measurable tier.
+const BENCH_TIERS = ["high", "low", "mobile"];
 
 /**
  * Developer URL switches. Nothing here is saved:
  * ?seed=<n>  seeded Math.random      ?bench=<menu|core|docks>&mode=<poses|flight>
- * ?tier=<low|medium|high|mobile>     ?dynres=0      ?audiotest (master volume 0, audio keeps running)
+ * ?tier=<high|low|mobile>    ?dynres=0      ?audiotest (master volume 0, audio keeps running)
  * ?simdt=<hz|mix>  DEV only: every frame advances a fixed 1/hz s (10..1000), or alternates 1/144 and 1/60
  *                  ("mix"), instead of the clock delta, to see the step histogram of another refresh rate
  */
@@ -28,7 +28,7 @@ export function readUrlOverrides(search = "") {
         seed,
         bench,
         benchMode: bench ? mode : null,
-        tier: tierRaw && TIER_ALIASES[tierRaw] ? TIER_ALIASES[tierRaw] : null,
+        tier: BENCH_TIERS.includes(tierRaw) ? tierRaw : null,
         tierRequested: tierRaw,
         dynres: params.get("dynres") === "0" ? false : null,
         audiotest: params.has("audiotest"),

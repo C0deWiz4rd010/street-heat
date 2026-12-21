@@ -1,5 +1,22 @@
 import { CAR_MODELS, CONTRACTS, DISTRICTS, UPGRADES, WEATHER_MODES } from "./config.js";
 import { createDefaultProfile, loadProfile } from "./save.js";
+import { NIGHT_SECONDS, nightLabel } from "./systems/night.js";
+import { resolveLook } from "./data/looks.js";
+
+/**
+ * The resolved look (option objects) of state.look and state.unlocks, cached in state.resolvedLook and only
+ * rebuilt when the look object or the unlock list changed (PERF-R6: no resolveLook per frame or nitro step).
+ */
+export function currentLook(state) {
+    const cache = state.lookCache ?? (state.lookCache = { look: null, unlocks: null, unlockCount: -1 });
+    if (cache.look !== state.look || cache.unlocks !== state.unlocks || cache.unlockCount !== state.unlocks.length || !state.resolvedLook) {
+        cache.look = state.look;
+        cache.unlocks = state.unlocks;
+        cache.unlockCount = state.unlocks.length;
+        state.resolvedLook = resolveLook(state.look, state.unlocks);
+    }
+    return state.resolvedLook;
+}
 
 export function createInitialState() {
     const profile = loadProfile(CAR_MODELS, UPGRADES);
@@ -18,6 +35,13 @@ export function createInitialState() {
         tags: [...profile.tags],
         unlocks: [...profile.unlocks],
         look: { ...profile.look },
+        // Cached resolveLook(look, unlocks), see currentLook().
+        resolvedLook: null,
+        lookCache: null,
+        // Bumped on every upgrade purchase and unlock: the player car re-checks its tuning parts only then.
+        upgradeVersion: 0,
+        // Bench/tests: freezes police, pickup, roadblock and event spawns (steady-state allocation scenario).
+        spawnsFrozen: false,
         race: null,
         lifetime: { ...profile.lifetime },
         profile,
@@ -30,6 +54,9 @@ export function createInitialState() {
             vz: 0,
             speedMag: 0,
             health: 100,
+            // Skid mark spacing of this emitter (effects.addSkid); declared so the shape never changes.
+            skidX: Infinity,
+            skidZ: Infinity,
             nitro: 18,
             drift: 0,
             driftSessionScore: 0,
@@ -144,10 +171,12 @@ export function createInitialState() {
             timer: 32,
             intensity: 0,
         },
+        // Permanent night: cycle 0 (22:00) .. 2 (dawn); see systems/night.js.
         time: {
-            phase: "day",
-            label: "Tag",
-            timer: 70,
+            phase: "night",
+            label: nightLabel(0),
+            labelKey: -1,
+            timer: NIGHT_SECONDS,
             cycle: 0,
         },
         worldEvent: {

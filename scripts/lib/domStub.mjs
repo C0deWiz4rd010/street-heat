@@ -53,20 +53,68 @@ export function fireEvent(target, type, init = {}) {
     return event;
 }
 
+/**
+ * Every DOM write made on stub elements, counted independently of the game's own helpers (src/ui/dom.js).
+ * textContent, innerHTML, className, hidden, style and setAttribute count every assignment (a browser
+ * mutates on those even when the value is the same); classList counts only real changes, as in a browser.
+ */
+export const domWrites = { text: 0, html: 0, className: 0, hidden: 0, style: 0, classList: 0, attributes: 0 };
+
+export function resetDomWrites() {
+    for (const key of Object.keys(domWrites)) domWrites[key] = 0;
+}
+
+/** All counted writes (innerHTML included). */
+export function totalDomWrites() {
+    let total = 0;
+    for (const key of Object.keys(domWrites)) total += domWrites[key];
+    return total;
+}
+
 function createClassList() {
     const set = new Set();
+    const change = (name, on) => {
+        if (set.has(name) === on) return;
+        domWrites.classList += 1;
+        if (on) set.add(name);
+        else set.delete(name);
+    };
     return {
-        add: (...names) => names.forEach((name) => set.add(name)),
-        remove: (...names) => names.forEach((name) => set.delete(name)),
+        add: (...names) => names.forEach((name) => change(name, true)),
+        remove: (...names) => names.forEach((name) => change(name, false)),
         toggle(name, force) {
             const on = force === undefined ? !set.has(name) : Boolean(force);
-            if (on) set.add(name);
-            else set.delete(name);
+            change(name, on);
             return on;
         },
         contains: (name) => set.has(name),
         get length() { return set.size; },
     };
+}
+
+/** A plain property whose every assignment counts as one DOM write of `kind`. */
+function defineCountedProperty(element, name, initial, kind) {
+    let value = initial;
+    Object.defineProperty(element, name, {
+        get: () => value,
+        set(next) {
+            domWrites[kind] += 1;
+            value = next;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+}
+
+/** element.style: any property, every assignment counted. */
+function createCountedStyle() {
+    return new Proxy({}, {
+        set(target, prop, value) {
+            domWrites.style += 1;
+            target[prop] = value;
+            return true;
+        },
+    });
 }
 
 /** A forgiving element: text, html, style, classes, attributes, children, canvas context. */
@@ -76,16 +124,12 @@ export function createStubElement(tagName = "div") {
     const element = createEventTarget({
         tagName: tagName.toUpperCase(),
         id: "",
-        textContent: "",
-        innerHTML: "",
-        className: "",
         value: "",
         checked: false,
         disabled: false,
-        hidden: false,
         width: tagName === "canvas" ? 300 : 0,
         height: tagName === "canvas" ? 150 : 0,
-        style: {},
+        style: createCountedStyle(),
         dataset: {},
         children: [],
         classList: createClassList(),
@@ -93,7 +137,10 @@ export function createStubElement(tagName = "div") {
             if (!parent) parent = createStubElement("div");
             return parent;
         },
-        setAttribute: (name, value) => attributes.set(name, String(value)),
+        setAttribute: (name, value) => {
+            domWrites.attributes += 1;
+            attributes.set(name, String(value));
+        },
         getAttribute: (name) => attributes.get(name) ?? null,
         removeAttribute: (name) => attributes.delete(name),
         hasAttribute: (name) => attributes.has(name),
@@ -111,6 +158,10 @@ export function createStubElement(tagName = "div") {
         blur: noop,
         click: noop,
     });
+    defineCountedProperty(element, "textContent", "", "text");
+    defineCountedProperty(element, "innerHTML", "", "html");
+    defineCountedProperty(element, "className", "", "className");
+    defineCountedProperty(element, "hidden", false, "hidden");
     if (tagName === "canvas") {
         let context = null;
         element.getContext = (kind) => {

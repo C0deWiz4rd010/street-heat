@@ -5,6 +5,7 @@ import { clamp } from "./util/math.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { createMaterial } from "./vehicles.js";
 import { mulberry32 } from "./core/rng.js";
+import { markReflective, setFadeOpacity } from "./render/materials.js";
 import { buildGrid, buildingsNear, obstaclesNear } from "./world/collision.js";
 
 // The spatial grid lives with the collision code (pure, testable); re-exported for existing callers.
@@ -30,6 +31,14 @@ function createSink() {
 
 const dummy = new THREE.Object3D();
 const tmpColor = new THREE.Color();
+
+/** Thin props that only cast on the high tier (render.js toggles castShadow on userData.smallCaster, GPU-R4). */
+function smallCaster(mesh) {
+    if (!mesh) return mesh;
+    mesh.castShadow = true;
+    mesh.userData.smallCaster = true;
+    return mesh;
+}
 
 function flushInstances(scene, geometry, material, list, { shadow = false, receive = false } = {}) {
     if (!list.length) return null;
@@ -185,7 +194,7 @@ function createWaterMaterial() {
         }
     });
     bumpMap.repeat.set(3, 3);
-    return new THREE.MeshStandardMaterial({
+    return markReflective(new THREE.MeshStandardMaterial({
         color: "#15506f",
         roughness: 0.12,
         metalness: 0.6,
@@ -193,7 +202,7 @@ function createWaterMaterial() {
         emissiveIntensity: 0.4,
         bumpMap,
         bumpScale: 2.2,
-    });
+    }));
 }
 
 export function createWorld(scene, sharedMaterials) {
@@ -333,7 +342,8 @@ export function createWorld(scene, sharedMaterials) {
             asphalt.roughness = 0.92 - wet * 0.62;
             asphalt.metalness = 0.03 + wet * 0.2;
         }
-        if (handles.puddleMaterial) handles.puddleMaterial.opacity = wet * 0.85;
+        // Dry puddles leave the render lists entirely (GPU-R8).
+        if (handles.puddleMaterial) setFadeOpacity(handles.puddleMaterial, wet * 0.85);
     }
 
     const grid = {
@@ -345,7 +355,10 @@ export function createWorld(scene, sharedMaterials) {
 }
 
 export function insideBuilding(world, x, z, radius) {
-    for (const building of buildingsNear(world, x, z)) {
+    // Indexed loops: for-of allocates an iterator result per element until the optimizing tier runs (PERF-2).
+    const buildings = buildingsNear(world, x, z);
+    for (let i = 0; i < buildings.length; i += 1) {
+        const building = buildings[i];
         const closestX = clamp(x, building.x - building.hw, building.x + building.hw);
         const closestZ = clamp(z, building.z - building.hd, building.z + building.hd);
         const dx = x - closestX;
@@ -357,7 +370,9 @@ export function insideBuilding(world, x, z, radius) {
 
 export function pushOutBuildings(world, pos, radius) {
     let hit = false;
-    for (const building of buildingsNear(world, pos.x, pos.z)) {
+    const buildings = buildingsNear(world, pos.x, pos.z);
+    for (let i = 0; i < buildings.length; i += 1) {
+        const building = buildings[i];
         const cx = clamp(pos.x, building.x - building.hw, building.x + building.hw);
         const cz = clamp(pos.z, building.z - building.hd, building.z + building.hd);
         const dx = pos.x - cx;
@@ -386,7 +401,9 @@ export function pushOutBuildings(world, pos, radius) {
 }
 
 export function obstacleAt(world, x, z, radius) {
-    for (const obstacle of obstaclesNear(world, x, z)) {
+    const obstacles = obstaclesNear(world, x, z);
+    for (let i = 0; i < obstacles.length; i += 1) {
+        const obstacle = obstacles[i];
         if (obstacle.destroyed) continue;
         const dx = x - obstacle.x;
         const dz = z - obstacle.z;
@@ -802,7 +819,7 @@ function flushWorldInstances(scene, sharedMaterials) {
     handles.neon = flushInstances(scene, new THREE.PlaneGeometry(1, 1), neonMaterial, sink.neon);
 
     const darkMetal = new THREE.MeshStandardMaterial({ color: "#2a323a", roughness: 0.5, metalness: 0.6 });
-    flushInstances(scene, new THREE.CylinderGeometry(0.05, 0.08, 1, 6), darkMetal, sink.antennas, { shadow: true });
+    smallCaster(flushInstances(scene, new THREE.CylinderGeometry(0.05, 0.08, 1, 6), darkMetal, sink.antennas, { shadow: true }));
 
     const beaconGeometry = new THREE.SphereGeometry(0.22, 8, 6);
     handles.beaconMaterials = [
@@ -817,7 +834,7 @@ function flushWorldInstances(scene, sharedMaterials) {
     flushInstances(scene, new THREE.SphereGeometry(1.7, 12, 10), crownMat, sink.crownsSphere, { shadow: true, receive: true });
     flushInstances(scene, new THREE.ConeGeometry(1.4, 3.6, 10), crownMat, sink.crownsCone, { shadow: true, receive: true });
 
-    flushInstances(scene, new THREE.CylinderGeometry(0.18, 0.22, 0.8, 8), new THREE.MeshStandardMaterial({ color: "#c9a23a", roughness: 0.5, metalness: 0.4 }), sink.bollards, { shadow: true });
+    smallCaster(flushInstances(scene, new THREE.CylinderGeometry(0.18, 0.22, 0.8, 8), new THREE.MeshStandardMaterial({ color: "#c9a23a", roughness: 0.5, metalness: 0.4 }), sink.bollards, { shadow: true }));
 
     const benchGeometry = mergeGeometries([
         new THREE.BoxGeometry(1.6, 0.12, 0.5).translate(0, 0.28, 0),
@@ -825,7 +842,7 @@ function flushWorldInstances(scene, sharedMaterials) {
         new THREE.BoxGeometry(0.1, 0.3, 0.45).translate(-0.7, 0.1, 0),
         new THREE.BoxGeometry(0.1, 0.3, 0.45).translate(0.7, 0.1, 0),
     ]);
-    flushInstances(scene, benchGeometry, new THREE.MeshStandardMaterial({ color: "#8a6a44", roughness: 0.8 }), sink.benches, { shadow: true });
+    smallCaster(flushInstances(scene, benchGeometry, new THREE.MeshStandardMaterial({ color: "#8a6a44", roughness: 0.8 }), sink.benches, { shadow: true }));
 
     const puddleMat = new THREE.MeshStandardMaterial({
         color: "#0a0f16",
@@ -835,6 +852,7 @@ function flushWorldInstances(scene, sharedMaterials) {
         opacity: 0,
         depthWrite: false,
     });
+    puddleMat.visible = false;
     handles.puddleMaterial = puddleMat;
     handles.puddles = flushInstances(scene, new THREE.CircleGeometry(1, 16).rotateX(-Math.PI / 2), puddleMat, sink.puddles, { receive: true });
     if (handles.puddles) handles.puddles.renderOrder = 2;
@@ -922,7 +940,8 @@ function createBuilding(width, depth, height, x, z, style = {}) {
     roof.material.map = getRoofTexture();
     roof.material.needsUpdate = true;
     roof.position.y = height + 0.18;
-    roof.castShadow = true;
+    // The body already casts the building's shadow; the thin roof slab only adds a shadow draw (GPU-R10).
+    roof.castShadow = false;
     group.add(roof);
     group.position.set(x, 0, z);
     return group;
@@ -972,7 +991,7 @@ function createStreetProp(x, z, variant, kioskAccentMaterial) {
     } else if (roll < 0.68) {
         const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 2.9, 8), createMaterial("#151a21", { roughness: 0.5, metalness: 0.4 }));
         post.position.y = 1.45;
-        post.castShadow = true;
+        smallCaster(post);
         group.add(post);
         const sign = new THREE.Mesh(new THREE.BoxGeometry(2.3, 1.0, 0.14), createMaterial(variant % 2 ? "#ffc64d" : "#ff6a4f", {
             roughness: 0.24,
@@ -1108,7 +1127,7 @@ function createFenceSegment(x, z, axis = "x", sections = 4) {
         const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.2, 0.14), postMat);
         if (axis === "x") post.position.set(offset, 0.6, 0);
         else post.position.set(0, 0.6, offset);
-        post.castShadow = true;
+        smallCaster(post);
         group.add(post);
     }
     for (const height of [0.48, 0.84]) {
@@ -1117,7 +1136,7 @@ function createFenceSegment(x, z, axis = "x", sections = 4) {
             railMat
         );
         rail.position.y = height;
-        rail.castShadow = true;
+        smallCaster(rail);
         group.add(rail);
     }
     group.position.set(x, 0, z);
@@ -1140,7 +1159,7 @@ function createConstructionBeacon(x, z, variant) {
     const group = new THREE.Group();
     const cone = new THREE.Mesh(new THREE.ConeGeometry(0.34, 0.82, 12), createMaterial("#ff9c45", { roughness: 0.48, metalness: 0.08 }));
     cone.position.y = 0.41;
-    cone.castShadow = true;
+    smallCaster(cone);
     group.add(cone);
     const band = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.3, 0.12, 12), createMaterial(variant % 2 ? "#f7fbff" : "#10151c", { roughness: 0.3, metalness: 0.16 }));
     band.position.y = 0.45;
@@ -1176,7 +1195,7 @@ function createPavilion(x, z) {
     for (const angle of [0, Math.PI / 2, Math.PI, Math.PI * 1.5]) {
         const post = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 2.2, 8), createMaterial("#ece4cf", { roughness: 0.46, metalness: 0.06 }));
         post.position.set(Math.cos(angle) * 1.55, 1.15, Math.sin(angle) * 1.55);
-        post.castShadow = true;
+        smallCaster(post);
         group.add(post);
     }
 
@@ -1265,7 +1284,7 @@ function createLamp(scene, obstacles, x, z, tint = "#ffc64d") {
     const group = new THREE.Group();
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 4.5, 8), createMaterial("#10151c", { roughness: 0.45, metalness: 0.25 }));
     pole.position.y = 2.25;
-    pole.castShadow = true;
+    smallCaster(pole);
     group.add(pole);
     const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), createMaterial("#ffe9b0", { emissive: tint, emissiveIntensity: 0.82 }));
     lamp.position.y = 4.55;
@@ -1378,7 +1397,8 @@ function createScannerZones(scene, scannerZones) {
         core.position.set(zone.x, 0.05, zone.z);
         scene.add(core);
 
-        scannerZones.push({ ...zone, ring, core, pulse: random() * Math.PI * 2 });
+        // coreLevel 0..1: the core only glows while the player is near (systems.js fades it, GPU-R8).
+        scannerZones.push({ ...zone, ring, core, pulse: random() * Math.PI * 2, coreLevel: 0 });
     }
 }
 
@@ -1408,7 +1428,7 @@ function createLandmarkTower(scene, x, z) {
     for (const side of [-1, 1]) {
         const glass = new THREE.Mesh(
             new THREE.BoxGeometry(5.6, 14, 0.1),
-            new THREE.MeshStandardMaterial({ color: "#63c8ff", roughness: 0.08, metalness: 0.72, emissive: "#1a4d6e", emissiveIntensity: 0.3, transparent: true, opacity: 0.72 })
+            markReflective(new THREE.MeshStandardMaterial({ color: "#63c8ff", roughness: 0.08, metalness: 0.72, emissive: "#1a4d6e", emissiveIntensity: 0.3, transparent: true, opacity: 0.72 }))
         );
         glass.position.set(0, 26, side * 3.55);
         group.add(glass);
@@ -1442,11 +1462,6 @@ function createLandmarkTower(scene, x, z) {
     spire.castShadow = true;
     group.add(spire);
 
-    // Point light at crown
-    const crownLight = new THREE.PointLight("#ff3055", 1.4, 48);
-    crownLight.position.y = 50;
-    group.add(crownLight);
-
     group.position.set(x, 0, z);
     scene.add(group);
     return group;
@@ -1471,11 +1486,6 @@ function createSmokestack(scene, objects, x, z) {
     );
     band.position.y = 23.5;
     group.add(band);
-
-    // Warning light at top
-    const warningLight = new THREE.PointLight("#ff4444", 0.7, 28);
-    warningLight.position.y = 28;
-    group.add(warningLight);
 
     // Base platform
     const basePlatform = new THREE.Mesh(

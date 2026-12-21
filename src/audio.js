@@ -2,19 +2,25 @@ import { engineToneFor } from "./engineTones.js";
 import { CAR_MODELS } from "./config.js";
 import { createSiren, sirenLevelFor, sirenModeFor } from "./siren.js";
 import { BASS_STEPS, CHORD_TONES, HAT_STEPS, KICK_STEPS, LEAD_ARP, SNARE_STEPS, STEPS_PER_BAR, chordRoot, layerGains, musicModeFor, semitoneHz, stepSeconds } from "./music.js";
+import { setParam } from "./audio/params.js";
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+const LAYER_NAMES = ["pad", "bass", "kick", "snare", "hat", "lead"];
+const SILENT_LAYERS = Object.freeze({ pad: 0, bass: 0, kick: 0, snare: 0, hat: 0, lead: 0 });
+const MUSIC_MODE_KEYS = { off: 0, menu: 1, game: 2 };
 
 /**
  * Fully synthetic audio. Signal flow:
  *   sources -> sfxBus / uiBus / musicBus -> mix -> limiter (compressor) -> master -> speakers
  * The volume sliders drive master, sfx and music; ui follows sfx.
+ * The context only runs while the tab is visible and the game is not muted (AUD-12): muted means
+ * context.suspend(), so neither the graph nor the music scheduler costs anything.
  */
 export function createAudioDirector() {
     let context = null;
     let master = null;
     let limiter = null;
-    let analyser = null;
     let sfxBus = null;
     let uiBus = null;
     let musicBus = null;
@@ -41,7 +47,8 @@ export function createAudioDirector() {
     let lastCrash = 0;
 
     // music
-    const music = { mode: "off", heat: 0, district: "downtown", step: 0, nextTime: 0, timer: null, layers: null, delay: null };
+    // layerKey: mode and heat the layer gains were last set for; gains: those layer gains (also read by scheduleStep).
+    const music = { mode: "off", heat: 0, district: "downtown", step: 0, nextTime: 0, timer: null, layers: null, delay: null, layerKey: -1, gains: SILENT_LAYERS };
 
     function masterLevel() {
         return 1.3 * volumes.master * (muted ? 0 : 1);
@@ -50,13 +57,13 @@ export function createAudioDirector() {
     // ------------------------------------------------------------------ setup
     function unlock() {
         if (unlocked) {
-            if (!hidden && context?.state === "suspended") context.resume();
+            if (!hidden && !muted && context?.state === "suspended") context.resume();
             return;
         }
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
         if (!AudioContextClass) return;
         context = new AudioContextClass();
-        if (hidden) context.suspend();
+        if (hidden || muted) context.suspend();
         else if (context.state === "suspended") context.resume();
 
         master = context.createGain();
@@ -67,11 +74,8 @@ export function createAudioDirector() {
         limiter.ratio.value = 20;
         limiter.attack.value = 0.003;
         limiter.release.value = 0.2;
-        analyser = context.createAnalyser();
-        analyser.fftSize = 1024;
         const mix = context.createGain();
         mix.connect(limiter).connect(master).connect(context.destination);
-        master.connect(analyser);
 
         sfxBus = context.createGain();
         sfxBus.gain.value = volumes.sfx;
@@ -100,10 +104,15 @@ export function createAudioDirector() {
      */
     function setSuspended(nextHidden) {
         hidden = Boolean(nextHidden);
+        applyRunState();
+    }
+
+    /** The context runs only while visible and not muted. */
+    function applyRunState() {
         if (!context) return;
         // No state checks: suspend()/resume() are async, so `state` lags behind a quick hide/show and a check
         // would skip the call that matters. Both are idempotent and the context applies them in call order.
-        if (hidden) {
+        if (hidden || muted) {
             context.suspend();
             return;
         }
@@ -233,10 +242,10 @@ export function createAudioDirector() {
     function applyVolumes() {
         if (!context) return;
         const now = context.currentTime;
-        master.gain.setTargetAtTime(masterLevel(), now, 0.05);
-        sfxBus.gain.setTargetAtTime(volumes.sfx, now, 0.05);
-        uiBus.gain.setTargetAtTime(volumes.sfx, now, 0.05);
-        musicBus.gain.setTargetAtTime(volumes.music, now, 0.05);
+        setParam(master.gain, masterLevel(), now, 0.05);
+        setParam(sfxBus.gain, volumes.sfx, now, 0.05);
+        setParam(uiBus.gain, volumes.sfx, now, 0.05);
+        setParam(musicBus.gain, volumes.music, now, 0.05);
     }
 
     function setVolumes(next) {
@@ -244,9 +253,13 @@ export function createAudioDirector() {
         applyVolumes();
     }
 
+    /** Muted: master to 0 and the context suspended (AUD-12); unmuted: resumed, music rescheduled. */
     function setMuted(value) {
-        muted = Boolean(value);
+        const next = Boolean(value);
+        if (next === muted) return muted;
+        muted = next;
         applyVolumes();
+        applyRunState();
         return muted;
     }
 
@@ -255,13 +268,17 @@ export function createAudioDirector() {
     }
 
     // ------------------------------------------------------------------ one-shot helpers
-    function panFor(at) {
-        if (!at) return 0;
-        const dx = at.x - listener.x;
-        const dz = at.z - listener.z;
+    /** Stereo position -1..1 of world point (x, z) relative to the listener. */
+    function panAt(x, z) {
+        const dx = x - listener.x;
+        const dz = z - listener.z;
         // Screen-right is the player's negative lateral axis (the camera trails the car).
         const lateral = -(dx * Math.cos(listener.rotation) - dz * Math.sin(listener.rotation));
         return clamp(lateral / 24, -1, 1);
+    }
+
+    function panFor(at) {
+        return at ? panAt(at.x, at.z) : 0;
     }
 
     function route(node, dest, pan = 0) {
@@ -273,8 +290,16 @@ export function createAudioDirector() {
         }
     }
 
+    /**
+     * One-shots only start on a running context: muted or hidden, the context is suspended and its clock
+     * stands still, so a node started now would wait and fire together with all the others on resume.
+     */
+    function canPlay() {
+        return unlocked && !muted && !hidden;
+    }
+
     function tone({ freq, freqEnd, type = "triangle", gain = 0.2, attack = 0.012, decay = 0.2, delay = 0, dest = sfxBus, pan = 0 }) {
-        if (!unlocked) return;
+        if (!canPlay()) return;
         const t = context.currentTime + delay;
         const osc = context.createOscillator();
         const env = context.createGain();
@@ -291,7 +316,7 @@ export function createAudioDirector() {
     }
 
     function noise({ gain = 0.2, decay = 0.3, type = "lowpass", freq = 1200, freqEnd, q = 0.8, delay = 0, attack = 0.004, dest = sfxBus, pan = 0 }) {
-        if (!unlocked) return;
+        if (!canPlay()) return;
         const t = context.currentTime + delay;
         const source = context.createBufferSource();
         source.buffer = noiseBuffer;
@@ -327,8 +352,10 @@ export function createAudioDirector() {
     }
 
     // ------------------------------------------------------------------ per-frame update
+    // Every AudioParam goes through setParam: an unchanged target schedules nothing (PERF-R9, AUD-11).
     function update(state, dt) {
-        if (!unlocked || !context) return;
+        // Muted or hidden, the context is suspended: nothing to schedule.
+        if (!unlocked || !context || muted || hidden) return;
         const now = context.currentTime;
         const player = state.player;
         // The listener sits on the drawn (interpolated) pose, like the camera.
@@ -352,21 +379,21 @@ export function createAudioDirector() {
         gearDip = Math.max(0, gearDip - dt * 4.5);
         const throttle = player.throttle ?? (speedMag > 1 ? 0.5 : 0);
         const freq = pitchBase * (0.9 + rpm * 1.9 + gear * 0.12) * (1 - gearDip * 0.24) + player.drift * 22;
-        engine.o1.frequency.setTargetAtTime(freq, now, 0.04);
-        engine.o2.frequency.setTargetAtTime(freq * toneRatios[1], now, 0.04);
-        engine.o3.frequency.setTargetAtTime(freq * toneRatios[2], now, 0.04);
-        engine.filter.frequency.setTargetAtTime(450 + throttle * 1700 + rpm * 700 + (player.nitroActive ? 700 : 0), now, 0.06);
-        engine.out.gain.setTargetAtTime(active ? 0.05 + rpm * 0.05 + throttle * 0.07 : 0, now, 0.08);
+        setParam(engine.o1.frequency, freq, now, 0.04);
+        setParam(engine.o2.frequency, freq * toneRatios[1], now, 0.04);
+        setParam(engine.o3.frequency, freq * toneRatios[2], now, 0.04);
+        setParam(engine.filter.frequency, 450 + throttle * 1700 + rpm * 700 + (player.nitroActive ? 700 : 0), now, 0.06);
+        setParam(engine.out.gain, active ? 0.05 + rpm * 0.05 + throttle * 0.07 : 0, now, 0.08);
 
         const nitroOn = active && player.nitroActive;
-        sub.osc.frequency.setTargetAtTime(pitchBase * 0.5 + speedMag * 4, now, 0.05);
-        sub.gain.gain.setTargetAtTime(nitroOn ? Math.min(0.12, 0.04 + speedMag * 0.006) : 0, now, 0.08);
+        setParam(sub.osc.frequency, pitchBase * 0.5 + speedMag * 4, now, 0.05);
+        setParam(sub.gain.gain, nitroOn ? Math.min(0.12, 0.04 + speedMag * 0.006) : 0, now, 0.08);
 
         const driftDepth = active ? Math.max(0, (player.drift - 0.35) / 0.65) : 0;
-        squeal.osc.frequency.setTargetAtTime(2600 + driftDepth * 1600 + Math.abs(player.speed) * 22, now, 0.04);
-        squeal.gain.gain.setTargetAtTime(driftDepth * 0.1, now, 0.06);
+        setParam(squeal.osc.frequency, 2600 + driftDepth * 1600 + Math.abs(player.speed) * 22, now, 0.04);
+        setParam(squeal.gain.gain, driftDepth * 0.1, now, 0.06);
 
-        scrape.gain.gain.setTargetAtTime(active ? Math.min(0.16, (state.wallSlide ?? 0) * 0.2) : 0, now, 0.04);
+        setParam(scrape.gain.gain, active ? Math.min(0.16, (state.wallSlide ?? 0) * 0.2) : 0, now, 0.04);
 
         // Siren: see siren.js. The pattern only changes after it has been the better fit for 1.5 s,
         // so it never flutters between modes.
@@ -391,9 +418,8 @@ export function createAudioDirector() {
         siren.setLevel(sirenLevelFor(heat, nearest, wanted ?? null));
         siren.setDistance(Number.isFinite(nearest) ? nearest : 100);
         siren.setDoppler(closing * 6, switchedCop);
-        if (state.nearestPoliceOffset) {
-            siren.setPan(panFor({ x: player.x + state.nearestPoliceOffset.x, z: player.z + state.nearestPoliceOffset.z }));
-        }
+        const offset = state.nearestPoliceOffset;
+        if (offset) siren.setPan(panAt(player.x + offset.x, player.z + offset.z));
 
         // Helicopter rotor.
         const heli = state.helicopter;
@@ -401,10 +427,10 @@ export function createAudioDirector() {
         if (heli?.active && active) {
             const d = Math.hypot(heli.x - player.x, heli.z - player.z);
             rotorLevel = 0.2 * clamp(1 - d / 70, 0, 1);
-            if (rotor.pan) rotor.pan.pan.setTargetAtTime(panFor(heli), now, 0.1);
+            if (rotor.pan) setParam(rotor.pan.pan, panAt(heli.x, heli.z), now, 0.1);
         }
-        rotor.gain.gain.setTargetAtTime(rotorLevel * 0.4, now, 0.15);
-        rotor.lfoGain.gain.setTargetAtTime(rotorLevel * 0.6, now, 0.15);
+        setParam(rotor.gain.gain, rotorLevel * 0.4, now, 0.15);
+        setParam(rotor.lfoGain.gain, rotorLevel * 0.6, now, 0.15);
 
         // Music follows the screen, heat and district.
         setMusicMode(musicModeFor(state.screen));
@@ -550,15 +576,21 @@ export function createAudioDirector() {
         music.nextTime = context.currentTime + 0.12;
     }
 
+    /** Layer gains change only with the music mode or the heat level, so they are only set on such a change (PERF-R9). */
     function updateMusicLayers(now) {
-        const target = music.mode === "off" ? { pad: 0, bass: 0, kick: 0, snare: 0, hat: 0, lead: 0 } : layerGains(music.heat, music.mode);
-        for (const [name, node] of Object.entries(music.layers)) {
-            node.gain.setTargetAtTime(target[name] * 0.5, now, 0.4);
+        const key = MUSIC_MODE_KEYS[music.mode] * 10 + (music.mode === "game" ? music.heat : 0);
+        if (key === music.layerKey) return;
+        music.layerKey = key;
+        music.gains = music.mode === "off" ? SILENT_LAYERS : layerGains(music.heat, music.mode);
+        for (let i = 0; i < LAYER_NAMES.length; i += 1) {
+            const name = LAYER_NAMES[i];
+            setParam(music.layers[name].gain, music.gains[name] * 0.5, now, 0.4);
         }
     }
 
     function musicTick() {
-        if (!unlocked || music.mode === "off" || context.state !== "running") return;
+        // A silent music bus schedules no voices; the guard below restarts the schedule when it comes back.
+        if (!unlocked || music.mode === "off" || context.state !== "running" || volumes.music <= 0) return;
         const stepLength = stepSeconds(music.mode);
         if (music.nextTime < context.currentTime - 0.5) music.nextTime = context.currentTime + 0.05;
         while (music.nextTime < context.currentTime + 0.4) {
@@ -605,7 +637,7 @@ export function createAudioDirector() {
         const bar = Math.floor(step / STEPS_PER_BAR);
         const root = chordRoot(bar, music.district);
         const menu = music.mode === "menu";
-        const g = layerGains(music.heat, music.mode);
+        const g = music.gains;
 
         if (inBar === 0 && g.pad > 0) {
             // Pad: three slightly detuned saws per chord tone, one bar long.
@@ -655,7 +687,6 @@ export function createAudioDirector() {
         get musicBus() { return musicBus; },
         /** Start time of the next scheduled music step (context clock), for tests. */
         get musicNextTime() { return music.nextTime; },
-        get analyser() { return analyser; },
         get context() { return context; },
         get isMuted() { return muted; },
         nearMiss,

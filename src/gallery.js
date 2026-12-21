@@ -1,12 +1,14 @@
 import * as THREE from "three";
 import { CAR_MODELS } from "./config.js";
 import { CIVILIAN_TYPES, POLICE_LOOKS, SHOWCASE_OVERRIDES, buildCivilian } from "./data/vehicles.js";
-import { createCar, setHeadlightBeamLevel, updateCarVisuals } from "./vehicles.js";
+import { createCar, setHeadlightBeamLevel, updateCarVisuals, updateSirenMaterials } from "./vehicles.js";
 
 /**
  * Dev-only vehicle gallery (open the game with `?gallery`). Shows every model in a grid so shapes, paints and
  * parts can be reviewed without driving around. Drag to orbit, wheel to zoom, N night, T top-down, Space spin.
  */
+const GALLERY_VISUALS = Object.freeze({ speed: 4 });
+
 export function createGallery({ renderer, sharedMaterials }) {
     const scene = new THREE.Scene();
     scene.background = new THREE.Color("#10151d");
@@ -116,7 +118,8 @@ export function createGallery({ renderer, sharedMaterials }) {
 
     function render(dt) {
         if (spin) for (const car of cars) car.rotation.y += dt * 0.5;
-        for (const car of cars) updateCarVisuals(car, dt, { speed: 4 });
+        for (const car of cars) updateCarVisuals(car, dt, GALLERY_VISUALS);
+        updateSirenMaterials(performance.now() / 1000);
         camera.position.set(
             Math.sin(view.yaw) * Math.cos(view.pitch) * view.distance,
             Math.sin(view.pitch) * view.distance,

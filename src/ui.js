@@ -6,6 +6,7 @@ import { maxHealth, nitroCapacity } from "./economy.js";
 import { REPUTATION_TIERS } from "./config.js";
 import { ACHIEVEMENTS, COMBO_TIERS, CONFIG, CAR_MODELS, CONTRACTS, POIS, UPGRADES } from "./config.js";
 import { profiler } from "./core/profiler.js";
+import { setAttr, setClass, setClassName, setHTML, setHidden, setNumber, setOpacity, setScaleX, setText } from "./ui/dom.js";
 
 // Colours come from the CSS tokens (:root) so the HUD canvas and the stylesheet stay in sync.
 const palette = {};
@@ -54,7 +55,7 @@ export function mountHud(root) {
                 </div>
                 <div class="chip">
                     <span class="label">Heat</span>
-                    <div class="wanted-stars" id="stars">.....</div>
+                    <div class="wanted-stars" id="stars" role="img" aria-label="Heat 0 von 5"><span>\u2606</span><span>\u2606</span><span>\u2606</span><span>\u2606</span><span>\u2606</span></div>
                 </div>
                 <div class="chip combo-chip" id="comboChip">
                     <span class="label">Combo</span>
@@ -103,7 +104,6 @@ export function mountHud(root) {
                         <span id="contractLabel">Contract</span>
                         <strong id="contractProgress">0/0</strong>
                     </div>
-                    <div class="upgrade-grid" id="upgradeStatus"></div>
                     <canvas id="minimap" width="220" height="184"></canvas>
                 </section>
             </div>
@@ -111,12 +111,10 @@ export function mountHud(root) {
 
         <button id="muteBtn" class="mute-btn" aria-label="Ton an/aus" title="Ton an/aus">&#128266;</button>
 
-        <div id="speedLines"></div>
         <div id="popup" role="status" aria-live="polite"></div>
         <div id="actionPrompt"></div>
         <div id="status" role="status" aria-live="polite">Direkt im Spiel. Fahre los.</div>
         <div id="tip" role="status" aria-live="polite"></div>
-        <div id="garageHint">WASD / Pfeile fahren<br>Leertaste Drift | Shift Nitro<br>Q Provoke (Heat +1, Multiplikator +0.5)<br>G Garage | C Kamera | Esc Pause | F3 Debug | F4 Grafik | R Neustart</div>
 
         <div id="touchControls" aria-label="Touch-Steuerung">
             <div id="stick" class="stick" role="application" aria-label="Lenk-Stick: nach oben Gas, nach unten Bremsen, seitlich Lenken">
@@ -205,9 +203,10 @@ export function mountHud(root) {
                 <label>Effekte <input type="range" id="setSfx" min="0" max="1" step="0.05"></label>
                 <label>Grafikqualität
                     <select id="setQuality">
-                        <option value="low">Niedrig</option>
-                        <option value="medium">Mittel</option>
+                        <option value="auto">Automatisch</option>
                         <option value="high">Hoch</option>
+                        <option value="low">Niedrig</option>
+                        <option value="mobile">Mobil</option>
                     </select>
                 </label>
                 <label>Kamera
@@ -224,6 +223,7 @@ export function mountHud(root) {
                     </select>
                 </label>
                 <label>Screen-Shake <input type="range" id="setShake" min="0" max="1.5" step="0.1"></label>
+                <label class="check"><input type="checkbox" id="setFrameCap"> Bildrate begrenzen (30 FPS)</label>
                 <label class="check"><input type="checkbox" id="setReduced"> Reduzierte Bewegung</label>
                 <label class="check"><input type="checkbox" id="setMuted"> Ton aus</label>
                 <fieldset class="bindings">
@@ -289,6 +289,7 @@ export function mountHud(root) {
         tacho,
         tachoCtx: tacho.getContext("2d"),
         stars: document.getElementById("stars"),
+        starIcons: [...document.getElementById("stars").querySelectorAll("span")],
         comboChip: document.getElementById("comboChip"),
         comboValue: document.getElementById("comboValue"),
         comboName: document.getElementById("comboName"),
@@ -306,10 +307,8 @@ export function mountHud(root) {
         eventTimer: document.getElementById("eventTimer"),
         contractLabel: document.getElementById("contractLabel"),
         contractProgress: document.getElementById("contractProgress"),
-        upgradeStatus: document.getElementById("upgradeStatus"),
         minimap,
         mapContext: minimap.getContext("2d"),
-        speedLines: document.getElementById("speedLines"),
         popup: document.getElementById("popup"),
         muteBtn: document.getElementById("muteBtn"),
         actionPrompt: document.getElementById("actionPrompt"),
@@ -349,12 +348,6 @@ export function mountHud(root) {
         finalStats: document.getElementById("finalStats"),
         restartBtn: document.getElementById("restartBtn"),
     };
-}
-
-function setText(element, value) {
-    if (element._text === value) return;
-    element._text = value;
-    element.textContent = value;
 }
 
 // Modal handling: focus moves into the dialog, Tab stays inside, Esc/close restores focus.
@@ -416,94 +409,180 @@ window.addEventListener("keydown", (event) => {
     if (event.key !== "Tab") event.stopImmediatePropagation();
 }, true);
 
-export function renderHud(ui, state, world, traffic, police, roadblocks = [], eventPickups = [], hazards = [], helicopter = null) {
-    const player = state.player;
-    const selectedCar = CAR_MODELS[state.playerModelIndex];
-    ui.score.textContent = Math.round(state.score).toLocaleString("de-DE");
-    ui.bestScore.textContent = Math.round(state.bestScore).toLocaleString("de-DE");
-    ui.cash.textContent = `$${Math.round(state.cash).toLocaleString("de-DE")}`;
-    renderTacho(ui, state, selectedCar);
-    ui.carName.textContent = selectedCar.name;
-    ui.districtName.textContent = state.district?.name ?? "Downtown";
-    if (state.district) {
-        const tierName = REPUTATION_TIERS[reputationTier(state.reputation[state.district.id] ?? 0).index].name;
-        ui.districtName.textContent = `${state.district.name} · ${tierName}`;
+// Text, bars, tacho and minimap refresh at 30 Hz; popup fades and screen switches follow every frame (PERF-R3, PERF-R7).
+export const HUD_HZ = 30;
+const HUD_INTERVAL = 1 / HUD_HZ;
+
+// Created once (PERF-R3): Intl formatting per call is expensive, and these only run when the number changed.
+const NUM = new Intl.NumberFormat("de-DE");
+const formatInt = (value) => NUM.format(value);
+const formatCash = (value) => `$${NUM.format(value)}`;
+const formatSeconds = (value) => `${value}s`;
+const COMBO_TIERS_DESC = [...COMBO_TIERS].reverse();
+const HEAT_LABELS = [0, 1, 2, 3, 4, 5].map((level) => `Heat ${level} von 5`);
+const POPUP_CLASSES = {};
+
+/** Per-HUD scratch state: the 30 Hz clock, the screen last rendered and the change keys of composite texts. */
+function hudState(ui) {
+    if (!ui._hud) {
+        const slot = () => ({ a: undefined, b: undefined, c: undefined, d: undefined, e: undefined, f: undefined });
+        ui._hud = {
+            timer: 0,
+            ticks: 0,
+            screen: null,
+            heatLevel: -1,
+            contract: null,
+            garageKey: null,
+            nearest: { poi: null, distance: 0 },
+            tacho: { kmh: -1, ratio: -1, nitro: -1, nitroActive: null },
+            keys: {
+                district: slot(), weather: slot(), health: slot(), nitro: slot(), combo: slot(),
+                poi: slot(), target: slot(), bonus: slot(), title: slot(), text: slot(),
+                contract: slot(), menuContract: slot(),
+            },
+        };
     }
-    const timeLabel = state.time?.label ?? "Tag";
-    ui.weatherName.textContent = `${timeLabel} | ${state.weather?.label ?? "Klar"}`;
+    return ui._hud;
+}
+
+/** True when any value differs from the ones stored in `slot` (and stores them). Allocation-free. */
+function keyChanged(slot, a, b, c, d, e, f) {
+    if (slot.a === a && slot.b === b && slot.c === c && slot.d === d && slot.e === e && slot.f === f) return false;
+    slot.a = a;
+    slot.b = b;
+    slot.c = c;
+    slot.d = d;
+    slot.e = e;
+    slot.f = f;
+    return true;
+}
+
+/**
+ * The HUD for one frame. `view` holds { world, traffic, police, roadblocks, eventPickups, hazards, helicopter }.
+ * `dt` drives the 30 Hz clock; without it (reset) everything renders at once. A screen change also renders at once.
+ * Garage and menu panels are only built while their screen is up (PERF-R2).
+ */
+export function renderHud(ui, state, view, dt) {
+    const hud = hudState(ui);
+    const screenChanged = hud.screen !== state.screen;
+    if (screenChanged) {
+        hud.screen = state.screen;
+        // Opening the garage always starts from a fresh build.
+        hud.garageKey = null;
+    }
+    const force = dt === undefined || screenChanged;
+    if (!force) hud.timer += dt;
+    if (force || hud.timer >= HUD_INTERVAL - 1e-6) {
+        hud.timer = force ? 0 : Math.min(hud.timer - HUD_INTERVAL, HUD_INTERVAL);
+        hud.ticks += 1;
+        const selectedCar = CAR_MODELS[state.playerModelIndex];
+        renderHudText(ui, state, hud, selectedCar);
+        renderTacho(ui, state, selectedCar, hud);
+        if (state.screen === "menu") renderProfileHud(ui, state, hud);
+        if (state.screen === "garage") renderGarageHud(ui, state, hud);
+        // The minimap is measured on its own; the caller measures the rest of the HUD as "hud".
+        // It only moves while driving; other screens draw it once when they open.
+        if (force || (state.screen === "playing" && !state.paused)) {
+            profiler.end("hud");
+            profiler.begin("minimap");
+            renderMinimap(ui, state, view);
+            profiler.end("minimap");
+            profiler.begin("hud");
+        }
+    }
+    renderPopup(ui, state);
+    renderDebug(ui, state);
+    setClass(ui.tip, "show", Boolean(state.tip) && state.screen === "playing" && !state.paused);
+    setClass(ui.pauseOverlay, "show", state.paused && state.screen === "playing");
+    setClass(ui.mainMenu, "show", state.screen === "menu");
+    setClass(ui.garagePanel, "show", state.screen === "garage");
+}
+
+function renderHudText(ui, state, hud, selectedCar) {
+    const player = state.player;
+    const keys = hud.keys;
+    setNumber(ui.score, Math.round(state.score), formatInt);
+    setNumber(ui.bestScore, Math.round(state.bestScore), formatInt);
+    setNumber(ui.cash, Math.round(state.cash), formatCash);
+    setText(ui.carName, selectedCar.name);
+
+    const district = state.district;
+    const tierIndex = district ? reputationTier(state.reputation[district.id] ?? 0).index : -1;
+    if (keyChanged(keys.district, district, tierIndex)) {
+        setText(ui.districtName, district ? `${district.name} · ${REPUTATION_TIERS[tierIndex].name}` : "Downtown");
+    }
+    const timeLabel = state.time?.label ?? "Nacht";
+    const weatherLabel = state.weather?.label ?? "Klar";
+    if (keyChanged(keys.weather, timeLabel, weatherLabel)) setText(ui.weatherName, `${timeLabel} | ${weatherLabel}`);
 
     const healthMax = maxHealth(state.upgrades);
     const nitroMax = nitroCapacity(state.upgrades);
-    ui.healthText.textContent = `${Math.round(player.health)}/${healthMax}`;
-    ui.healthFill.style.width = `${clamp(player.health / healthMax, 0, 1) * 100}%`;
-    ui.nitroText.textContent = `${Math.round(player.nitro)}/${nitroMax}`;
-    ui.nitroFill.style.width = `${clamp(player.nitro / nitroMax, 0, 1) * 100}%`;
-    ui.wantedText.textContent = state.wanted.tier ?? state.wanted.status;
-    ui.heatFill.style.width = `${state.wanted.level / 5 * 100}%`;
+    const health = Math.round(player.health);
+    const nitro = Math.round(player.nitro);
+    if (keyChanged(keys.health, health, healthMax)) setText(ui.healthText, `${health}/${healthMax}`);
+    setScaleX(ui.healthFill, player.health / healthMax);
+    if (keyChanged(keys.nitro, nitro, nitroMax)) setText(ui.nitroText, `${nitro}/${nitroMax}`);
+    setScaleX(ui.nitroFill, player.nitro / nitroMax);
+    setText(ui.wantedText, state.wanted.tier ?? state.wanted.status);
+    setScaleX(ui.heatFill, state.wanted.level / 5);
+    renderHeatStars(ui, state.wanted.level, hud);
 
-    // Heat stars only re-render when the level changes.
-    if (ui._heatLevel !== state.wanted.level) {
-        ui._heatLevel = state.wanted.level;
-        let stars = "";
-        for (let index = 1; index <= 5; index += 1) {
-            const active = index <= state.wanted.level;
-            stars += `<span class="${active ? "active" : ""}">${active ? "\u2605" : "\u2606"}</span>`;
-        }
-        ui.stars.innerHTML = stars;
-        ui.stars.setAttribute("aria-label", `Heat ${state.wanted.level} von 5`);
-        ui.stars.closest(".chip")?.classList.toggle("heat-critical", state.wanted.level >= 4);
-    }
-    ui.comboValue.textContent = `x${state.combo.multiplier.toFixed(1)}`;
-    ui.comboChip.classList.toggle("live", state.combo.timer > 0);
-    const comboTier = [...COMBO_TIERS].reverse().find((tier) => state.combo.chain >= tier.chain);
-    ui.comboName.textContent = comboTier && state.combo.timer > 0 ? comboTier.name : "";
-    ui.comboFill.style.width = `${state.combo.timer > 0 ? Math.min(1, state.combo.timer / (state.combo.maxTimer || 4.2)) * 100 : 0}%`;
-    ui.driftValue.textContent = Math.round(state.combo.driftScore);
-    ui.driftChip.classList.toggle("live", state.player.drift > 0);
+    const combo = state.combo;
+    const comboLive = combo.timer > 0;
+    const multiplierTenths = Math.round(combo.multiplier * 10);
+    if (keyChanged(keys.combo, multiplierTenths)) setText(ui.comboValue, `x${(multiplierTenths / 10).toFixed(1)}`);
+    setClass(ui.comboChip, "live", comboLive);
+    setText(ui.comboName, comboLive ? comboTierName(combo.chain) : "");
+    setScaleX(ui.comboFill, comboLive ? combo.timer / (combo.maxTimer || 4.2) : 0);
+    setNumber(ui.driftValue, Math.round(combo.driftScore));
+    setClass(ui.driftChip, "live", player.drift > 0);
 
-    const nearest = nearestPoi(state.player);
-    ui.nearestPoi.textContent = `${nearest.poi.name} | ${Math.round(nearest.distance)} m`;
-    renderMissionHud(ui, state);
-    renderUpgradeHud(ui, state);
+    const nearest = nearestPoi(player, hud.nearest);
+    const poiDistance = Math.round(nearest.distance);
+    if (keyChanged(keys.poi, nearest.poi, poiDistance)) setText(ui.nearestPoi, `${nearest.poi.name} | ${poiDistance} m`);
+    renderMissionHud(ui, state, keys);
     renderEventHud(ui, state);
-    renderContractHud(ui, state);
-    renderProfileHud(ui, state);
-    renderGarageHud(ui, state);
-    // The minimap is measured on its own; the caller measures the rest of the HUD as "hud".
-    profiler.end("hud");
-    profiler.begin("minimap");
-    renderMinimap(ui, state, world, traffic, police, roadblocks, eventPickups, hazards, helicopter);
-    profiler.end("minimap");
-    profiler.begin("hud");
-    renderDebug(ui, state);
+    renderContractHud(ui, state, hud);
 
     setText(ui.status, state.statusMessage);
+    setOpacity(ui.status, state.statusTimer > 0 ? 1 : 0.78);
     setText(ui.tip, state.tip ?? "");
-    ui.tip.classList.toggle("show", Boolean(state.tip) && state.screen === "playing" && !state.paused);
-    ui.status.style.opacity = state.statusTimer > 0 ? "1" : "0.78";
-    ui.actionPrompt.textContent = state.actionPrompt;
-    ui.actionPrompt.classList.toggle("show", Boolean(state.actionPrompt));
+    setText(ui.actionPrompt, state.actionPrompt);
+    setClass(ui.actionPrompt, "show", Boolean(state.actionPrompt));
+}
 
-    // Popup flash (near-miss, drift, etc.)
+function comboTierName(chain) {
+    for (let i = 0; i < COMBO_TIERS_DESC.length; i += 1) {
+        if (chain >= COMBO_TIERS_DESC[i].chain) return COMBO_TIERS_DESC[i].name;
+    }
+    return "";
+}
+
+/** Five fixed star spans; a heat change toggles classes and glyphs, never innerHTML. */
+function renderHeatStars(ui, level, hud) {
+    if (hud.heatLevel === level) return;
+    hud.heatLevel = level;
+    const icons = ui.starIcons;
+    for (let index = 0; index < icons.length; index += 1) {
+        const active = index < level;
+        setClass(icons[index], "active", active);
+        setText(icons[index], active ? "\u2605" : "\u2606");
+    }
+    setAttr(ui.stars, "aria-label", HEAT_LABELS[Math.max(0, Math.min(5, level))]);
+    setClass(ui.stars.parentElement, "heat-critical", level >= 4);
+}
+
+/** Popup flash (near-miss, drift, ...): opacity fades at frame rate, class and text only change with the popup. */
+function renderPopup(ui, state) {
     const popup = state.popup;
     if (popup && popup.timer > 0) {
         setText(ui.popup, popup.text);
-        ui.popup.className = `popup-show popup-${popup.type}`;
-        ui.popup.style.opacity = String(Math.min(1, popup.timer * 2));
+        setClassName(ui.popup, POPUP_CLASSES[popup.type] ?? (POPUP_CLASSES[popup.type] = `popup-show popup-${popup.type}`));
+        setOpacity(ui.popup, Math.min(1, popup.timer * 2));
     } else {
-        ui.popup.className = "";
+        setClassName(ui.popup, "");
         setText(ui.popup, "");
     }
-
-    // Speed lines overlay
-    const speedMag = state.screen === "playing" ? (player.speedMag ?? Math.abs(player.speed)) : 0;
-    const selectedCarMaxSpeed = selectedCar.maxSpeed * 1.15;
-    const speedRatio = Math.min(1, speedMag / selectedCarMaxSpeed);
-    const linesOpacity = speedRatio > 0.6 ? ((speedRatio - 0.6) / 0.4) * 0.72 : 0;
-    ui.speedLines.style.opacity = linesOpacity.toFixed(2);
-    ui.pauseOverlay.classList.toggle("show", state.paused && state.screen === "playing");
-    ui.mainMenu.classList.toggle("show", state.screen === "menu");
-    ui.garagePanel.classList.toggle("show", state.screen === "garage");
 }
 
 const BREAKDOWN_LABELS = {
@@ -518,36 +597,61 @@ const BREAKDOWN_LABELS = {
 };
 
 export function showGameOver(ui, state) {
-    ui.finalScore.textContent = `Score: ${Math.round(state.score).toLocaleString("de-DE")}${state.stats.newRecord ? "  ★ NEUER REKORD" : ""}`;
+    setText(ui.finalScore, `Score: ${NUM.format(Math.round(state.score))}${state.stats.newRecord ? "  ★ NEUER REKORD" : ""}`);
     const rows = Object.entries(state.stats.breakdown)
         .filter(([, value]) => value > 0.5)
         .sort((a, b) => b[1] - a[1])
-        .map(([key, value]) => `<li><span>${BREAKDOWN_LABELS[key] ?? key}</span><b>${Math.round(value).toLocaleString("de-DE")}</b></li>`)
+        .map(([key, value]) => `<li><span>${BREAKDOWN_LABELS[key] ?? key}</span><b>${NUM.format(Math.round(value))}</b></li>`)
         .join("");
     const unlocked = state.stats.unlocked.length ? `<p class="run-unlocked">Achievements: ${state.stats.unlocked.join(", ")}</p>` : "";
-    ui.finalStats.innerHTML = `
+    setHTML(ui.finalStats, `
         <p>${state.stats.missions} Missionen | ${state.stats.pickups} Pickups | ${state.stats.propsDestroyed} Props | Beste Combo ${state.combo.best}</p>
         <ul class="run-breakdown">${rows}</ul>
-        <p class="run-cash">Verdientes Cash: <b>$${Math.round(state.stats.cashEarned).toLocaleString("de-DE")}</b></p>
-        ${unlocked}`;
-    ui.gameOver.classList.add("show");
+        <p class="run-cash">Verdientes Cash: <b>$${NUM.format(Math.round(state.stats.cashEarned))}</b></p>
+        ${unlocked}`);
+    setClass(ui.gameOver, "show", true);
 }
 
 export function hideGameOver(ui) {
-    ui.gameOver.classList.remove("show");
+    setClass(ui.gameOver, "show", false);
 }
 
-function renderTacho(ui, state, carModel) {
+// Tacho arc colours, built once per hue (the redraw must not format colour strings).
+const HOT_COLORS = [];
+const WARM_COLORS = [];
+
+function tachoColor(ratio) {
+    if (ratio > 0.8) {
+        const hue = Math.round(16 - ratio * 16);
+        return HOT_COLORS[hue] ?? (HOT_COLORS[hue] = `hsl(${hue},100%,60%)`);
+    }
+    if (ratio > 0.5) {
+        const hue = Math.round(48 - (ratio - 0.5) * 64);
+        return WARM_COLORS[hue] ?? (WARM_COLORS[hue] = `hsl(${hue},100%,62%)`);
+    }
+    return tok("blue", "#63c8ff");
+}
+
+/** Redrawn on the 30 Hz tick, and only when speed, nitro or the nitro state changed. Glow without shadowBlur (PERF-R7). */
+function renderTacho(ui, state, carModel, hud) {
+    const player = state.player;
+    const speedMag = state.screen === "playing" ? (player.speedMag ?? Math.abs(player.speed)) : 0;
+    const kmh = Math.round(Math.abs(player.speed) * 12);
+    const ratioStep = Math.round(Math.min(1, speedMag / (carModel.maxSpeed * 1.15)) * 200);
+    const nitroStep = Math.round(clamp(player.nitro / nitroCapacity(state.upgrades), 0, 1) * 100);
+    const nitroActive = Boolean(player.nitroActive);
+    const last = hud.tacho;
+    if (last.kmh === kmh && last.ratio === ratioStep && last.nitro === nitroStep && last.nitroActive === nitroActive) return;
+    last.kmh = kmh;
+    last.ratio = ratioStep;
+    last.nitro = nitroStep;
+    last.nitroActive = nitroActive;
+
     const ctx = ui.tachoCtx;
     const w = ui.tacho.width;
     const h = ui.tacho.height;
     ctx.clearRect(0, 0, w, h);
-
-    const speedMag = state.screen === "playing" ? (state.player.speedMag ?? Math.abs(state.player.speed)) : 0;
-    const maxSpeedKmh = carModel.maxSpeed * 12 * 1.18;
-    const kmh = Math.round(Math.abs(state.player.speed) * 12);
-    const ratio = Math.min(1, speedMag / (carModel.maxSpeed * 1.15));
-
+    const ratio = ratioStep / 200;
     const cx = w / 2;
     const cy = h - 10;
     const radius = 46;
@@ -564,20 +668,22 @@ function renderTacho(ui, state, carModel) {
     ctx.arc(cx, cy, radius, startAngle, endAngle);
     ctx.stroke();
 
-    // Fill arc — color shifts red above 80%
+    // Fill arc: colour shifts red above 80 %. Above 75 % a wider, translucent stroke underneath is the glow.
     const fillEnd = startAngle + sweepAngle * ratio;
-    const arcColor = ratio > 0.8
-        ? `hsl(${Math.round(16 - ratio * 16)},100%,60%)`
-        : ratio > 0.5
-            ? `hsl(${Math.round(48 - (ratio - 0.5) * 64)},100%,62%)`
-            : tok("blue", "#63c8ff");
+    const arcColor = tachoColor(ratio);
     ctx.strokeStyle = arcColor;
-    ctx.shadowBlur = ratio > 0.75 ? 14 : 0;
-    ctx.shadowColor = arcColor;
+    if (ratio > 0.75) {
+        ctx.globalAlpha = 0.35;
+        ctx.lineWidth = 13;
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, startAngle, fillEnd);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+        ctx.lineWidth = 7;
+    }
     ctx.beginPath();
     ctx.arc(cx, cy, radius, startAngle, fillEnd);
     ctx.stroke();
-    ctx.shadowBlur = 0;
 
     // Tick marks
     ctx.lineWidth = 2;
@@ -593,16 +699,14 @@ function renderTacho(ui, state, carModel) {
     }
 
     // Nitro ring (inner arc) and rev ring (outer arc, simulated five gears).
-    const nitroMax = nitroCapacity(state.upgrades);
-    const nitroRatio = Math.max(0, Math.min(1, state.player.nitro / nitroMax));
     ctx.lineWidth = 4;
     ctx.strokeStyle = "rgba(255,255,255,0.1)";
     ctx.beginPath();
     ctx.arc(cx, cy, radius - 15, startAngle, endAngle);
     ctx.stroke();
-    ctx.strokeStyle = state.player.nitroActive ? tok("orange", "#ff9c45") : tok("purple", "#c9a5ff");
+    ctx.strokeStyle = nitroActive ? tok("orange", "#ff9c45") : tok("purple", "#c9a5ff");
     ctx.beginPath();
-    ctx.arc(cx, cy, radius - 15, startAngle, startAngle + sweepAngle * nitroRatio);
+    ctx.arc(cx, cy, radius - 15, startAngle, startAngle + sweepAngle * (nitroStep / 100));
     ctx.stroke();
     const rev = (ratio * 5) % 1;
     ctx.lineWidth = 3;
@@ -616,7 +720,7 @@ function renderTacho(ui, state, carModel) {
     ctx.font = "900 20px 'Segoe UI', system-ui, sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "bottom";
-    ctx.fillText(kmh, cx, cy + 2);
+    ctx.fillText(String(kmh), cx, cy + 2);
 
     ctx.fillStyle = "rgba(245,247,251,0.55)";
     ctx.font = "700 9px 'Segoe UI', system-ui, sans-serif";
@@ -624,124 +728,141 @@ function renderTacho(ui, state, carModel) {
     ctx.fillText("km/h", cx, cy + 3);
 }
 
-function renderMissionHud(ui, state) {
+function missionFillRatio(mission) {
+    switch (mission.type) {
+        case "pickup":
+        case "checkpoint":
+        case "pursuit":
+            return mission.progress / mission.target;
+        case "delivery":
+            return mission.cargo ? 0.55 : 0.2;
+        case "heist":
+            return mission.cargo ? 0.62 : 0.22;
+        case "bossArmored":
+        case "bossHeli":
+        case "bossBlockade":
+            return mission.progress / Math.max(1, mission.target);
+        default:
+            return 1 - mission.timer / (34 + mission.stage * 4);
+    }
+}
+
+function missionTitleText(mission) {
+    if (mission.type === "bossArmored" || mission.type === "bossHeli" || mission.type === "bossBlockade") return mission.chainName;
+    return `${mission.chainName} ${mission.chainStep}/${mission.chainLength}`;
+}
+
+function missionBodyText(mission, timer) {
+    switch (mission.type) {
+        case "pickup":
+            return `${mission.description} Fortschritt ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
+        case "delivery":
+            return mission.cargo
+                ? `${mission.description} Ziel ${mission.to.name}. Zeit ${timer}s.`
+                : `${mission.description} Treffpunkt ${mission.from.name}. Zeit ${timer}s.`;
+        case "checkpoint":
+        case "pursuit":
+            return `${mission.description} ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
+        case "heist":
+            return mission.cargo
+                ? `${mission.description} Ziel ${mission.to.name}. Zeit ${timer}s.`
+                : `${mission.description} Einstieg ${mission.from.name}. Zeit ${timer}s.`;
+        case "bossArmored":
+            return mission.cargo
+                ? `${mission.description} Drop ${mission.to.name}. Zeit ${timer}s.`
+                : `${mission.description} Hackfortschritt ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
+        case "bossHeli":
+            return `${mission.description} Fortschritt ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
+        case "bossBlockade":
+            return `${mission.description} Durchbrüche ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
+        default:
+            return `${mission.description} Ziel ${mission.to.name}. Zeit ${timer}s.`;
+    }
+}
+
+/** Mission panel: every text is rebuilt only when one of the values it shows changed. */
+function renderMissionHud(ui, state, keys) {
     const mission = state.mission;
     const timer = Math.max(0, Math.ceil(mission.timer));
     const target = currentMissionTarget(state);
-    const bonusProgress = formatMissionBonus(mission);
-    ui.missionTarget.textContent = target
-        ? `Ziel: ${target.name} | ${Math.round(distanceTo(state.player, target))} m`
-        : "Ziel: offene Straßen";
-    ui.missionBonus.textContent = bonusProgress;
-
-    if (mission.type === "pickup") {
-        ui.missionTitle.textContent = `${mission.chainName} ${mission.chainStep}/${mission.chainLength}`;
-        ui.missionText.textContent = `${mission.description} Fortschritt ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        ui.missionFill.style.width = `${mission.progress / mission.target * 100}%`;
-        return;
+    const targetDistance = target ? Math.round(distanceTo(state.player, target)) : -1;
+    if (keyChanged(keys.target, target, targetDistance)) {
+        setText(ui.missionTarget, target ? `Ziel: ${target.name} | ${targetDistance} m` : "Ziel: offene Straßen");
     }
-
-    if (mission.type === "delivery") {
-        ui.missionTitle.textContent = `${mission.chainName} ${mission.chainStep}/${mission.chainLength}`;
-        ui.missionText.textContent = mission.cargo
-            ? `${mission.description} Ziel ${mission.to.name}. Zeit ${timer}s.`
-            : `${mission.description} Treffpunkt ${mission.from.name}. Zeit ${timer}s.`;
-        ui.missionFill.style.width = mission.cargo ? "55%" : "20%";
-        return;
+    const bonus = mission.bonus;
+    if (keyChanged(keys.bonus, bonus, bonus?.progress, bonus?.completed, mission.cashoutMultiplier)) {
+        setText(ui.missionBonus, formatMissionBonus(mission));
     }
-
-    if (mission.type === "checkpoint") {
-        ui.missionTitle.textContent = `${mission.chainName} ${mission.chainStep}/${mission.chainLength}`;
-        ui.missionText.textContent = `${mission.description} ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        ui.missionFill.style.width = `${mission.progress / mission.target * 100}%`;
-        return;
+    if (keyChanged(keys.title, mission.type, mission.chainName, mission.chainStep, mission.chainLength)) {
+        setText(ui.missionTitle, missionTitleText(mission));
     }
-
-    if (mission.type === "pursuit") {
-        ui.missionTitle.textContent = `${mission.chainName} ${mission.chainStep}/${mission.chainLength}`;
-        ui.missionText.textContent = `${mission.description} ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        ui.missionFill.style.width = `${mission.progress / mission.target * 100}%`;
-        return;
+    const place = mission.cargo ? mission.to : mission.from;
+    if (keyChanged(keys.text, mission.type, mission.description, mission.progress, mission.target, timer * 2 + (mission.cargo ? 1 : 0), place)) {
+        setText(ui.missionText, missionBodyText(mission, timer));
     }
-
-    if (mission.type === "heist") {
-        ui.missionTitle.textContent = `${mission.chainName} ${mission.chainStep}/${mission.chainLength}`;
-        ui.missionText.textContent = mission.cargo
-            ? `${mission.description} Ziel ${mission.to.name}. Zeit ${timer}s.`
-            : `${mission.description} Einstieg ${mission.from.name}. Zeit ${timer}s.`;
-        ui.missionFill.style.width = mission.cargo ? "62%" : "22%";
-        return;
-    }
-
-    if (mission.type === "bossArmored") {
-        ui.missionTitle.textContent = mission.chainName;
-        ui.missionText.textContent = mission.cargo
-            ? `${mission.description} Drop ${mission.to.name}. Zeit ${timer}s.`
-            : `${mission.description} Hackfortschritt ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        ui.missionFill.style.width = `${clamp(mission.progress / Math.max(1, mission.target), 0, 1) * 100}%`;
-        return;
-    }
-
-    if (mission.type === "bossHeli") {
-        ui.missionTitle.textContent = mission.chainName;
-        ui.missionText.textContent = `${mission.description} Fortschritt ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        ui.missionFill.style.width = `${clamp(mission.progress / Math.max(1, mission.target), 0, 1) * 100}%`;
-        return;
-    }
-
-    if (mission.type === "bossBlockade") {
-        ui.missionTitle.textContent = mission.chainName;
-        ui.missionText.textContent = `${mission.description} Durchbrüche ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        ui.missionFill.style.width = `${clamp(mission.progress / Math.max(1, mission.target), 0, 1) * 100}%`;
-        return;
-    }
-
-    ui.missionTitle.textContent = `${mission.chainName} ${mission.chainStep}/${mission.chainLength}`;
-    ui.missionText.textContent = `${mission.description} Ziel ${mission.to.name}. Zeit ${timer}s.`;
-    ui.missionFill.style.width = `${clamp(1 - mission.timer / (34 + mission.stage * 4), 0, 1) * 100}%`;
-}
-
-function renderUpgradeHud(ui, state) {
-    ui.upgradeStatus.innerHTML = Object.entries(UPGRADES).map(([id, upgrade]) => {
-        const level = state.upgrades[id] ?? 0;
-        return `<div><span>${upgrade.label}</span><strong>${level}/${upgrade.max}</strong></div>`;
-    }).join("");
+    setScaleX(ui.missionFill, missionFillRatio(mission));
 }
 
 function renderEventHud(ui, state) {
     // The event strip only shows while an event is actually running.
-    const strip = ui.eventLabel.parentElement;
-    strip.hidden = !state.worldEvent.active;
-    if (!state.worldEvent.active) return;
-    ui.eventLabel.textContent = state.worldEvent.label;
-    ui.eventTimer.textContent = `${Math.ceil(state.worldEvent.timer)}s`;
+    const event = state.worldEvent;
+    setHidden(ui.eventLabel.parentElement, !event.active);
+    if (!event.active) return;
+    setText(ui.eventLabel, event.label);
+    setNumber(ui.eventTimer, Math.ceil(event.timer), formatSeconds);
 }
 
-function renderContractHud(ui, state) {
-    const contract = CONTRACTS.find((item) => item.id === state.contract.id) ?? CONTRACTS[0];
-    ui.contractLabel.parentElement.hidden = state.contract.claimed;
-    ui.contractLabel.textContent = contract.label;
-    ui.contractProgress.textContent = state.contract.claimed ? "Done" : `${state.contract.progress}/${contract.target}`;
-    ui.menuContract.innerHTML = `
+function currentContract(state, hud) {
+    if (hud.contract?.id !== state.contract.id) hud.contract = CONTRACTS.find((item) => item.id === state.contract.id) ?? CONTRACTS[0];
+    return hud.contract;
+}
+
+/** The contract strip in the HUD; the menu card is only built on the menu screen (renderProfileHud). */
+function renderContractHud(ui, state, hud) {
+    const contract = currentContract(state, hud);
+    const { progress, claimed } = state.contract;
+    setHidden(ui.contractLabel.parentElement, claimed);
+    setText(ui.contractLabel, contract.label);
+    if (keyChanged(hud.keys.contract, contract, progress, claimed)) {
+        setText(ui.contractProgress, claimed ? "Done" : `${progress}/${contract.target}`);
+    }
+}
+
+function renderProfileHud(ui, state, hud) {
+    setNumber(ui.menuBest, Math.round(state.bestScore), formatInt);
+    setNumber(ui.menuCash, Math.round(state.cash), formatCash);
+    setText(ui.menuCar, CAR_MODELS[state.playerModelIndex].name);
+    const contract = currentContract(state, hud);
+    const { progress, claimed } = state.contract;
+    if (keyChanged(hud.keys.menuContract, contract, progress, claimed)) {
+        setHTML(ui.menuContract, `
         <span>${contract.label}</span>
         <small>${contract.description}</small>
-        <strong>${state.contract.claimed ? "Abgeschlossen" : `${state.contract.progress}/${contract.target} | $${contract.reward}`}</strong>
-    `;
+        <strong>${claimed ? "Abgeschlossen" : `${progress}/${contract.target} | $${contract.reward}`}</strong>
+    `);
+    }
 }
 
-function renderProfileHud(ui, state) {
-    const car = CAR_MODELS[state.playerModelIndex];
-    ui.menuBest.textContent = Math.round(state.bestScore).toLocaleString("de-DE");
-    ui.menuCash.textContent = `$${Math.round(state.cash).toLocaleString("de-DE")}`;
-    ui.menuCar.textContent = car.name;
+/** What the garage drawer shows, as one string (built on the garage screen only, at 30 Hz). */
+function garageKey(state) {
+    return [
+        state.unlockedCars.join(","),
+        state.playerModelIndex,
+        Object.values(state.upgrades).join(","),
+        Object.values(state.look).join(","),
+        state.unlocks.join(","),
+        Object.values(state.reputation).join(","),
+        state.achievements.length,
+    ].join("|");
 }
 
-function renderGarageHud(ui, state) {
-    // Rebuilding the buttons every frame would drop keyboard focus, so only redraw on change.
-    const signature = JSON.stringify([Math.round(state.cash), state.unlockedCars, state.playerModelIndex, state.upgrades, state.look, state.unlocks, state.reputation, state.achievements.length, state.screen === "garage"]);
-    if (ui._garageSignature === signature) return;
-    ui._garageSignature = signature;
-    ui.lookList.innerHTML = LOOK_GROUPS.map((group) => `
+function renderGarageHud(ui, state, hud) {
+    setNumber(ui.garageCash, Math.round(state.cash), formatCash);
+    // Rebuilding the buttons drops keyboard focus, so the lists only change when what they show changed.
+    const key = garageKey(state);
+    if (hud.garageKey === key) return;
+    hud.garageKey = key;
+    setHTML(ui.lookList, LOOK_GROUPS.map((group) => `
         <div class="look-group">
             <h3>${group.label}</h3>
             <div class="paint-list" role="group" aria-label="${group.label}">
@@ -752,9 +873,8 @@ function renderGarageHud(ui, state) {
                     return `<button class="paint-swatch ${active ? "selected" : ""}" data-look-key="${group.key}" data-look-id="${option.id}" aria-pressed="${active}" ${locked ? `disabled title="Gesperrt: ${option.unlock}"` : ""} style="--swatch:${swatch}">${option.label}</button>`;
                 }).join("")}
             </div>
-        </div>`).join("");
-    ui.garageCash.textContent = `$${Math.round(state.cash).toLocaleString("de-DE")}`;
-    ui.carList.innerHTML = CAR_MODELS.map((car, index) => {
+        </div>`).join(""));
+    setHTML(ui.carList, CAR_MODELS.map((car, index) => {
         const unlocked = state.unlockedCars.includes(car.id);
         const selected = index === state.playerModelIndex;
         const requirement = carRequirement(car, state.reputation);
@@ -781,9 +901,9 @@ function renderGarageHud(ui, state) {
                 <strong>${action}</strong>
             </button>
         `;
-    }).join("");
+    }).join(""));
 
-    ui.upgradeList.innerHTML = Object.entries(UPGRADES).map(([id, upgrade]) => {
+    setHTML(ui.upgradeList, Object.entries(UPGRADES).map(([id, upgrade]) => {
         const level = state.upgrades[id] ?? 0;
         const capped = level >= upgrade.max;
         const cost = getUpgradeCost(id, level, upgrade);
@@ -794,9 +914,9 @@ function renderGarageHud(ui, state) {
                 <strong>${capped ? "Max" : `$${cost}`}</strong>
             </button>
         `;
-    }).join("");
+    }).join(""));
 
-    ui.achievementList.innerHTML = `
+    setHTML(ui.achievementList, `
         <h3>Achievements</h3>
         ${ACHIEVEMENTS.map((achievement) => {
             const unlocked = state.achievements.includes(achievement.id);
@@ -808,7 +928,7 @@ function renderGarageHud(ui, state) {
                 </div>
             `;
         }).join("")}
-    `;
+    `);
 }
 
 const msText = (entry) => `${entry.mean.toFixed(2)} / ${entry.p95.toFixed(2)}`;
@@ -829,9 +949,17 @@ function stepsText(trace) {
     return `Schritte/Frame ${trace.last} (0: ${none}% | 1: ${one}% | 2: ${two}% | 3+: ${more}%)<br>${motionCurve(trace.motion)}<br>`;
 }
 
+/** F3 line: real DOM writes per frame (mean / max over the last frames) and innerHTML writes. */
+function domText(dom) {
+    if (!dom) return "";
+    const writes = dom.mutationsPerFrame;
+    const html = dom.htmlPerFrame;
+    return `DOM ${writes.mean.toFixed(1)} / max ${writes.max} pro Frame | innerHTML ${html.mean.toFixed(2)} / max ${html.max}<br>`;
+}
+
 /** F3 panel: rewritten only when updateDebug publishes a new snapshot (twice a second), not every frame. */
 function renderDebug(ui, state) {
-    ui.debugPanel.classList.toggle("show", state.debug.enabled);
+    setClass(ui.debugPanel, "show", state.debug.enabled);
     if (!state.debug.enabled) {
         ui._debugRevision = -1;
         return;
@@ -842,90 +970,129 @@ function renderDebug(ui, state) {
     const systems = Object.entries(perf.systems).map(([name, entry]) => `${name} ${msText(entry)}`).join("<br>");
     const entities = Object.entries(perf.entities).map(([name, count]) => `${name} ${count}`).join(" | ");
     const slip = perf.slipAngle === null ? "" : `Slip ${(perf.slipAngle * 180 / Math.PI).toFixed(1)}°<br>`;
-    ui.debugPanel.innerHTML = `
-        FPS ${Math.round(state.debug.fps)} | Tier ${perf.tier ?? "?"}${perf.seed === null ? "" : ` | Seed ${perf.seed}`}<br>
+    setHTML(ui.debugPanel, `
+        FPS ${Math.round(state.debug.fps)} | Tier ${perf.tier ?? "?"} x${(perf.renderScale ?? 1).toFixed(2)}${perf.seed === null ? "" : ` | Seed ${perf.seed}`}<br>
         Calls ${perf.calls.main} Haupt / ${perf.calls.shadow} Schatten<br>
         Dreiecke ${Math.round(perf.triangles.total / 1000)}k | Programme ${perf.programs}<br>
         Geometrien ${perf.geometries} | Texturen ${perf.textures}<br>
         <b>ms Mittel / p95</b><br>${systems}<br>
-        ${entities}<br>
+        ${domText(perf.dom)}${entities}<br>
         ${stepsText(perf.stepsPerFrame)}${slip}Zeit ${state.time.label} | ${state.weather.label}<br>
         Heat ${state.wanted.level} ${state.wanted.tier ?? ""}<br>
         Heli ${state.helicopter.active ? state.helicopter.pressure.toFixed(2) : "off"}<br>
         Pos ${state.player.x.toFixed(1)}, ${state.player.z.toFixed(1)}
-    `;
+    `);
 }
 
-function renderMinimap(ui, state, world, traffic, police, roadblocks, eventPickups, hazards, helicopter) {
+// Minimap frame: centre, scale and size of the current draw, plus the player pose it is centred on.
+const mapFrame = { cx: 0, cy: 0, scale: 1, width: 0, height: 0, px: 0, pz: 0, rotation: 0 };
+// Scratch point for the projection (the HUD must not allocate).
+const mapPoint = { x: 0, y: 0 };
+// District tint strings ("#rrggbb22"), built once per colour.
+const tintCache = new Map();
+
+function districtTint(color) {
+    let tint = tintCache.get(color);
+    if (!tint) {
+        tint = `${color}22`;
+        tintCache.set(color, tint);
+    }
+    return tint;
+}
+
+/** Canvas pixel position of world point (x, z) on the player-centred minimap. Returns the shared scratch point. */
+function projectMapPoint(x, z) {
+    worldToMinimap(mapFrame.px, mapFrame.pz, mapFrame.rotation, x, z, mapPoint);
+    mapPoint.x = mapFrame.cx + mapPoint.x * mapFrame.scale;
+    mapPoint.y = mapFrame.cy + mapPoint.y * mapFrame.scale;
+    return mapPoint;
+}
+
+function onMap(margin) {
+    return mapPoint.x >= -margin && mapPoint.x <= mapFrame.width + margin && mapPoint.y >= -margin && mapPoint.y <= mapFrame.height + margin;
+}
+
+/**
+ * Minimap on the 30 Hz tick. Dots of one kind share a path and a single fill, the street grid is one
+ * stroke (PERF-R7): about 15 draw calls instead of 50-70.
+ */
+function renderMinimap(ui, state, view) {
+    const { world, traffic, police, roadblocks, eventPickups, hazards, helicopter } = view;
     const ctx = ui.mapContext;
     const width = ui.minimap.width;
     const height = ui.minimap.height;
-    const cx = width / 2;
-    const cy = height / 2;
     const visibility = state.weather?.mode === "fog"
         ? 0.68
         : state.weather?.mode === "storm"
             ? 0.82
             : 1;
+    // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
     const timeRangeFactor = state.time?.phase === "night" ? 0.88 : 1;
     const minimapRange = CONFIG.ui.minimapRange * visibility * timeRangeFactor;
-    const scale = Math.min(width, height) / (minimapRange * 2);
+    mapFrame.cx = width / 2;
+    mapFrame.cy = height / 2;
+    mapFrame.scale = Math.min(width, height) / (minimapRange * 2);
+    mapFrame.width = width;
+    mapFrame.height = height;
+    mapFrame.px = state.player.x;
+    mapFrame.pz = state.player.z;
+    mapFrame.rotation = state.player.rotation;
 
     ctx.clearRect(0, 0, width, height);
     ctx.fillStyle = tok("map-bg", "#091017");
     ctx.fillRect(0, 0, width, height);
 
     // District quadrant tints
-    for (const district of world.districts ?? []) {
-        const { x: qx, y: qy } = projectMapPoint(state, cx, cy, scale, district.x * CONFIG.map.size / 4, district.z * CONFIG.map.size / 4);
-        const half = (CONFIG.map.size / 4) * scale;
-        ctx.fillStyle = district.color + "22";
-        ctx.fillRect(qx - half, qy - half, half * 2, half * 2);
+    const districts = world.districts ?? [];
+    const quarter = CONFIG.map.size / 4;
+    const half = quarter * mapFrame.scale;
+    for (let i = 0; i < districts.length; i += 1) {
+        const district = districts[i];
+        projectMapPoint(district.x * quarter, district.z * quarter);
+        ctx.fillStyle = districtTint(district.color);
+        ctx.fillRect(mapPoint.x - half, mapPoint.y - half, half * 2, half * 2);
     }
 
+    // Street grid: one path, one stroke.
     ctx.strokeStyle = "rgba(255,255,255,0.09)";
     ctx.lineWidth = 1;
+    ctx.beginPath();
+    const streets = CONFIG.map.streets;
+    for (let i = 0; i < streets.length; i += 1) {
+        projectMapPoint(streets[i], streets[i]);
+        ctx.moveTo(mapPoint.x, 0);
+        ctx.lineTo(mapPoint.x, height);
+        ctx.moveTo(0, mapPoint.y);
+        ctx.lineTo(width, mapPoint.y);
+    }
+    ctx.stroke();
 
-    for (const street of CONFIG.map.streets) {
-        const { x, y } = projectMapPoint(state, cx, cy, scale, street, street);
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, height);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(width, y);
-        ctx.stroke();
-    }
-
-    for (const zone of world.scannerZones ?? []) drawMapScannerZone(ctx, state, cx, cy, scale, width, height, zone);
-    for (const poi of world.pointsOfInterest) drawMapDot(ctx, state, cx, cy, scale, width, height, poi.x, poi.z, poi.color, 4.5);
-    for (const car of traffic) drawMapDot(ctx, state, cx, cy, scale, width, height, car.x, car.z, tok("traffic", "#e8e2ce"), 2);
-    for (const agent of police) drawMapDot(ctx, state, cx, cy, scale, width, height, agent.x, agent.z, tok("red", "#ff5a4c"), 3);
-    for (const block of roadblocks) drawMapDot(ctx, state, cx, cy, scale, width, height, block.x, block.z, tok("orange", "#ff9c45"), 3.5);
-    for (const event of eventPickups) drawMapRing(ctx, state, cx, cy, scale, width, height, event.x, event.z, event.color);
-    for (const hazard of hazards) {
-        if (hazard.warn > 0) drawMapWarning(ctx, state, cx, cy, scale, width, height, hazard.x, hazard.z);
-        else drawMapDot(ctx, state, cx, cy, scale, width, height, hazard.x, hazard.z, tok("ice", "#f7fbff"), 2.5);
-    }
-    // Graffiti tags only show up when you are close.
-    for (const tag of world.tags ?? []) {
-        if (tag.collected) continue;
-        if ((tag.x - state.player.x) ** 2 + (tag.z - state.player.z) ** 2 > 34 * 34) continue;
-        drawMapDiamond(ctx, state, cx, cy, scale, width, height, tag.x, tag.z, tok("pink", "#ff7ad9"));
-    }
+    const zones = world.scannerZones ?? [];
+    for (let i = 0; i < zones.length; i += 1) drawMapScannerZone(ctx, zones[i]);
+    const pois = world.pointsOfInterest;
+    for (let i = 0; i < pois.length; i += 1) fillDot(ctx, pois[i].x, pois[i].z, pois[i].color, 4.5);
+    fillDots(ctx, traffic, tok("traffic", "#e8e2ce"), 2);
+    fillDots(ctx, police, tok("red", "#ff5a4c"), 3);
+    fillDots(ctx, roadblocks, tok("orange", "#ff9c45"), 3.5);
+    for (let i = 0; i < eventPickups.length; i += 1) drawMapRing(ctx, eventPickups[i].x, eventPickups[i].z, eventPickups[i].color);
+    drawHazards(ctx, hazards);
+    drawNearbyTags(ctx, world.tags ?? [], state.player);
     if (state.race?.active) {
         const nextCheckpoint = state.race.checkpoints[state.race.player.index];
-        if (nextCheckpoint) drawMapRing(ctx, state, cx, cy, scale, width, height, nextCheckpoint.x, nextCheckpoint.z, tok("mint", "#79ffb3"));
-        for (const racer of state.race.racers) drawMapDiamond(ctx, state, cx, cy, scale, width, height, racer.x, racer.z, tok("mint", "#79ffb3"));
+        if (nextCheckpoint) drawMapRing(ctx, nextCheckpoint.x, nextCheckpoint.z, tok("mint", "#79ffb3"));
+        ctx.fillStyle = tok("mint", "#79ffb3");
+        ctx.beginPath();
+        const racers = state.race.racers;
+        for (let i = 0; i < racers.length; i += 1) pathDiamond(ctx, racers[i].x, racers[i].z);
+        ctx.fill();
     }
-    if (helicopter?.visible) drawMapRing(ctx, state, cx, cy, scale, width, height, state.helicopter.x, state.helicopter.z, tok("ice", "#f7fbff"));
+    if (helicopter?.visible) drawMapRing(ctx, state.helicopter.x, state.helicopter.z, tok("ice", "#f7fbff"));
 
     const target = currentMissionTarget(state);
-    if (target) drawMapRing(ctx, state, cx, cy, scale, width, height, target.x, target.z, tok("ink-hard", "#ffffff"));
+    if (target) drawMapRing(ctx, target.x, target.z, tok("ink-hard", "#ffffff"));
 
     ctx.save();
-    ctx.translate(cx, cy);
+    ctx.translate(mapFrame.cx, mapFrame.cy);
     ctx.rotate(minimapArrowAngle(state.player.rotation));
     ctx.fillStyle = tok("ink-hard", "#ffffff");
     ctx.beginPath();
@@ -937,30 +1104,51 @@ function renderMinimap(ui, state, world, traffic, police, roadblocks, eventPicku
     ctx.restore();
 }
 
-// Scratch point for the minimap projection (the HUD runs every frame and must not allocate).
-const mapPoint = { x: 0, y: 0 };
-
-/** Canvas pixel position of world point (x, z) on the player-centred minimap. Returns the shared scratch point. */
-function projectMapPoint(state, cx, cy, scale, x, z) {
-    worldToMinimap(state.player.x, state.player.z, state.player.rotation, x, z, mapPoint);
-    mapPoint.x = cx + mapPoint.x * scale;
-    mapPoint.y = cy + mapPoint.y * scale;
-    return mapPoint;
+/** Adds a dot to the open path when it is on the map. */
+function pathDot(ctx, x, z, radius) {
+    projectMapPoint(x, z);
+    if (!onMap(10)) return;
+    ctx.moveTo(mapPoint.x + radius, mapPoint.y);
+    ctx.arc(mapPoint.x, mapPoint.y, radius, 0, Math.PI * 2);
 }
 
-function drawMapDot(ctx, state, cx, cy, scale, width, height, x, z, color, radius) {
-    const { x: mx, y: my } = projectMapPoint(state, cx, cy, scale, x, z);
-    if (mx < -10 || mx > width + 10 || my < -10 || my > height + 10) return;
+/** Every entity of a list as a dot: one path, one fill. */
+function fillDots(ctx, list, color, radius) {
+    if (!list.length) return;
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.arc(mx, my, radius, 0, Math.PI * 2);
+    for (let i = 0; i < list.length; i += 1) pathDot(ctx, list[i].x, list[i].z, radius);
+    ctx.fill();
+}
+
+function fillDot(ctx, x, z, color, radius) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    pathDot(ctx, x, z, radius);
     ctx.fill();
 }
 
 // Shapes differ (triangle = warning, diamond = collectible/rival) so the map does not rely on colour alone.
-function drawMapWarning(ctx, state, cx, cy, scale, width, height, x, z) {
-    const { x: mx, y: my } = projectMapPoint(state, cx, cy, scale, x, z);
-    if (mx < -12 || mx > width + 12 || my < -12 || my > height + 12) return;
+function drawHazards(ctx, hazards) {
+    let dots = 0;
+    for (let i = 0; i < hazards.length; i += 1) {
+        if (hazards[i].warn > 0) drawMapWarning(ctx, hazards[i].x, hazards[i].z);
+        else dots += 1;
+    }
+    if (!dots) return;
+    ctx.fillStyle = tok("ice", "#f7fbff");
+    ctx.beginPath();
+    for (let i = 0; i < hazards.length; i += 1) {
+        if (!(hazards[i].warn > 0)) pathDot(ctx, hazards[i].x, hazards[i].z, 2.5);
+    }
+    ctx.fill();
+}
+
+function drawMapWarning(ctx, x, z) {
+    projectMapPoint(x, z);
+    if (!onMap(12)) return;
+    const mx = mapPoint.x;
+    const my = mapPoint.y;
     const blink = Math.floor(performance.now() / 220) % 2 === 0;
     ctx.fillStyle = blink ? tok("warn", "#ff3b3b") : tok("warn-alt", "#ffd24d");
     ctx.beginPath();
@@ -971,39 +1159,52 @@ function drawMapWarning(ctx, state, cx, cy, scale, width, height, x, z) {
     ctx.fill();
 }
 
-function drawMapDiamond(ctx, state, cx, cy, scale, width, height, x, z, color) {
-    const { x: mx, y: my } = projectMapPoint(state, cx, cy, scale, x, z);
-    if (mx < -10 || mx > width + 10 || my < -10 || my > height + 10) return;
-    ctx.fillStyle = color;
+/** Graffiti tags only show up when you are close; all of them share one fill. */
+function drawNearbyTags(ctx, tags, player) {
+    ctx.fillStyle = tok("pink", "#ff7ad9");
     ctx.beginPath();
+    for (let i = 0; i < tags.length; i += 1) {
+        const tag = tags[i];
+        if (tag.collected) continue;
+        const dx = tag.x - player.x;
+        const dz = tag.z - player.z;
+        if (dx * dx + dz * dz > 34 * 34) continue;
+        pathDiamond(ctx, tag.x, tag.z);
+    }
+    ctx.fill();
+}
+
+function pathDiamond(ctx, x, z) {
+    projectMapPoint(x, z);
+    if (!onMap(10)) return;
+    const mx = mapPoint.x;
+    const my = mapPoint.y;
     ctx.moveTo(mx, my - 4.5);
     ctx.lineTo(mx + 4.5, my);
     ctx.lineTo(mx, my + 4.5);
     ctx.lineTo(mx - 4.5, my);
     ctx.closePath();
-    ctx.fill();
 }
 
-function drawMapRing(ctx, state, cx, cy, scale, width, height, x, z, color) {
-    const { x: mx, y: my } = projectMapPoint(state, cx, cy, scale, x, z);
-    if (mx < -12 || mx > width + 12 || my < -12 || my > height + 12) return;
+function drawMapRing(ctx, x, z, color) {
+    projectMapPoint(x, z);
+    if (!onMap(12)) return;
     ctx.strokeStyle = color;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(mx, my, 8, 0, Math.PI * 2);
+    ctx.arc(mapPoint.x, mapPoint.y, 8, 0, Math.PI * 2);
     ctx.stroke();
 }
 
-function drawMapScannerZone(ctx, state, cx, cy, scale, width, height, zone) {
-    const { x: mx, y: my } = projectMapPoint(state, cx, cy, scale, zone.x, zone.z);
-    const radius = zone.radius * scale;
-    if (mx < -radius || mx > width + radius || my < -radius || my > height + radius) return;
-    const color = zone.color ?? tok("blue", "#63c8ff");
-    ctx.strokeStyle = color.replace("#", "#");
+function drawMapScannerZone(ctx, zone) {
+    projectMapPoint(zone.x, zone.z);
+    const radius = zone.radius * mapFrame.scale;
+    if (!onMap(radius)) return;
+    ctx.strokeStyle = zone.color ?? tok("blue", "#63c8ff");
     ctx.globalAlpha = 0.24;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.arc(mx, my, Math.max(4, radius), 0, Math.PI * 2);
+    ctx.arc(mapPoint.x, mapPoint.y, Math.max(4, radius), 0, Math.PI * 2);
     ctx.stroke();
     ctx.globalAlpha = 1;
 }
@@ -1033,10 +1234,12 @@ function distanceTo(player, target) {
     return Math.sqrt(dx * dx + dz * dz);
 }
 
-function nearestPoi(player) {
+/** Nearest POI into `out` ({ poi, distance }), no allocation. */
+function nearestPoi(player, out) {
     let best = POIS[0];
     let bestD = Infinity;
-    for (const poi of POIS) {
+    for (let i = 0; i < POIS.length; i += 1) {
+        const poi = POIS[i];
         const dx = player.x - poi.x;
         const dz = player.z - poi.z;
         const distanceSq = dx * dx + dz * dz;
@@ -1045,7 +1248,9 @@ function nearestPoi(player) {
             best = poi;
         }
     }
-    return { poi: best, distance: Math.sqrt(bestD) };
+    out.poi = best;
+    out.distance = Math.sqrt(bestD);
+    return out;
 }
 
 function getUpgradeCost(id, level, upgrade) {

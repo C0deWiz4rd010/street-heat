@@ -119,7 +119,8 @@ export function createCameraSystem({ state, camera, post, police }) {
 
         // Heat and cops close by raise the camera (same pitch, larger scale) so more of the chase stays visible.
         let copsNear = 0;
-        for (const agent of police) {
+        for (let i = 0; i < police.length; i += 1) {
+            const agent = police[i];
             if (distanceSq(pose.x, pose.z, agent.x, agent.z) < 30 * 30) copsNear += 1;
         }
         const zoomTarget = Math.min(cfg.zoomMax, state.wanted.level * cfg.zoomPerHeat + copsNear * cfg.zoomPerCop);

@@ -1,10 +1,10 @@
 import * as THREE from "three";
 import { createAudioDirector } from "./audio.js";
-import { resolveLook } from "./data/looks.js";
 import { createGaragePreview } from "./garagePreview.js";
 import { createInput } from "./input.js";
-import { createRenderPipeline } from "./render.js";
-import { createInitialState } from "./state.js";
+import { countDrawables, createRenderPipeline, installReflectionEnvironment } from "./render.js";
+import { createFrameCap, isTouchDevice, resolveQualityChoice } from "./render/quality.js";
+import { createInitialState, currentLook } from "./state.js";
 import { createGameRuntime } from "./systems.js";
 import { closeModal, closeTopModal, hideGameOver, mountHud, openModal, topModalPanel } from "./ui.js";
 import { ACTION_LABELS, DEFAULT_BINDINGS, keyLabel, rebind } from "./bindings.js";
@@ -33,26 +33,36 @@ const audio = createAudioDirector();
 
 const { scene, camera } = createSceneAndCamera(window.innerWidth / window.innerHeight);
 
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+// No canvas MSAA: the scene is anti-aliased in the composer target (MSAA per tier) or by FXAA (GPU-R2).
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+// Shadow type and on/off come from the quality tier (render.js applyQuality).
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.08;
+renderer.toneMappingExposure = 0.92;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.domElement.className = "game-canvas";
 document.body.appendChild(renderer.domElement);
 
+// Reflective materials (paint, glass, rims, water) take this env map; built before the world and cars.
+installReflectionEnvironment(renderer);
 const lights = createLights(scene);
 const sharedMaterials = createSharedMaterials();
 
 const world = createWorld(scene, sharedMaterials);
-const post = createRenderPipeline({ renderer, scene, camera, sun: lights.sun });
+const post = createRenderPipeline({ renderer, scene, camera, sun: lights.sun, dynres: overrides.dynres !== false });
+// Optional 30 FPS cap (rAF skip), setting "Bildrate begrenzen" (default on for touch phones and tablets).
+const frameCap = createFrameCap(30);
+const touchDevice = isTouchDevice({
+    coarsePointer: window.matchMedia?.("(pointer: coarse)").matches ?? false,
+    hoverNone: window.matchMedia?.("(hover: none)").matches ?? false,
+});
 const runtime = createGameRuntime({
     scene, camera, renderer, world, ui, state, sharedMaterials, audio, lights, post,
     keepRunningHidden: overrides.audiotest || Boolean(overrides.bench),
 });
 const settings = createSettings({
     prefersReducedMotion: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
+    touchDevice,
     onChange: (key) => applySetting(key),
 });
 state.settings = settings.values;
@@ -71,8 +81,13 @@ function applySetting(key) {
         audio.setMuted(overrides.audiotest ? false : v.muted);
         syncMuteButton();
     }
-    // ?tier wins over the saved quality and is not written back.
-    if (key === "quality") post.setQuality(overrides.tier ?? v.quality, { persist: !overrides.tier });
+    // ?tier wins over the saved choice for this session and is never written back.
+    if (key === "quality") post.setQuality(resolveQualityChoice(v.quality, overrides.tier).choice);
+    if (key === "frameCap") {
+        frameCap.enabled = v.frameCap;
+        // Capped frames are slow by design: dynres and the auto probe must not read them as a slow GPU.
+        post.setFrameBudget(v.frameCap ? frameCap.budgetSeconds : null);
+    }
     if (key === "reducedMotion") post.setReducedMotion(v.reducedMotion);
     if (key === "cameraMode") state.cameraMode = v.cameraMode;
 }
@@ -83,7 +98,7 @@ function syncMuteButton() {
     ui.muteBtn.setAttribute("aria-pressed", String(settings.values.muted));
 }
 
-for (const key of ["master", "music", "sfx", "muted", "quality", "reducedMotion"]) applySetting(key);
+for (const key of ["master", "music", "sfx", "muted", "quality", "frameCap", "reducedMotion"]) applySetting(key);
 syncMuteButton();
 if (overrides.audiotest) audio.unlock();
 
@@ -196,6 +211,7 @@ const settingControls = {
     camera: controlsById("setCameraView"),
     shake: controlsById("setShake"),
     reducedMotion: controlsById("setReduced"),
+    frameCap: controlsById("setFrameCap"),
     muted: controlsById("setMuted"),
 };
 
@@ -291,8 +307,10 @@ function publishBench(result) {
     console.log("[bench]", JSON.stringify(result));
 }
 
-function animate() {
+function animate(now = performance.now()) {
     requestAnimationFrame(animate);
+    // The cap skips whole rAFs; the clock keeps running, so the next drawn frame gets the full delta.
+    if (frameCap.shouldSkip(now)) return;
     const rawDt = clock.getDelta();
     const dt = simDt ? simDt() : Math.min(rawDt, 0.05);
     if (gallery) {
@@ -304,13 +322,14 @@ function animate() {
     input.update(dt);
     state.tip = onboarding.update(state, dt);
     runtime.update(dt, activeInput);
-    if (state.screen === "garage") garagePreview.update(dt, CAR_MODELS[state.playerModelIndex], resolveLook(state.look, state.unlocks));
+    if (state.screen === "garage") garagePreview.update(dt, CAR_MODELS[state.playerModelIndex], currentLook(state));
 }
 
 window.addEventListener("resize", () => {
-    post.resize();
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
+    // Also lets one frame through the pause gate, so a paused game redraws at the new size (GPU-M4).
+    post.resize();
 });
 
 renderer.domElement.addEventListener("webglcontextlost", (event) => {
@@ -331,7 +350,7 @@ if (import.meta.env.DEV) {
 if (overrides.bench) {
     import("./core/bench.js").then(({ runPoseBench, startFlightBench }) => {
         if (!import.meta.env.DEV) window.__street = { perf, bench: null };
-        const context = { runtime, renderer, post, camera, state };
+        const context = { runtime, renderer, post, camera, state, countDrawables: () => countDrawables(scene, camera) };
         const options = { scene: overrides.bench, seed: overrides.seed };
         if (overrides.benchMode === "flight") flight = startFlightBench(context, { ...options, onDone: publishBench });
         else publishBench(runPoseBench(context, options));

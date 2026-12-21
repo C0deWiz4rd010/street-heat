@@ -75,7 +75,6 @@ export function createMissionSystem({
     getDistrictTrafficStreets,
     getDistrictTrafficPosition,
     sharedMaterials,
-    addAmbientHeadlights,
     scene,
     createRoadblockMesh,
     roadblocks,
@@ -307,11 +306,7 @@ export function createMissionSystem({
         modifiers.reward = modifier.reward;
         if (modifier.id === "timeAttack") config.timer = Math.round(config.timer * 0.7);
         if (modifier.id === "forcedPursuit") config.minimumHeat = Math.max(config.minimumHeat ?? 0, 3);
-        if (modifier.id === "nightOnly") {
-            state.time.phase = "night";
-            state.time.label = "Nacht";
-            state.time.timer = 60;
-        }
+        // "nightOnly" needs no time change any more: every run is a night (permanent night, Phase 3).
         return config;
     }
 
@@ -415,10 +410,10 @@ export function createMissionSystem({
             const x = axis === "x" ? pos : street;
             const z = axis === "z" ? pos : street;
             const model = { ...CAR_MODELS[3], name: "APC Van", color: "#626b76", trim: "#171b21", width: 2.38, length: 5.3 };
-            const mesh = createCar(model, sharedMaterials, { bodyColor: model.color, trimColor: model.trim });
+            // Amber escort headlights through the shared NPC headlight material; LOD chosen per frame.
+            const mesh = createCar(model, sharedMaterials, { bodyColor: model.color, trimColor: model.trim, headlightColor: "#ffc64d", lod: "low" });
             mesh.position.set(x, 0.38, z);
             mesh.rotation.y = axisYaw(axis, direction);
-            const escortLight = addAmbientHeadlights(mesh, model, "#ffc64d");
             scene.add(mesh);
             missionBoss = {
                 type: "armoredTransporter",
@@ -431,7 +426,6 @@ export function createMissionSystem({
                 speed: 6.8,
                 hackProgress: 0,
                 hacked: false,
-                lights: escortLight,
             };
             savePose(missionBoss);
             state.mission.from = { name: "APC Van", x, z };

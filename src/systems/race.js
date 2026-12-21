@@ -29,7 +29,7 @@ export function createRaceSystem({
         const rivalModels = pickRivalModels(CAR_MODELS, RACE.rivals);
         for (let index = 0; index < RACE.rivals; index += 1) {
             const model = rivalModels[index];
-            const mesh = createCar(model, sharedMaterials);
+            const mesh = createCar(model, sharedMaterials, { lod: "low" });
             const x = hub.x + (index === 0 ? -2.4 : 2.4);
             const z = hub.z + 3;
             mesh.position.set(x, 0.37, z);

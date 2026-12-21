@@ -3,6 +3,8 @@
 //  - pitch moves through an LFO on the audio clock, so glides are smooth at any frame rate
 //  - a low-pass that closes with distance, plus Doppler through detune
 // Three patterns: wail (slow sweep), hi-lo (two alternating notes) and yelp (fast, gentle sweep).
+// Every per-frame setter goes through setParam, so an unchanged chase schedules no automation (AUD-11).
+import { jumpParam, setParam } from "./audio/params.js";
 
 export const SIREN_MODES = {
     wail: { base: 860, depth: 300, lfoType: "sine", lfoHz: 0.3, smooth: 60, level: 1 },
@@ -72,30 +74,26 @@ export function createSiren(context, destination) {
             const m = SIREN_MODES[mode];
             if (!m) return;
             lfo.type = m.lfoType;
-            osc.frequency.setTargetAtTime(m.base, at(), 0.25);
-            lfo.frequency.setTargetAtTime(m.lfoHz, at(), 0.25);
-            depth.gain.setTargetAtTime(m.depth, at(), 0.25);
-            smoother.frequency.setTargetAtTime(m.smooth, at(), 0.1);
+            setParam(osc.frequency, m.base, at(), 0.25);
+            setParam(lfo.frequency, m.lfoHz, at(), 0.25);
+            setParam(depth.gain, m.depth, at(), 0.25);
+            setParam(smoother.frequency, m.smooth, at(), 0.1);
         },
         setLevel(value) {
-            level.gain.setTargetAtTime(value * 0.12, at(), 0.2);
+            setParam(level.gain, value * 0.12, at(), 0.2);
         },
         setDistance(distance) {
             const closeness = Math.min(1, Math.max(0, distance / 100));
-            tone.frequency.setTargetAtTime(3600 - closeness * 2500, at(), 0.3);
+            setParam(tone.frequency, 3600 - closeness * 2500, at(), 0.3);
         },
         /** `immediate` jumps straight to the new detune (a different cop became the nearest, AUD-3). */
         setDoppler(cents, immediate = false) {
             const value = Math.max(-150, Math.min(150, cents));
-            if (immediate) {
-                osc.detune.cancelScheduledValues(at());
-                osc.detune.setValueAtTime(value, at());
-            } else {
-                osc.detune.setTargetAtTime(value, at(), 0.12);
-            }
+            if (immediate) jumpParam(osc.detune, value, at());
+            else setParam(osc.detune, value, at(), 0.12);
         },
         setPan(value) {
-            if (panNode) panNode.pan.setTargetAtTime(Math.max(-1, Math.min(1, value)), at(), 0.15);
+            if (panNode) setParam(panNode.pan, Math.max(-1, Math.min(1, value)), at(), 0.15);
         },
         stop() {
             osc.stop();

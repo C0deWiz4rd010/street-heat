@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { markShared } from "../effects.js";
 import { createMaterial } from "../vehicles.js";
+import { markReflective } from "../render/materials.js";
 
 /** Scene with background and fog, plus the gameplay camera. Shared by main.js and the headless test runtime. */
 export function createSceneAndCamera(aspect = 16 / 9) {
@@ -12,21 +13,21 @@ export function createSceneAndCamera(aspect = 16 / 9) {
     return { scene, camera };
 }
 
-/** Hemisphere fill, shadow-casting sun and the cyan night glow that follows the player. */
+/**
+ * The fixed light set (GPU-R3): hemisphere fill and the shadow-casting moon. The player's headlight spot
+ * (desktop tiers) is the third and last real light; everything else glows through emissive materials,
+ * bloom and splats. Intensities are the permanent-night values (weather.js keeps them up to date).
+ */
 export function createLights(scene) {
-    const ambient = new THREE.HemisphereLight("#cfd8ff", "#29323f", 1.25);
+    const ambient = new THREE.HemisphereLight("#cfd8ff", "#29323f", 0.8);
     scene.add(ambient);
 
-    const sun = new THREE.DirectionalLight("#fff7df", 4.8);
+    const sun = new THREE.DirectionalLight("#fff7df", 0.55);
     sun.position.set(45, 58, -32);
     sun.castShadow = true;
     sun.shadow.bias = -0.00035;
     scene.add(sun);
-
-    const nightGlow = new THREE.PointLight("#63c8ff", 0.9, 120);
-    nightGlow.position.set(0, 22, 0);
-    scene.add(nightGlow);
-    return { ambient, sun, nightGlow };
+    return { ambient, sun };
 }
 
 /** Materials and geometry shared by the world and every car; marked so dispose passes skip them. */
@@ -37,13 +38,13 @@ export function createSharedMaterials() {
         line: new THREE.MeshStandardMaterial({ color: "#eee9da", roughness: 0.5 }),
         grass: new THREE.MeshStandardMaterial({ color: "#2c5538", roughness: 0.84 }),
         tire: new THREE.MeshStandardMaterial({ color: "#08090a", roughness: 0.9 }),
-        glass: new THREE.MeshStandardMaterial({
+        glass: markReflective(new THREE.MeshStandardMaterial({
             color: "#a9d9ff",
             roughness: 0.08,
             metalness: 0.55,
             transparent: true,
             opacity: 0.72,
-        }),
+        })),
         wheelGeometry: new THREE.CylinderGeometry(0.42, 0.42, 0.34, 14),
         dark: createMaterial("#10151c", { roughness: 0.45, metalness: 0.25 }),
     };

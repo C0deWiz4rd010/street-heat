@@ -36,6 +36,8 @@ export function createCountingProxy(returns = {}) {
 
 const CANVAS_KEYS = new Set(["minimap", "tacho", "garagePreview"]);
 const CONTEXT_KEYS = new Set(["mapContext", "tachoCtx"]);
+// Handles that are element lists in mountHud (the five heat-star spans).
+const LIST_KEYS = { starIcons: 5 };
 
 /** HUD handles: any property is a stub element (canvases and 2D contexts where the HUD expects them). */
 export function createStubUi() {
@@ -46,6 +48,7 @@ export function createStubUi() {
             if (prop in target) return target[prop];
             if (prop.startsWith("_") || prop === "then" || prop === "toJSON") return undefined;
             if (CONTEXT_KEYS.has(prop)) target[prop] = createStub2dContext();
+            else if (LIST_KEYS[prop]) target[prop] = Array.from({ length: LIST_KEYS[prop] }, () => createStubElement("span"));
             else target[prop] = createStubElement(CANVAS_KEYS.has(prop) ? "canvas" : "div");
             return target[prop];
         },
@@ -57,6 +60,9 @@ export function createStubUi() {
 }
 
 export function createStubRenderer(THREE) {
+    // Tracks the pixel ratio, so tests can see what dynamic resolution and the post chain set.
+    let pixelRatio = 1;
+    let renderTarget = null;
     return {
         info: { autoReset: false, render: { calls: 0, triangles: 0, points: 0, lines: 0, frame: 0 }, memory: { geometries: 0, textures: 0 }, programs: [], reset() {} },
         shadowMap: { enabled: true, type: THREE.PCFSoftShadowMap, autoUpdate: true, needsUpdate: false, render() {} },
@@ -67,8 +73,21 @@ export function createStubRenderer(THREE) {
         compile() {},
         compileAsync: async () => {},
         render() {},
-        getPixelRatio: () => 1,
-        setPixelRatio() {},
+        getPixelRatio: () => pixelRatio,
+        setPixelRatio(value) {
+            pixelRatio = value;
+        },
+        autoClear: true,
+        getRenderTarget: () => renderTarget,
+        setRenderTarget(target) {
+            renderTarget = target;
+        },
+        clear() {},
+        getClearColor: (target) => target.set(0x000000),
+        getClearAlpha: () => 1,
+        setClearAlpha() {},
+        getSize: (target) => target.set(1280, 720),
+        getDrawingBufferSize: (target) => target.set(1280 * pixelRatio, 720 * pixelRatio),
         setSize() {},
         setClearColor() {},
         dispose() {},
@@ -106,11 +125,18 @@ export function hashInFreshProcess(seed = HEADLESS_SEED, steps = 600) {
     return JSON.parse(output);
 }
 
+/** The full-throttle weave drive's metrics in a fresh process (independent of earlier tests' caches). */
+export function weaveInFreshProcess(seed = HEADLESS_SEED, steps = 900) {
+    const script = fileURLToPath(new URL("./headlessHashRun.mjs", import.meta.url));
+    const output = execFileSync(process.execPath, [script, String(seed), String(steps), "weave"], { encoding: "utf8" });
+    return JSON.parse(output);
+}
+
 /** Allocation baseline in a fresh process with a 64 MB young generation (see headlessAllocRun.mjs). */
-export function allocInFreshProcess(seed = HEADLESS_SEED) {
+export function allocInFreshProcess(seed = HEADLESS_SEED, scenario = "drive") {
     const script = fileURLToPath(new URL("./headlessAllocRun.mjs", import.meta.url));
     const flags = ["--expose-gc", "--max-semi-space-size=64", "--min-semi-space-size=64"];
-    const output = execFileSync(process.execPath, [...flags, script, String(seed)], { encoding: "utf8" });
+    const output = execFileSync(process.execPath, [...flags, script, String(seed), scenario], { encoding: "utf8" });
     return JSON.parse(output);
 }
 
@@ -120,7 +146,7 @@ const round = (value) => (typeof value === "number" ? Number(value.toFixed(5)) :
  * Options: seed, tier, freshStorage (clear localStorage), fakeClock, and `audio`: a real audio director
  * (e.g. createAudioDirector() over the audio mock) instead of the counting proxy.
  */
-export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "medium", freshStorage = true, fakeClock = true, audio: customAudio = null } = {}) {
+export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "high", freshStorage = true, fakeClock = true, audio: customAudio = null } = {}) {
     const dom = installDomStub();
     if (freshStorage) dom.storage.clear();
     const { installSeededRandom } = await import("../../src/core/rng.js");
@@ -128,7 +154,7 @@ export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "medi
     const clock = fakeClock ? installFakeClock() : { ms: 0, advance() {}, restore() {} };
 
     const THREE = await import("three");
-    const { QUALITY_LEVELS } = await import("../../src/render.js");
+    const { QUALITY_CHOICES, QUALITY_LEVELS } = await import("../../src/render/quality.js");
     const { createLights, createSceneAndCamera, createSharedMaterials } = await import("../../src/core/sceneSetup.js");
     const { createWorld } = await import("../../src/world.js");
     const { createInitialState } = await import("../../src/state.js");
@@ -143,7 +169,9 @@ export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "medi
     const ui = createStubUi();
     const state = createInitialState();
     const audio = customAudio ?? createCountingProxy();
-    let quality = QUALITY_LEVELS[tier] ? tier : "medium";
+    // Stand-in for the pipeline's tier state: "auto" resolves to high (no device to probe headless).
+    let choice = QUALITY_CHOICES.includes(tier) ? tier : "high";
+    let quality = choice === "auto" ? "high" : choice;
     const shadowStats = { calls: 0, triangles: 0, reset() {} };
     // What the runtime last handed to post.render (the player for the nitro grade, the pose for the shadow).
     const lastRender = { player: null, pose: null };
@@ -154,13 +182,16 @@ export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "medi
         },
         getQuality: () => quality,
         getQualityConfig: () => QUALITY_LEVELS[quality],
+        getQualityChoice: () => choice,
         setQuality: (level) => {
-            if (QUALITY_LEVELS[level]) quality = level;
+            if (!QUALITY_CHOICES.includes(level)) return;
+            choice = level;
+            quality = level === "auto" ? "high" : level;
         },
         cycleQuality: () => {
-            const keys = Object.keys(QUALITY_LEVELS);
-            quality = keys[(keys.indexOf(quality) + 1) % keys.length];
-            return quality;
+            choice = QUALITY_CHOICES[(QUALITY_CHOICES.indexOf(choice) + 1) % QUALITY_CHOICES.length];
+            quality = choice === "auto" ? "high" : choice;
+            return choice;
         },
         getShadowStats: () => shadowStats,
     });

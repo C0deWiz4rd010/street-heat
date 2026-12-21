@@ -83,7 +83,9 @@ export function pushOutBoxes(world, pos, r, out) {
     let pushX = 0;
     let pushZ = 0;
     const limit = r * r - CONTACT_EPSILON;
-    for (const box of buildingsNear(world, pos.x, pos.z)) {
+    const boxes = buildingsNear(world, pos.x, pos.z);
+    for (let i = 0; i < boxes.length; i += 1) {
+        const box = boxes[i];
         const minX = box.x - box.hw;
         const maxX = box.x + box.hw;
         const minZ = box.z - box.hd;
@@ -192,7 +194,9 @@ export function propContact(world, p, out) {
     for (let side = 1; side >= -1; side -= 2) {
         const cx = p.x + fx * side;
         const cz = p.z + fz * side;
-        for (const obstacle of obstaclesNear(world, cx, cz)) {
+        const obstacles = obstaclesNear(world, cx, cz);
+        for (let i = 0; i < obstacles.length; i += 1) {
+            const obstacle = obstacles[i];
             if (obstacle.destroyed) continue;
             const dx = cx - obstacle.x;
             const dz = cz - obstacle.z;
