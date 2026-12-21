@@ -10,12 +10,15 @@
  * msaa           composer target samples (high drops to 2 at DPR >= 1.75, see msaaSamples)
  * shadowType     "pcfsoft" | "pcf" | "none";  shadowMap: map size (0 = no shadows)
  * smallCasters   whether objects tagged userData.smallCaster cast shadows
+ * propCasters    whether the larger prop batches (userData.propCaster: kiosks, dumpsters, crates, tree crowns)
+ *                cast shadows; the budget's low-tier casters are the city chunks and the player
  * npcShadows     whether NPC cars (paint and LOD body, userData.npcCaster) cast shadows; low casts world + player only
  * bloom          bloom pass on by default; bloomScale: bloom input size per CSS pixel; bloomMips: blur mips
  * reflection     planar reflection resolution share (Phase 8; 0 = off)
  * npcLodDist     NPC cars switch to the 2-draw LOD beyond this distance (0 = always LOD)
  * particleScale  particle density and pool share;  hudBlur: body.hud-blur (backdrop-filter behind menus and dialogs only)
- * worldMaterial  "standard" | "standardReduced" | "lambert" (world chunks, Phase 4a)
+ * worldMaterial  "standard" | "standardReduced" | "lambert" (world chunks, Phase 4a; reduced: no bump or env
+ *                map, constant roughness/metalness per bucket, world/cityMesh.js)
  * directOutput   without bloom the scene renders straight into the default framebuffer (no composer)
  * fxaa           FXAA in the output pass;  targetType: composer colour target ("half" | "byte")
  * playerSpot     the player's headlight is a real SpotLight (mobile: splat instead)
@@ -32,6 +35,7 @@ export const QUALITY_LEVELS = {
         shadowType: "pcfsoft",
         shadowMap: 2048,
         smallCasters: true,
+        propCasters: true,
         npcShadows: true,
         bloom: true,
         bloomScale: 0.5,
@@ -59,6 +63,7 @@ export const QUALITY_LEVELS = {
         shadowType: "pcf",
         shadowMap: 1024,
         smallCasters: false,
+        propCasters: false,
         npcShadows: false,
         bloom: true,
         bloomScale: 0.25,
@@ -86,6 +91,7 @@ export const QUALITY_LEVELS = {
         shadowType: "none",
         shadowMap: 0,
         smallCasters: false,
+        propCasters: false,
         npcShadows: false,
         bloom: false,
         bloomScale: 0.25,

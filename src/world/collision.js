@@ -14,8 +14,9 @@ function gridKey(x, z) {
 export function buildGrid(items, margin) {
     const cells = new Map();
     for (const item of items) {
-        const hw = item.hw ?? item.radius ?? 0;
-        const hd = item.hd ?? item.radius ?? 0;
+        // An oriented box registers its world AABB (ex, ez), a building box its half extents, a prop its radius.
+        const hw = item.ex ?? item.hw ?? item.radius ?? 0;
+        const hd = item.ez ?? item.hd ?? item.radius ?? 0;
         const minX = Math.floor((item.x - hw - margin) / GRID_CELL);
         const maxX = Math.floor((item.x + hw + margin) / GRID_CELL);
         const minZ = Math.floor((item.z - hd - margin) / GRID_CELL);
@@ -42,6 +43,104 @@ export function buildingsNear(world, x, z) {
 export function obstaclesNear(world, x, z) {
     if (!world.grid) return world.obstacles;
     return world.grid.obstacles.get(gridKey(x, z)) ?? EMPTY_CELL;
+}
+
+/** Oriented boxes (container stacks) in the grid cell at (x, z); the whole list without a grid. */
+export function obbsNear(world, x, z) {
+    if (!world.grid) return world.obbs ?? EMPTY_CELL;
+    return world.grid.obbs?.get(gridKey(x, z)) ?? EMPTY_CELL;
+}
+
+/**
+ * An oriented box on the ground (DRIVE-7): centre (x, z), half extents hw (local x) and hd (local z), turned
+ * by `yaw` like a mesh's rotation.y. Adds the rotation (cos, sin) and the world AABB half extents (ex, ez) for
+ * the grid. Every box gets the same fixed field list (no rest spread), so the hot circle tests
+ * (circleObbPush, pushOutObbs, pushOutBoxes) see one object shape.
+ */
+export function createObb({ x, z, hw, hd, yaw = 0, h = 0, type = "obb", label = "", color = "" }) {
+    const cos = Math.cos(yaw);
+    const sin = Math.sin(yaw);
+    return {
+        x,
+        z,
+        hw,
+        hd,
+        yaw,
+        cos,
+        sin,
+        ex: Math.abs(cos) * hw + Math.abs(sin) * hd,
+        ez: Math.abs(sin) * hw + Math.abs(cos) * hd,
+        h,
+        type,
+        label,
+        color,
+    };
+}
+
+const obbPush = { x: 0, z: 0, depth: 0, inside: false };
+
+/**
+ * Circle (centre `pos` {x, z}, radius r) against an oriented box: the offset is turned into the box's local
+ * frame (by -yaw), tested against the local AABB, and the push is turned back. Writes the world push into `out`
+ * ({x, z, depth, inside}) and returns true when the circle penetrates (d^2 < r^2 - epsilon). The centre comes
+ * as an object and the limit as r and a constant, so a hot caller passes no freshly computed doubles (no boxing
+ * at the call). Heap sampling (docs/perf-baseline.md, Phase 4a) still finds ~1 KB per step here while the
+ * function runs as Maglev code; once TurboFan has it, it allocates nothing.
+ */
+export function circleObbPush(obb, pos, r, epsilon, out) {
+    const limit = r * r - epsilon;
+    const dx = pos.x - obb.x;
+    const dz = pos.z - obb.z;
+    // World -> local: the inverse of rotation.y (x' = x cos - z sin, z' = x sin + z cos).
+    const lx = dx * obb.cos - dz * obb.sin;
+    const lz = dx * obb.sin + dz * obb.cos;
+    const ox = lx - Math.min(obb.hw, Math.max(-obb.hw, lx));
+    const oz = lz - Math.min(obb.hd, Math.max(-obb.hd, lz));
+    const d2 = ox * ox + oz * oz;
+    if (d2 >= limit) return false;
+    let localX = 0;
+    let localZ = 0;
+    if (d2 === 0) {
+        // Centre inside: leave through the nearest face.
+        const left = lx + obb.hw;
+        const right = obb.hw - lx;
+        const near = lz + obb.hd;
+        const far = obb.hd - lz;
+        if (Math.min(left, right) < Math.min(near, far)) {
+            out.depth = Math.min(left, right) + r;
+            localX = left < right ? -out.depth : out.depth;
+        } else {
+            out.depth = Math.min(near, far) + r;
+            localZ = near < far ? -out.depth : out.depth;
+        }
+        out.inside = true;
+    } else {
+        const distance = Math.sqrt(d2);
+        out.depth = r - distance;
+        localX = (ox / distance) * out.depth;
+        localZ = (oz / distance) * out.depth;
+        out.inside = false;
+    }
+    // Local -> world (rotation.y): x = x' cos + z' sin, z = -x' sin + z' cos.
+    out.x = localX * obb.cos + localZ * obb.sin;
+    out.z = -localX * obb.sin + localZ * obb.cos;
+    return true;
+}
+
+/**
+ * Pushes a circle at `pos` (radius r) out of the oriented boxes near it and moves `pos` (traffic, police and
+ * racers through world.pushOutBuildings). Returns whether it touched one.
+ */
+export function pushOutObbs(world, pos, r) {
+    const obbs = obbsNear(world, pos.x, pos.z);
+    let hit = false;
+    for (let i = 0; i < obbs.length; i += 1) {
+        if (!circleObbPush(obbs[i], pos, r, 0, obbPush)) continue;
+        pos.x += obbPush.x;
+        pos.z += obbPush.z;
+        hit = true;
+    }
+    return hit;
 }
 
 // Contacts with (float-level) zero penetration do not count: a push-out leaves the circle at exactly r,
@@ -73,7 +172,8 @@ function clearContact(out) {
 }
 
 /**
- * Pushes a circle at `pos` (radius r) out of the building boxes (AABBs) near it and moves `pos`.
+ * Pushes a circle at `pos` (radius r) out of the building boxes (AABBs) and the oriented container boxes near it
+ * and moves `pos`.
  * Writes `out` = {hit, nx, nz, depth, inside}: the outward contact normal (direction of the total push),
  * the deepest penetration and whether the centre was inside a box (no usable normal from the closest point).
  * Only real penetration counts: d^2 < r^2 - 1e-6 (DRIVE-M3). Returns `out`.
@@ -123,6 +223,18 @@ export function pushOutBoxes(world, pos, r, out) {
         pushZ += pz;
         out.hit = true;
         out.depth = Math.max(out.depth, depth);
+    }
+    // Container stacks: oriented boxes, same contact rules (DRIVE-7).
+    const obbs = obbsNear(world, pos.x, pos.z);
+    for (let i = 0; i < obbs.length; i += 1) {
+        if (!circleObbPush(obbs[i], pos, r, CONTACT_EPSILON, obbPush)) continue;
+        pos.x += obbPush.x;
+        pos.z += obbPush.z;
+        pushX += obbPush.x;
+        pushZ += obbPush.z;
+        out.hit = true;
+        out.inside = out.inside || obbPush.inside;
+        out.depth = Math.max(out.depth, obbPush.depth);
     }
     if (out.hit) setNormal(out, pushX, pushZ);
     return out;

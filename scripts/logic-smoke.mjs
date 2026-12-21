@@ -1207,13 +1207,14 @@ function pinnedStep(game, point) {
 }
 
 /**
- * Police control for the CHASE tests: the first cop is held `chaseDistance` m from the player
- * (close enough to count as seen), every other cop parked at `far`. Then one step.
+ * Police control for the CHASE tests: the first cop that is not driving off is held `chaseDistance` m from the
+ * player (close enough to count as seen), every other cop parked at `far`. Then one step.
  */
 function stepWithCops(game, input, { chaseDistance = null, far }) {
     const player = game.state.player;
-    game.runtime.entities.police.forEach((agent, index) => {
-        const chasing = index === 0 && chaseDistance !== null;
+    const chaser = game.runtime.entities.police.find((agent) => !agent.leaving);
+    game.runtime.entities.police.forEach((agent) => {
+        const chasing = agent === chaser && chaseDistance !== null;
         agent.x = chasing ? player.x + chaseDistance : far.x;
         agent.z = chasing ? player.z : far.z;
         agent.mesh.position.set(agent.x, agent.mesh.position.y, agent.z);
@@ -1318,9 +1319,10 @@ describe("garage, safehouse and the E key (BUG-POI1, GP-EXPL-*)", () => {
         await withGame((game) => {
             const garage = poi("garage");
             const far = { x: -60, z: 60 };
-            raiseHeat(game, 2);
-            // A repair pickup near the garage would heal too (the seeded layout depends on the collision boxes).
+            // No pickups: a repair pickup near the garage would heal too, and an EMP picked up at the start would
+            // knock the cops out (the seeded layout decides where they lie).
             game.runtime.entities.pickups.length = 0;
+            raiseHeat(game, 2);
             game.runtime.placePlayer(garage.x, garage.z, 0);
             Object.assign(game.state.player, { health: 50, regenCooldown: 99 });
             for (let i = 0; i < 20; i += 1) stepWithCops(game, idle(), { chaseDistance: 8, far });
@@ -2134,6 +2136,14 @@ describe("fixed step and interpolation (Phase 2: DRIVE-5, PERF-R1, FEEL-LOOP1)",
         assert.ok(radialClosing({ x: 0, z: 0, vx: 0, vz: 15 }, { x: 0, z: -20, rotation: 0, speed: 12 }) < 0, "a faster player gets away");
         await withGame((game) => {
             raiseHeat(game, 3);
+            // Open road, no traffic, the cops spread out: no collision moves a cop after the police update.
+            game.runtime.entities.traffic.length = 0;
+            game.runtime.placePlayer(0, 12, 0);
+            game.runtime.entities.police.forEach((agent, index) => {
+                agent.x = index === 0 ? 0 : -52;
+                agent.z = index === 0 ? -22 : 60 - index * 9;
+                agent.mesh.position.set(agent.x, agent.mesh.position.y, agent.z);
+            });
             game.step(5, idle());
             const nearest = game.runtime.entities.police.reduce((best, agent) => (
                 Math.hypot(agent.x - game.state.player.x, agent.z - game.state.player.z) < Math.hypot(best.x - game.state.player.x, best.z - game.state.player.z) ? agent : best));
@@ -2381,7 +2391,7 @@ const night = await import("../src/systems/night.js");
 const { createStubRenderer } = await import("./lib/headlessRuntime.mjs");
 const { setHeadlightSpotEnabled, setNpcShadowsEnabled } = await import("../src/vehicles.js");
 
-const TIER_FIELDS = ["pixelRatioCap", "msaa", "shadowType", "shadowMap", "smallCasters", "bloomScale", "bloomMips", "reflection", "npcLodDist", "particleScale", "hudBlur", "worldMaterial", "directOutput"];
+const TIER_FIELDS = ["pixelRatioCap", "msaa", "shadowType", "shadowMap", "smallCasters", "propCasters", "bloomScale", "bloomMips", "reflection", "npcLodDist", "particleScale", "hudBlur", "worldMaterial", "directOutput"];
 
 /** The real pipeline over a headless game's scene, on the stub renderer (no WebGL: nothing is drawn). */
 function stubPipeline(game) {
@@ -2620,7 +2630,9 @@ describe("light set, fades and shadow snap (Phase 3: GPU-R3, GPU-R5, GPU-R8)", (
             game.state.weather.mode = "clear";
             game.state.weather.wetness = 0;
             game.step(2);
-            const puddles = game.scene.children.find((object) => object.isInstancedMesh && object.renderOrder === 2);
+            // The puddles are instanced prop batches (Phase 4a, world/props.js), all on one shared material.
+            let puddles = null;
+            game.scene.traverse((object) => { if (!puddles && object.isInstancedMesh && object.renderOrder === 2) puddles = object; });
             assert.ok(puddles, "the puddle layer exists");
             assert.equal(puddles.material.visible, false, "dry puddles are not drawn");
 
@@ -2822,6 +2834,7 @@ describe("permanent night (Phase 3: Dauer-Nacht)", () => {
 
 const vehicles = await import("../src/vehicles.js");
 const splatsModule = await import("../src/render/splats.js");
+const { LAMP_POOL } = await import("../src/world/props.js");
 const effectsModule = await import("../src/effects.js");
 const { currentLook } = await import("../src/state.js");
 
@@ -2976,7 +2989,10 @@ describe("vehicle draw budget and LOD (Phase 3: GPU-R9, GPU-R10, PERF-R5, PERF-1
 
 describe("splats (Phase 3: src/render/splats.js)", () => {
     it("two instanced draws, a type registry, density caps; nothing to push past the cap", () => {
-        assert.deepEqual(splatsModule.splatTypeIds().sort(), ["blobShadow", "headlight", "policeBlue", "policeRed"]);
+        // Phase 3 types plus one lamp pool type per lamp tint (Phase 4a, world/props.js).
+        const ids = splatsModule.splatTypeIds();
+        assert.deepEqual(ids.filter((id) => !id.startsWith("lampPool:")).sort(), ["blobShadow", "headlight", "policeBlue", "policeRed"]);
+        assert.ok(ids.filter((id) => id.startsWith("lampPool:")).every((id) => splatsModule.splatType(id).layer === "add"), "lamp pools are additive light");
         assert.equal(splatsModule.splatType("blobShadow").layer, "multiply");
         assert.equal(splatsModule.splatType("policeRed").layer, "add");
         const scene = new THREE_LIB.Scene();
@@ -3000,6 +3016,22 @@ describe("splats (Phase 3: src/render/splats.js)", () => {
         assert.equal(splats.count("add"), 4, "half density on mobile");
     });
 
+    it("game over on mobile keeps the blob shadows and the headlight pool of the standing cars (idle splats)", () =>
+        withGame((game) => {
+            const { splats } = game.runtime;
+            const { state } = game;
+            game.post.setQuality("mobile");
+            game.step(10);
+            state.running = false;
+            state.screen = "gameover";
+            game.step(2);
+            assert.ok(splats.count("multiply") >= 1, "the wreck keeps its blob shadow");
+            assert.ok(splats.count("add") >= 1, "and the headlight pool");
+            game.post.setQuality("high");
+            game.step(1);
+            assert.equal(splats.count("multiply"), 0, "high has real shadows on the game-over screen too");
+        }));
+
     it("runtime: mobile draws blob shadows and the headlight pool, high only the police glow (no policeGlow light)", () =>
         withGame((game) => {
             const { splats } = game.runtime;
@@ -3011,7 +3043,11 @@ describe("splats (Phase 3: src/render/splats.js)", () => {
             game.post.setQuality("high");
             game.step(2);
             assert.equal(splats.count("multiply"), 0, "high has real shadows");
-            assert.equal(splats.count("add"), 0, "no cops yet");
+            // The add layer holds only the lamp pools (Phase 4a) until a cop shows up.
+            const pose = game.state.renderPose;
+            const lampPools = game.world.lamps.filter((lamp) => !lamp.destroyed && Math.hypot(lamp.x - pose.x, lamp.z - pose.z) <= LAMP_POOL.radius).length;
+            assert.ok(lampPools > 0);
+            assert.equal(splats.count("add"), lampPools, "no cops yet: lamp pools only");
             game.runtime.setHeat(5);
             game.step(30);
             const cop = game.runtime.entities.police[0];
@@ -3021,7 +3057,7 @@ describe("splats (Phase 3: src/render/splats.js)", () => {
             cop.revealed = true;
             cop.mesh.userData.parts.reveal?.();
             game.step(1);
-            assert.ok(splats.count("add") >= 1, "police glow under a revealed cop nearby");
+            assert.ok(splats.count("add") > lampPools, "police glow under a revealed cop nearby");
             let points = 0;
             game.scene.traverse((node) => { if (node.isPointLight) points += 1; });
             assert.equal(points, 0);
@@ -3175,9 +3211,12 @@ describe("allocations (Phase 3: PERF-R6, PERF-2)", () => {
         assert.ok(result.cops >= 8, `the cops of heat 5 are out (${result.cops})`);
         assert.equal(result.copsAfter, result.cops, "a fixed cop count: frozen spawns also freeze retiring and knock-outs");
         assert.equal(result.collections, 0, "no GC inside the measured windows");
-        // Regression ceiling close to the measured ~125 MB (Phase 3 end; ~140 MB before the hot loops lost
-        // their for-of iterators, ~170-200 MB before the HUD moved to src/ui/dom.js and the 30 Hz clock).
-        assert.ok(result.kb < 160 * 1024, `steady allocation regressed: ${result.kb.toFixed(0)} KB`);
+        // Regression ceiling over the measured ~154 MB (Phase 4a). Since Phase 4a, NPC LOD builds and particles
+        // draw from their own streams (one scenario on every tier), so the seeded steady scenario is a different
+        // chase than Phase 3's (~125 MB); the same Phase 4a code on the old scenario measured ~126-128 MB
+        // (docs/perf-baseline.md). Earlier: ~140 MB before the hot loops lost their for-of iterators, ~170-200 MB
+        // before the HUD moved to src/ui/dom.js and the 30 Hz clock.
+        assert.ok(result.kb < 180 * 1024, `steady allocation regressed: ${result.kb.toFixed(0)} KB`);
     });
 
     // The plan's Phase 3 acceptance value. Not reached: the rest is mostly doubles boxed by interpreted or
@@ -3490,5 +3529,773 @@ describe("audio costs (Phase 3: PERF-R9, AUD-11, AUD-12)", () => {
         } finally {
             mock.restore();
         }
+    });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 4a: world performance on the existing map: height ladder and merged city chunks (GPU-R1, GPU-R7, GPU-M5).
+
+const heights = await import("../src/world/heights.js");
+const cityMeshModule = await import("../src/world/cityMesh.js");
+const worldModule = await import("../src/world.js");
+const { createWorld } = worldModule;
+const { createSceneAndCamera, createSharedMaterials } = await import("../src/core/sceneSetup.js");
+const { fnv1a } = await import("./lib/headlessRuntime.mjs");
+const { SPLAT_Y } = await import("../src/render/splats.js");
+const { createEffects } = await import("../src/effects.js");
+
+// The same world measured at the end of Phase 3 (the world has its own generator, so this is seed-independent):
+// 22 building boxes with this hash of (x, z, hw, hd, h), and the world alone drew 399.75 meshes on average over
+// the menu orbit poses.
+const PHASE3_WORLD = Object.freeze({ buildings: 22, buildingHash: "61cadbe9", menuDrawables: 399.75 });
+
+/** The world alone in a fresh scene (no cars, effects or sky). */
+function buildWorldScene() {
+    const { scene, camera } = createSceneAndCamera(16 / 9);
+    const world = createWorld(scene, createSharedMaterials());
+    scene.updateMatrixWorld(true);
+    return { scene, camera, world };
+}
+
+function cityMeshes(scene) {
+    return scene.getObjectByName("cityMesh").children;
+}
+
+/** World-space y of every vertex of `mesh` whose normal points straight up (top faces). */
+function upFacingHeights(mesh) {
+    const position = mesh.geometry.attributes.position;
+    const normal = mesh.geometry.attributes.normal;
+    const values = new Set();
+    for (let i = 0; i < position.count; i += 1) if (normal.getY(i) > 0.999) values.add(Number(position.getY(i).toFixed(4)));
+    return values;
+}
+
+describe("height ladder (Phase 4a: GPU-R7, GPU-M5)", () => {
+    const { HEIGHTS, OVERLAYS, surfaceHeightAt } = heights;
+    const LADDER = ["ground", "road", "block", "sidewalk"];
+
+    it("ground < road < block < sidewalk < lamp pool, with the plan's values", () => {
+        assert.deepEqual([HEIGHTS.ground, HEIGHTS.road, HEIGHTS.block, HEIGHTS.sidewalk, HEIGHTS.overlay, HEIGHTS.lampPool], [0, 0.06, 0.1, 0.16, 0.02, 0.2]);
+        for (let i = 1; i < LADDER.length; i += 1) assert.ok(HEIGHTS[LADDER[i]] > HEIGHTS[LADDER[i - 1]], `${LADDER[i]} above ${LADDER[i - 1]}`);
+        assert.ok(HEIGHTS.lampPool > HEIGHTS.sidewalk);
+        assert.equal(SPLAT_Y, HEIGHTS.lampPool, "splats share the lamp pool level");
+    });
+
+    it("every overlay lies above its parent and below the next layer", () => {
+        for (const [name, { parent, top }] of Object.entries(OVERLAYS)) {
+            assert.ok(LADDER.includes(parent), `${name}: known parent`);
+            assert.ok(top > HEIGHTS[parent] + 1e-6, `${name} (${top}) above ${parent} (${HEIGHTS[parent]})`);
+            const next = LADDER[LADDER.indexOf(parent) + 1];
+            if (next) assert.ok(top < HEIGHTS[next], `${name} stays below ${next}`);
+            if (name !== "lampPool") assert.ok(top - HEIGHTS[parent] <= HEIGHTS.overlay + 1e-9, `${name}: at most one overlay step`);
+        }
+        assert.ok(OVERLAYS.puddle.top < OVERLAYS.roadMarking.top, "puddles under the markings");
+        assert.ok(OVERLAYS.pond.top < OVERLAYS.parkPath.top, "a path crossing a pond lies on top of it");
+        assert.ok(OVERLAYS.parkLake.top >= HEIGHTS.block + HEIGHTS.overlay * 0.25 && OVERLAYS.parkLake.top < OVERLAYS.pond.top, "the lake lies on the lawn, under the ponds and paths");
+    });
+
+    it("the open harbour water stays outside the quay edge: no lamp or prop stands in it", () => {
+        const { world } = buildWorldScene();
+        const { HARBOR, harborWaterAt } = heights;
+        // Every street lamp 8.8 m off a harbour road centre stands on the quay (the old full-quadrant water drowned five).
+        assert.ok(HARBOR.quayEdge < Math.min(...CONFIG.map.streets) - 8.8 - 0.75, "the quay edge lies past the outer lamps");
+        assert.equal(harborWaterAt(-70, -14), true, "the moored ship floats");
+        assert.equal(harborWaterAt(-40, -70), true, "open sea north of the docks");
+        assert.equal(harborWaterAt(-39, -39), false, "a dock block is land");
+        assert.equal(harborWaterAt(-60.8, -60.8), false, "the corner lamp's spot is quay");
+        assert.equal(harborWaterAt(10, -70), false, "only the harbour quadrant has sea");
+        for (const obstacle of world.obstacles) {
+            const r = obstacle.radius ?? 0;
+            const wet = harborWaterAt(obstacle.x - r, obstacle.z) || harborWaterAt(obstacle.x, obstacle.z - r) || harborWaterAt(obstacle.x, obstacle.z);
+            assert.ok(!wet, `${obstacle.type} at (${obstacle.x.toFixed(1)}, ${obstacle.z.toFixed(1)}) stands on land`);
+        }
+        const lampPools = world.lamps.filter((lamp) => harborWaterAt(lamp.x, lamp.z));
+        assert.equal(lampPools.length, 0, "no lamp pool splat lands on the water");
+    });
+
+    it("the park lake lies inside its park block, on the lawn, clear of every tree, bench, fence and lamp", () => {
+        const { world } = buildWorldScene();
+        const { PARK_LAKE } = worldModule;
+        const half = CONFIG.map.blockSize / 2;
+        const block = { x: CONFIG.map.blockCenters[3], z: CONFIG.map.blockCenters[0] };
+        const rx = PARK_LAKE.radius;
+        const rz = PARK_LAKE.radius * PARK_LAKE.scaleZ;
+        assert.ok(rx <= 8 && rz <= 8, "radius at most 8 m");
+        assert.ok(PARK_LAKE.x - rx >= block.x - half && PARK_LAKE.x + rx <= block.x + half, "inside the block (x)");
+        assert.ok(PARK_LAKE.z - rz >= block.z - half && PARK_LAKE.z + rz <= block.z + half, "inside the block (z)");
+        assert.equal(DISTRICTS.find((d) => d.x === 1 && d.z === -1).id, "park");
+        assert.equal(heights.surfaceHeightAt(PARK_LAKE.x, PARK_LAKE.z), HEIGHTS.block, "on the lawn");
+        for (const obstacle of world.obstacles) {
+            const r = (obstacle.radius ?? 0) * 0.5;
+            const dx = (obstacle.x - PARK_LAKE.x) / (rx + r);
+            const dz = (obstacle.z - PARK_LAKE.z) / (rz + r);
+            assert.ok(dx * dx + dz * dz > 1, `${obstacle.type} at (${obstacle.x.toFixed(1)}, ${obstacle.z.toFixed(1)}) is not in the lake`);
+        }
+    });
+
+    it("props, trees and benches stand on the surface they are placed on (no floating above the lower blocks)", () => {
+        const { scene } = buildWorldScene();
+        const batches = propBatches(scene);
+        const matrix = new THREE_LIB.Matrix4();
+        const bottoms = (part, halfHeight) => {
+            const out = [];
+            for (const mesh of batches.filter((entry) => entry.userData.propPart === part)) {
+                for (let i = 0; i < mesh.count; i += 1) {
+                    mesh.getMatrixAt(i, matrix);
+                    const e = matrix.elements;
+                    const sy = Math.hypot(e[4], e[5], e[6]);
+                    out.push({ x: e[12], z: e[14], bottom: e[13] - halfHeight * sy });
+                }
+            }
+            return out;
+        };
+        // Part origin to the part's lowest point (m, before the instance's y scale).
+        const checks = [["trunk", 1.1], ["bench", 0.05], ["dumpster", 0.44], ["beaconCone", 0.41], ["fencePost", 0.6], ["lampPole", 2.25]];
+        for (const [part, below] of checks) {
+            const list = bottoms(part, below);
+            assert.ok(list.length > 0, `${part} instances`);
+            for (const entry of list) {
+                const surface = heights.surfaceHeightAt(entry.x, entry.z);
+                assert.ok(Math.abs(entry.bottom - surface) < 0.03, `${part} at (${entry.x.toFixed(1)}, ${entry.z.toFixed(1)}): bottom ${entry.bottom.toFixed(3)} on surface ${surface}`);
+            }
+        }
+    });
+
+    it("surfaceHeightAt: road, block, sidewalk ring (not in the park) and ground", () => {
+        const { streets, blockCenters, blockSize, streetWidth } = CONFIG.map;
+        const half = blockSize / 2;
+        assert.equal(surfaceHeightAt(streets[2], 10), HEIGHTS.road, "on a vertical road");
+        assert.equal(surfaceHeightAt(-40, streets[1] + streetWidth / 2 - 0.1), HEIGHTS.road, "on a horizontal road, at its edge");
+        assert.equal(surfaceHeightAt(streets[1], streets[3]), HEIGHTS.road, "in a crossing");
+        const city = [blockCenters[2], blockCenters[2]];
+        assert.equal(surfaceHeightAt(city[0], city[1]), HEIGHTS.block, "block centre");
+        assert.equal(surfaceHeightAt(city[0] + half - 0.5, city[1]), HEIGHTS.sidewalk, "sidewalk ring, east edge");
+        assert.equal(surfaceHeightAt(city[0], city[1] - half + 0.3), HEIGHTS.sidewalk, "sidewalk ring, north edge");
+        assert.equal(surfaceHeightAt(city[0] + half - 1.3, city[1]), HEIGHTS.block, "just inside the ring");
+        const park = [blockCenters[2], blockCenters[1]];
+        assert.equal(DISTRICTS.find((d) => d.x === 1 && d.z === -1).id, "park");
+        assert.equal(surfaceHeightAt(park[0] + half - 0.5, park[1]), HEIGHTS.block, "park blocks have no sidewalk");
+        assert.equal(surfaceHeightAt(city[0] + half + 0.4, city[1]), HEIGHTS.ground, "the gap between block and road");
+        assert.equal(surfaceHeightAt(75, 75), HEIGHTS.ground, "beyond the roads");
+    });
+
+    it("the built world puts every flat top on the ladder: water, paths, stripes and markings are visible", () => {
+        const { scene } = buildWorldScene();
+        const meshes = cityMeshes(scene);
+        const flatTops = new Set();
+        const waterTops = new Set();
+        const asphaltTops = new Set();
+        for (const mesh of meshes) {
+            const name = mesh.material.name;
+            const tops = upFacingHeights(mesh);
+            if (name === "city:water") tops.forEach((y) => waterTops.add(y));
+            else if (mesh.userData.cityBucket.key === "asphalt") tops.forEach((y) => asphaltTops.add(y));
+            else if (mesh.userData.cityBucket.key === "flat") tops.forEach((y) => { if (y < HEIGHTS.lampPool) flatTops.add(y); });
+        }
+        assert.deepEqual([...asphaltTops], [HEIGHTS.road], "all asphalt tops at the road height (crossings do not overlap)");
+        const round4 = (y) => Number(y.toFixed(4));
+        assert.deepEqual([...waterTops].sort(), [OVERLAYS.harborWater.top, OVERLAYS.parkLake.top, OVERLAYS.pond.top, OVERLAYS.dockWater.top].map(round4).sort(), "harbour, park lake, ponds and dock basins");
+        for (const y of [HEIGHTS.ground, HEIGHTS.block, HEIGHTS.sidewalk, OVERLAYS.roadMarking.top, OVERLAYS.parkPath.top, OVERLAYS.hazardStripe.top]) {
+            assert.ok(flatTops.has(Number(y.toFixed(4))), `a flat top at ${y}`);
+        }
+        const allowed = new Set([HEIGHTS.ground, OVERLAYS.harborQuay.top, HEIGHTS.block, HEIGHTS.sidewalk, OVERLAYS.roadMarking.top, OVERLAYS.crosswalk.top, OVERLAYS.parkPath.top, OVERLAYS.hazardStripe.top].map((y) => Number(y.toFixed(4))));
+        for (const y of flatTops) assert.ok(allowed.has(y), `flat top ${y} is a ladder or overlay height`);
+        // Lamp pools are splats (world/props.js) at the lamp pool level, above the sidewalks: no pool meshes left.
+        scene.traverse((object) => {
+            assert.ok(!(object.isMesh && object.material?.blending === THREE_LIB.AdditiveBlending && object.geometry.parameters?.width === 10), "no lamp pool mesh");
+        });
+        assert.equal(SPLAT_Y, OVERLAYS.lampPool.top);
+    });
+
+    it("skid marks follow the surface they are laid on (GPU-M5)", () => {
+        const scene = new THREE_LIB.Scene();
+        const effects = createEffects(scene);
+        const skids = scene.children.find((object) => object.isInstancedMesh && object.geometry.parameters?.height === 0.018);
+        assert.ok(skids, "the skid layer exists");
+        const spots = [[0, 10], [13, 13], [13 + 9.3, 13]];
+        spots.forEach(([x, z], index) => effects.addSkid(x, z, 0, 0.8, 0.3, {}));
+        const surfaces = new Set();
+        for (let slot = 0; slot < spots.length * 2; slot += 1) {
+            const e = skids.instanceMatrix.array;
+            const surface = heights.surfaceHeightAt(e[slot * 16 + 12], e[slot * 16 + 14]);
+            surfaces.add(surface);
+            const y = e[slot * 16 + 13];
+            assert.ok(y - 0.009 > surface + HEIGHTS.overlay, `mark ${slot} at ${y.toFixed(3)} clears the overlays on ${surface}`);
+        }
+        for (const level of [HEIGHTS.road, HEIGHTS.block, HEIGHTS.sidewalk]) assert.ok(surfaces.has(level), `a mark on the ${level} m layer`);
+    });
+});
+
+describe("city mesh (Phase 4a: GPU-R1)", () => {
+    const { CHUNK_SIZE, createCityMeshBuilder, enableVertexSurface, toLambert } = cityMeshModule;
+
+    it("the static world drops from ~300 meshes to a few chunk meshes; the world's menu draws fall sharply", async () => {
+        const { BENCH_SCENE_SETUP, placeMenuCamera } = await import("../src/core/bench.js");
+        const { scene, camera, world } = buildWorldScene();
+        const stats = world.cityMesh.stats;
+        console.log(`city mesh: ${JSON.stringify(stats)}`);
+        assert.ok(stats.sourceMeshes >= 250, `merged ${stats.sourceMeshes} static meshes`);
+        assert.equal(stats.chunks, 4, "80 m chunks over the map");
+        assert.ok(stats.drawables <= stats.chunks * 9, `${stats.drawables} chunk meshes (at most 9 buckets per chunk)`);
+        assert.ok(stats.drawables <= stats.sourceMeshes * 0.15, "at least 85 % fewer static draws");
+        const counts = BENCH_SCENE_SETUP.menu.poses.map((pose) => {
+            placeMenuCamera(camera, pose.orbit);
+            return renderModule.countDrawables(scene, camera);
+        });
+        const mean = counts.reduce((sum, value) => sum + value, 0) / counts.length;
+        console.log(`world-only menu drawables: mean ${mean} (Phase 3: ${PHASE3_WORLD.menuDrawables}) ${JSON.stringify(counts)}`);
+        assert.ok(mean <= PHASE3_WORLD.menuDrawables * 0.6, `world draws ${mean} at least 40 % under Phase 3`);
+    });
+
+    it("collision boxes are unchanged: same count and extents, from the same source numbers", () => {
+        const { world } = buildWorldScene();
+        const round = (value) => Number(value.toFixed(4));
+        const boxes = world.buildings.map((b) => [b.x, b.z, b.hw, b.hd, b.h].map(round));
+        assert.equal(world.buildings.length, PHASE3_WORLD.buildings);
+        assert.equal(fnv1a(JSON.stringify(boxes)), PHASE3_WORLD.buildingHash, "positions, half extents and heights as in Phase 3");
+        const again = buildWorldScene().world;
+        assert.deepEqual(again.buildings.map((b) => [b.x, b.z, b.hw, b.hd, b.h].map(round)), boxes, "rebuilding gives the same boxes");
+        assert.equal(again.obstacles.length, world.obstacles.length);
+    });
+
+    it("chunk meshes are frozen, one material per bucket, and cull per chunk", () => {
+        const { scene, camera } = buildWorldScene();
+        const meshes = cityMeshes(scene);
+        const materials = new Map();
+        for (const mesh of meshes) {
+            assert.equal(mesh.matrixAutoUpdate, false, `${mesh.name} is static`);
+            assert.ok(mesh.matrix.equals(new THREE_LIB.Matrix4()), "geometry is baked in world space");
+            assert.equal(mesh.frustumCulled, true);
+            const sphere = mesh.geometry.boundingSphere;
+            assert.ok(sphere && sphere.radius < CHUNK_SIZE, `${mesh.name}: bounded (${sphere.radius.toFixed(1)} m)`);
+            const [cx, cz] = mesh.userData.cityChunk;
+            assert.equal(cityMeshModule.chunkIndex(sphere.center.x), cx, `${mesh.name}: centred in its chunk (x)`);
+            assert.equal(cityMeshModule.chunkIndex(sphere.center.z), cz, `${mesh.name}: centred in its chunk (z)`);
+            const key = mesh.userData.cityBucket.key;
+            if (materials.has(key)) assert.equal(mesh.material, materials.get(key), `${key}: one shared material`);
+            materials.set(key, mesh.material);
+        }
+        for (const key of ["flat", "solid", "asphalt", "facade", "roof"]) assert.ok(materials.has(key), `bucket ${key}`);
+        // Gameplay view in the downtown quarter, facing the map edge: the harbour chunk (-1,-1) is culled.
+        camera.far = scene.fog.far + 8;
+        camera.position.set(52, 24, 39.2);
+        camera.lookAt(52, 0, 52);
+        camera.updateProjectionMatrix();
+        camera.updateMatrixWorld();
+        const frustum = new THREE_LIB.Frustum().setFromProjectionMatrix(new THREE_LIB.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+        const visible = meshes.filter((mesh) => frustum.intersectsObject(mesh));
+        assert.ok(visible.length < meshes.length, `${visible.length}/${meshes.length} chunk meshes in view`);
+        assert.ok(visible.every((mesh) => mesh.userData.cityChunk.join(",") !== "-1,-1"), "the far chunk is not drawn");
+    });
+
+    it("windows, neon and emissive parts keep their glow (vertex colour and per-vertex emissive)", () => {
+        const { scene, world } = buildWorldScene();
+        const meshes = cityMeshes(scene);
+        const windows = meshes.filter((mesh) => mesh.material.name === "city:windows");
+        const neon = meshes.filter((mesh) => mesh.material.name === "city:neon");
+        assert.ok(windows.length > 0 && neon.length > 0, "window and neon buckets");
+        assert.ok(windows.every((mesh) => mesh.material.isMeshBasicMaterial && mesh.material.vertexColors));
+        const maxOf = (attribute) => Math.max(...attribute.array);
+        assert.ok(maxOf(windows[0].geometry.attributes.color) >= 0.5, "lit windows keep their colour");
+        world.updateVisuals(0, 1, 0);
+        assert.equal(windows[0].material.color.r, 2.4, "night raises the window level for bloom");
+        assert.ok(Math.abs(neon[0].material.color.r - 1.58) < 1e-9, "neon level at night");
+        const emissive = meshes.filter((mesh) => mesh.geometry.attributes.aEmissive).map((mesh) => maxOf(mesh.geometry.attributes.aEmissive));
+        assert.ok(Math.max(...emissive) >= 1, "the landmark crown and the POI beacons glow per vertex");
+    });
+
+    it("per-vertex surface and emissive are injected into the r170 standard and lambert shaders", () => {
+        const standard = enableVertexSurface(new THREE_LIB.MeshStandardMaterial());
+        const shader = { vertexShader: THREE_LIB.ShaderLib.standard.vertexShader, fragmentShader: THREE_LIB.ShaderLib.standard.fragmentShader };
+        standard.onBeforeCompile(shader);
+        assert.ok(shader.vertexShader.includes("attribute vec2 aSurface") && shader.vertexShader.includes("vCityEmissive = aEmissive"));
+        assert.ok(shader.fragmentShader.includes("totalEmissiveRadiance += vCityEmissive"));
+        assert.ok(shader.fragmentShader.includes("roughnessFactor = vCitySurface.x") && shader.fragmentShader.includes("metalnessFactor = vCitySurface.y"));
+        const lambert = toLambert(standard);
+        assert.ok(lambert.isMeshLambertMaterial && lambert.vertexColors);
+        const lambertShader = { vertexShader: THREE_LIB.ShaderLib.lambert.vertexShader, fragmentShader: THREE_LIB.ShaderLib.lambert.fragmentShader };
+        lambert.onBeforeCompile(lambertShader);
+        assert.ok(lambertShader.fragmentShader.includes("totalEmissiveRadiance += vCityEmissive"));
+        assert.ok(!lambertShader.vertexShader.includes("aSurface"), "lambert has no roughness/metalness");
+        assert.notEqual(standard.customProgramCacheKey(), lambert.customProgramCacheKey());
+    });
+
+    it("the tier's worldMaterial puts the chunks on Lambert (mobile) and back on standard", () => {
+        const { scene } = buildWorldScene();
+        const meshes = cityMeshes(scene);
+        const named = meshes.filter((mesh) => ["flat", "solid", "asphalt", "facade", "roof"].includes(mesh.userData.cityBucket.key));
+        const before = new Map(named.map((mesh) => [mesh, mesh.material]));
+        renderModule.applyTierToScene(scene, quality.QUALITY_LEVELS.mobile);
+        assert.ok(named.every((mesh) => mesh.material.isMeshLambertMaterial), "mobile: Lambert in the chunks");
+        const flats = named.filter((mesh) => mesh.userData.cityBucket.key === "flat");
+        assert.ok(flats.every((mesh) => mesh.material === flats[0].material), "one Lambert material per bucket");
+        assert.equal(flats[0].material.map, null);
+        assert.equal(named.find((mesh) => mesh.userData.cityBucket.key === "facade").material.map, before.get(named.find((mesh) => mesh.userData.cityBucket.key === "facade")).map, "the facade keeps its texture");
+        renderModule.applyTierToScene(scene, quality.QUALITY_LEVELS.high);
+        assert.ok(named.every((mesh) => mesh.material === before.get(mesh)), "high: the standard material again");
+    });
+
+    it("low puts the chunks on a reduced MeshStandard twin: shared per bucket, no bump or env map, constant surface", () => {
+        const { scene, world } = buildWorldScene();
+        const meshes = cityMeshes(scene);
+        const before = new Map(meshes.map((mesh) => [mesh, mesh.material]));
+        renderModule.applyTierToScene(scene, quality.QUALITY_LEVELS.low);
+        const byBucket = new Map();
+        for (const mesh of meshes) {
+            const source = before.get(mesh);
+            if (!source.isMeshStandardMaterial) {
+                assert.equal(mesh.material, source, `${mesh.name}: unlit buckets keep their material`);
+                continue;
+            }
+            assert.ok(mesh.material.isMeshStandardMaterial, `${mesh.name}: still MeshStandard on low`);
+            assert.notEqual(mesh.material, source, `${mesh.name}: a distinct reduced twin`);
+            assert.equal(mesh.material.bumpMap, null, "no bump map");
+            assert.equal(mesh.material.envMap, null, "no env map");
+            assert.equal(mesh.material.map, source.map, "the texture stays");
+            assert.ok(mesh.material.userData.shared, "shared: never disposed with a chunk");
+            const key = mesh.userData.cityBucket.key;
+            if (byBucket.has(key)) assert.equal(mesh.material, byBucket.get(key), `${key}: one reduced material per bucket`);
+            byBucket.set(key, mesh.material);
+        }
+        const water = meshes.find((mesh) => before.get(mesh).name === "city:water");
+        assert.ok(before.get(water).bumpMap, "the standard water has its bump map");
+        // Per-vertex surface buckets: constant roughness/metalness instead of the aSurface chunk.
+        const flat = byBucket.get("flat");
+        const shader = { vertexShader: THREE_LIB.ShaderLib.standard.vertexShader, fragmentShader: THREE_LIB.ShaderLib.standard.fragmentShader };
+        flat.onBeforeCompile(shader);
+        assert.ok(!shader.vertexShader.includes("aSurface") && shader.fragmentShader.includes("totalEmissiveRadiance += vCityEmissive"), "emissive per vertex, no surface chunk");
+        assert.deepEqual([flat.roughness, flat.metalness], [cityMeshModule.REDUCED_SURFACE.roughness, cityMeshModule.REDUCED_SURFACE.metalness]);
+        assert.notEqual(flat.customProgramCacheKey(), before.get(meshes.find((mesh) => mesh.userData.cityBucket.key === "flat")).customProgramCacheKey());
+        // Other buckets follow their source: the wet asphalt (updateVisuals) reaches the twin too.
+        world.updateVisuals(0, 1, 1);
+        const asphalt = byBucket.get("asphalt");
+        const source = before.get(meshes.find((mesh) => mesh.userData.cityBucket.key === "asphalt"));
+        assert.equal(asphalt.roughness, source.roughness);
+        assert.ok(Math.abs(asphalt.roughness - 0.3) < 1e-9, "wet roughness");
+        assert.equal(asphalt.color, source.color, "one colour object");
+        renderModule.applyTierToScene(scene, quality.QUALITY_LEVELS.mobile);
+        assert.ok(meshes.every((mesh) => !mesh.material.name.endsWith(":reduced")), "mobile: Lambert, not the reduced twin");
+        renderModule.applyTierToScene(scene, quality.QUALITY_LEVELS.low);
+        assert.equal(byBucket.get("flat"), meshes.find((mesh) => mesh.userData.cityBucket.key === "flat").material, "built once, reused");
+    });
+
+    it("builder: boxes split at chunk borders, groups bake their transforms, transparent parts stay single meshes", () => {
+        const flat = enableVertexSurface(new THREE_LIB.MeshStandardMaterial({ name: "t:flat" }));
+        const solid = enableVertexSurface(new THREE_LIB.MeshStandardMaterial({ name: "t:solid" }));
+        const builder = createCityMeshBuilder({ buckets: { flat: { material: flat }, solid: { material: solid, cast: true } } });
+        builder.addBox("flat", -10, 10, -5, 5, 0, 0.1, { color: new THREE_LIB.Color(1, 0, 0), roughness: 0.3, metalness: 0.7 });
+        const group = new THREE_LIB.Group();
+        const box = new THREE_LIB.Mesh(new THREE_LIB.BoxGeometry(1, 1, 1), new THREE_LIB.MeshStandardMaterial({ emissive: "#ffffff", emissiveIntensity: 0.5 }));
+        box.castShadow = true;
+        box.position.set(0, 2, 0);
+        group.add(box);
+        const glass = new THREE_LIB.Mesh(new THREE_LIB.BoxGeometry(1, 1, 1), new THREE_LIB.MeshStandardMaterial({ transparent: true, opacity: 0.5 }));
+        group.add(glass);
+        group.position.set(50, 0, 50);
+        builder.addObject(group);
+        const scene = new THREE_LIB.Scene();
+        const { meshes, kept, stats } = builder.build(scene);
+        assert.equal(stats.sourceMeshes, 3);
+        assert.deepEqual(meshes.map((mesh) => mesh.name).sort(), ["city:flat:-1,-1", "city:flat:-1,0", "city:flat:0,-1", "city:flat:0,0", "city:solid:0,0"], "the box is cut at x = 0 and z = 0");
+        assert.equal(kept.length, 1, "the transparent pane is not merged");
+        assert.equal(kept[0].parent, scene);
+        kept[0].updateMatrixWorld();
+        assert.ok(Math.abs(kept[0].matrixWorld.elements[12] - 50) < 1e-9, "a kept mesh keeps its world transform");
+        const solidMesh = meshes.find((mesh) => mesh.name.startsWith("city:solid"));
+        assert.equal(solidMesh.castShadow, true);
+        solidMesh.geometry.computeBoundingBox();
+        assert.ok(Math.abs(solidMesh.geometry.boundingBox.min.y - 1.5) < 1e-9 && Math.abs(solidMesh.geometry.boundingBox.min.x - 49.5) < 1e-9, "the group transform is baked");
+        assert.equal(solidMesh.geometry.attributes.aEmissive.array[0], 0.5);
+        const flatMesh = meshes.find((mesh) => mesh.name === "city:flat:-1,-1");
+        assert.deepEqual([...flatMesh.geometry.attributes.aSurface.array.slice(0, 2)].map((v) => Number(v.toFixed(5))), [0.3, 0.7]);
+        assert.equal(flatMesh.geometry.attributes.color.array[0], 1);
+        assert.equal(flatMesh.castShadow, false);
+    });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 4a: props as instanced parts, pickups per type, container stacks as oriented boxes (GPU-R10, GPU-R15,
+// PERF-R13, BUG-RESET1, DRIVE-7).
+
+const propsModule = await import("../src/world/props.js");
+const { circleObbPush, createObb, pushOutObbs } = await import("../src/world/collision.js");
+const { obstaclesNear, pushOutBuildings } = await import("../src/world.js");
+
+// The Phase 3 end state these tests compare against: the full-game menu orbit drew 560.4 meshes (headless, high,
+// docs/perf-baseline.md); the 117 props that are not container stacks had this hash of (x, z, radius, type,
+// destructible); 9 container stacks were circles in world.obstacles.
+const PHASE3_PROPS = Object.freeze({ menuDrawables: 560.4, propCount: 117, propHash: "5215d218", containerStacks: 9 });
+
+function propBatches(scene) {
+    return scene.getObjectByName("props").children;
+}
+
+/**
+ * Whether a car circle at a prop's centre hits that prop: it is in the grid there and not destroyed (the test
+ * obstacleAt and propContact make, without stopping at the first prop found).
+ */
+function collidesAt(world, obstacle) {
+    return obstaclesNear(world, obstacle.x, obstacle.z).some((entry) => entry === obstacle && !entry.destroyed);
+}
+
+describe("props (Phase 4a: world/props.js, GPU-R10, GPU-R15, BUG-RESET1)", () => {
+    it("every prop part is one InstancedMesh per chunk (or one for few instances): frozen, bounded, culled", () => {
+        const { scene, world } = buildWorldScene();
+        const batches = propBatches(scene);
+        assert.ok(batches.length > 0 && batches.length <= 48, `${batches.length} prop batches`);
+        for (const mesh of batches) {
+            assert.ok(mesh.isInstancedMesh, `${mesh.name} is instanced`);
+            assert.equal(mesh.matrixAutoUpdate, false);
+            assert.equal(mesh.frustumCulled, true);
+            assert.ok(mesh.boundingSphere && mesh.boundingSphere.radius > 0, `${mesh.name}: bounding sphere`);
+            const [, part, cell] = mesh.name.split(":");
+            if (cell !== "all") {
+                const [cx, cz] = cell.split(",").map(Number);
+                const sphere = mesh.boundingSphere;
+                assert.ok(sphere.radius < cityMeshModule.CHUNK_SIZE, `${mesh.name}: chunk sized`);
+                assert.equal(cityMeshModule.chunkIndex(sphere.center.x), cx, `${part}: centred in its chunk`);
+                assert.equal(cityMeshModule.chunkIndex(sphere.center.z), cz);
+            }
+        }
+        // Lamps: 50 poles and bulbs in 2 parts x 4 chunks, no pool meshes; nothing of a prop is a plain Mesh any more.
+        const instancesOf = (part) => batches.filter((mesh) => mesh.userData.propPart === part).reduce((sum, mesh) => sum + mesh.count, 0);
+        assert.equal(world.lamps.length, 50);
+        assert.equal(instancesOf("lampPole"), 50);
+        assert.equal(instancesOf("lampBulb"), 50);
+        assert.equal(batches.filter((mesh) => mesh.userData.propPart === "lampPole").length, 4, "one pole batch per chunk");
+        let plain = 0;
+        scene.traverse((object) => { if (object.isMesh && !object.isInstancedMesh && !object.parent?.name?.startsWith("city")) plain += 1; });
+        assert.ok(plain <= 6, `${plain} single meshes outside the city mesh and the props (scanner rings and cores)`);
+        // Every destructible prop owns its instances; every handle points into a batch.
+        for (const obstacle of world.obstacles.filter((entry) => entry.destructible)) {
+            assert.ok(obstacle.instances?.length > 0, `${obstacle.type} has instances`);
+            for (const handle of obstacle.instances) assert.ok(batches.includes(handle.mesh) && handle.index >= 0 && handle.index < handle.mesh.count);
+        }
+        // Shared resources (GPU-R15): disposing one prop's resources cannot hit the others.
+        for (const mesh of batches) assert.ok(mesh.material.userData.shared && mesh.geometry.userData.shared, `${mesh.name}: shared`);
+    });
+
+    it("thin parts are small casters: they cast on high, not on low or mobile (GPU-R10)", () => {
+        const { scene } = buildWorldScene();
+        const batches = propBatches(scene);
+        const small = batches.filter((mesh) => mesh.userData.smallCaster);
+        const parts = new Set(small.map((mesh) => mesh.userData.propPart));
+        for (const part of ["lampPole", "signPost", "fencePost", "fenceRail", "beaconCone", "antenna", "bollard", "bench", "trunk"]) assert.ok(parts.has(part), `${part} is a small caster`);
+        renderModule.applyTierToScene(scene, quality.QUALITY_LEVELS.low);
+        assert.ok(small.every((mesh) => !mesh.castShadow), "low: no small casters");
+        renderModule.applyTierToScene(scene, quality.QUALITY_LEVELS.mobile);
+        assert.ok(small.every((mesh) => !mesh.castShadow), "mobile: no small casters");
+        renderModule.applyTierToScene(scene, quality.QUALITY_LEVELS.high);
+        assert.ok(small.every((mesh) => mesh.castShadow), "high: small casters cast");
+        const large = batches.filter((mesh) => mesh.userData.propCaster);
+        const largeParts = new Set(large.map((mesh) => mesh.userData.propPart));
+        for (const part of ["dumpster", "crate", "crownSphere", "crownCone"]) assert.ok(largeParts.has(part), `${part} is a prop caster`);
+        assert.ok(large.every((mesh) => mesh.castShadow), "high: large props (crowns, crates, dumpsters) cast");
+        // The budget's low-tier casters are the city chunks and the player: no prop batch casts on low or mobile.
+        for (const tier of ["low", "mobile"]) {
+            renderModule.applyTierToScene(scene, quality.QUALITY_LEVELS[tier]);
+            assert.ok(batches.every((mesh) => !mesh.castShadow), `${tier}: no prop batch casts`);
+        }
+    });
+
+    it("builder: hide scales an instance to 0 around its position, show and restoreAll bring the matrix back", () => {
+        const builder = propsModule.createPropBuilder({ chunkMin: 2 });
+        builder.definePart("box", { geometry: new THREE_LIB.BoxGeometry(1, 1, 1), material: new THREE_LIB.MeshBasicMaterial() });
+        const frame = propsModule.propFrame(10, -10, Math.PI / 2);
+        const a = builder.add("box", propsModule.partMatrix(frame, { x: 1, y: 0.5 }));
+        const b = builder.add("box", propsModule.partMatrix(null, { x: -10, y: 0.5, z: 10 }));
+        const scene = new THREE_LIB.Scene();
+        const built = builder.build(scene);
+        assert.equal(built.batches.length, 2, "two chunks");
+        const e = a.mesh.instanceMatrix.array;
+        const o = a.index * 16;
+        // rotation.y = 90 deg turns local +x onto world -z.
+        assert.ok(Math.abs(e[o + 12] - 10) < 1e-6 && Math.abs(e[o + 14] + 11) < 1e-6, "the frame turns and moves the part");
+        const before = Array.from(e.slice(o, o + 16));
+        built.hide([a]);
+        assert.ok(built.isHidden(a) && !built.isHidden(b));
+        assert.deepEqual(Array.from(e.slice(o + 12, o + 16)), before.slice(12), "the position stays");
+        built.show([a]);
+        assert.deepEqual(Array.from(e.slice(o, o + 16)), before);
+        built.hide([a, b]);
+        built.restoreAll();
+        assert.ok(!built.isHidden(a) && !built.isHidden(b));
+    });
+
+    it("destroyed props stand again after reset() and collide again (BUG-RESET1); the lamp pool goes and comes back", () =>
+        withGame((game) => {
+            const { world } = game;
+            const { splats } = game.runtime;
+            // Lamp pools within reach of the drawn player (police glow removed, so the add layer holds only pools).
+            const poolsInReach = () => {
+                const pose = game.state.renderPose;
+                return world.lamps.filter((entry) => !entry.destroyed && Math.hypot(entry.x - pose.x, entry.z - pose.z) <= LAMP_POOL.radius).length;
+            };
+            const first = breakLamp(game);
+            const lamp = first.lamp;
+            assert.equal(lamp.destroyed, true);
+            assert.ok(world.obstacles.includes(lamp), "the lamp keeps its slot in world.obstacles and the grid");
+            assert.ok(lamp.instances.every((handle) => world.props.isHidden(handle)), "pole and bulb scaled to 0");
+            assert.ok(!collidesAt(world, lamp), "a destroyed prop does not collide");
+            game.runtime.entities.police.length = 0;
+            game.step(1, idle());
+            const pose = game.state.renderPose;
+            assert.ok(Math.hypot(lamp.x - pose.x, lamp.z - pose.z) < LAMP_POOL.radius, "the broken lamp is within reach");
+            assert.equal(splats.count("add"), poolsInReach(), "every standing lamp in reach has its pool, the broken one not");
+            // More destroyed props of every kind (the same path destroyObstacle takes).
+            const others = world.obstacles.filter((entry) => entry.destructible && !entry.destroyed);
+            for (const obstacle of others.filter((_, index) => index % 3 === 0)) {
+                obstacle.destroyed = true;
+                world.hideObstacle(obstacle);
+            }
+            const destroyed = world.obstacles.filter((entry) => entry.destroyed);
+            assert.ok(destroyed.length > 10 && new Set(destroyed.map((entry) => entry.type)).size >= 4, `${destroyed.length} destroyed props`);
+
+            game.runtime.reset();
+            assert.equal(world.obstacles.filter((entry) => entry.destroyed).length, 0, "nothing stays destroyed");
+            for (const obstacle of destroyed) {
+                assert.ok(obstacle.instances.every((handle) => !world.props.isHidden(handle)), `${obstacle.type} visible again`);
+                assert.ok(collidesAt(world, obstacle), `${obstacle.type} at (${obstacle.x.toFixed(1)}, ${obstacle.z.toFixed(1)}) collides again`);
+            }
+            for (const mesh of world.props.batches) assert.ok(mesh.instanceMatrix.array.every((value, i) => value === mesh.userData.baseMatrices[i]), `${mesh.name}: original matrices`);
+            game.runtime.placePlayer(lamp.x + 3, lamp.z + 3, 0);
+            game.runtime.entities.police.length = 0;
+            game.step(1, idle());
+            assert.equal(splats.count("add"), poolsInReach(), "every lamp pool is back");
+            assert.ok(world.lamps.every((entry) => !entry.destroyed));
+            const second = breakLamp(game);
+            assert.ok(second.lamp === lamp, "the same lamp stands and breaks again");
+        }));
+
+    it("graffiti tags draw through one InstancedMesh per district; collecting scales the instance to 0 (GPU-R1)", () =>
+        withGame((game) => {
+            const tags = game.world.tags;
+            const batches = [];
+            game.scene.traverse((object) => { if (object.isMesh && object.name.startsWith("tags:")) batches.push(object); });
+            assert.equal(batches.length, DISTRICTS.length, "one batch per district");
+            assert.ok(batches.every((mesh) => mesh.isInstancedMesh && mesh.frustumCulled && mesh.boundingSphere), "instanced and culled per district");
+            assert.equal(batches.reduce((sum, mesh) => sum + mesh.count, 0), tags.length);
+            assert.ok(tags.every((tag) => !tag.mesh && batches.includes(tag.handle.mesh)), "a tag is a handle, not a mesh");
+            const scaleOf = (tag) => {
+                const matrix = new THREE_LIB.Matrix4();
+                tag.handle.mesh.getMatrixAt(tag.handle.index, matrix);
+                return { scale: Math.hypot(matrix.elements[0], matrix.elements[1], matrix.elements[2]), x: matrix.elements[12], y: matrix.elements[13], z: matrix.elements[14] };
+            };
+            const tag = tags.find((entry) => !entry.collected && !entry.roof) ?? tags.find((entry) => !entry.collected);
+            const before = scaleOf(tag);
+            assert.ok(Math.abs(before.scale - 1) < 1e-6 && Math.abs(before.x - tag.x) < 1e-4 && Math.abs(before.z - tag.z) < 1e-4, "the instance stands at the tag");
+            game.runtime.placePlayer(tag.x, tag.z, 0);
+            game.step(1, idle());
+            assert.ok(tag.collected, "driven over: collected");
+            assert.equal(scaleOf(tag).scale, 0, "collected: scaled to 0");
+            const roof = tags.find((entry) => entry.roof && !entry.collected);
+            if (roof) {
+                const y0 = scaleOf(roof).y;
+                game.clock.advance(400);
+                game.step(1, idle());
+                assert.ok(Math.abs(scaleOf(roof).y - y0) > 1e-4 && Math.abs(scaleOf(roof).y - roof.y) <= 0.12 + 1e-6, "a roof tag bobs through its instance");
+            }
+            game.runtime.resetProfile?.();
+            if (game.runtime.resetProfile) {
+                assert.ok(tags.every((entry) => !entry.collected), "profile reset: every tag is back");
+                assert.ok(Math.abs(scaleOf(tag).scale - 1) < 1e-6, "and drawn again");
+            }
+        }));
+
+    it("pickups draw through one InstancedMesh per type; spawning and collecting add no objects (GPU-R15, PERF-R13)", () =>
+        withGame((game) => {
+            const { pickups } = game.runtime.entities;
+            game.step(1);
+            const types = Object.keys(PICKUP_TYPES);
+            const batchOf = (type) => {
+                const found = [];
+                game.scene.traverse((object) => { if (object.isMesh && object.material?.name === `pickup:${type}`) found.push(object); });
+                return found;
+            };
+            for (const type of types) {
+                const found = batchOf(type);
+                assert.equal(found.length, 1, `${type}: one drawable`);
+                assert.ok(found[0].isInstancedMesh);
+                assert.equal(found[0].count, pickups.filter((pickup) => pickup.type === type).length, `${type}: one instance per pickup`);
+                assert.equal(found[0].visible, found[0].count > 0, "an empty type is not drawn");
+            }
+            assert.ok(pickups.length >= 10, `${pickups.length} pickups`);
+            assert.ok(pickups.every((pickup) => !pickup.mesh), "a pickup is data only");
+            // The instance sits where the pickup is.
+            const sample = pickups[0];
+            const mesh = batchOf(sample.type)[0];
+            const index = pickups.filter((pickup) => pickup.type === sample.type).indexOf(sample);
+            const matrix = new THREE_LIB.Matrix4();
+            mesh.getMatrixAt(index, matrix);
+            // Float32 instance matrix: a few ulps at 50 m.
+            assert.ok(Math.abs(matrix.elements[12] - sample.x) < 1e-4 && Math.abs(matrix.elements[14] - sample.z) < 1e-4 && Math.abs(matrix.elements[13] - sample.y) < 1e-4);
+            // Collect one: the instance count drops; no mesh of its own ever draws a pickup.
+            const countBefore = mesh.count;
+            game.runtime.placePlayer(sample.x, sample.z, 0);
+            game.step(1, idle());
+            assert.ok(!pickups.includes(sample), "collected");
+            assert.equal(mesh.count, pickups.filter((pickup) => pickup.type === sample.type).length);
+            assert.ok(mesh.count < countBefore || pickups.filter((pickup) => pickup.type === sample.type).length === countBefore, "one instance less (unless one respawned)");
+            // Spawn through the game's own respawn path: drop six pickups, step until four have come back.
+            const pickupObjects = () => {
+                let found = 0;
+                game.scene.traverse((object) => { if (object.isMesh && (object.geometry === mesh.geometry || object.material?.name?.startsWith("pickup:"))) found += 1; });
+                return found;
+            };
+            const objectsBefore = pickupObjects();
+            assert.equal(objectsBefore, types.length, "the pickup geometry is drawn by the type batches only");
+            pickups.splice(0, 6);
+            const target = pickups.length + 4;
+            let waited = 0;
+            while (pickups.length < target && waited < 3000) {
+                game.step(1, idle());
+                waited += 1;
+            }
+            assert.ok(pickups.length >= target, `the respawn path spawned pickups (${pickups.length}/${target} after ${waited} steps)`);
+            assert.equal(pickupObjects(), objectsBefore, "spawning added no meshes");
+            for (const type of types) {
+                assert.equal(batchOf(type)[0].count, pickups.filter((pickup) => pickup.type === type).length, `${type}: the batch follows the spawns`);
+            }
+            // Tier: the batches are small casters.
+            assert.ok(types.every((type) => batchOf(type)[0].userData.smallCaster));
+        }));
+
+    it("the full-game menu orbit draws at least 60 % fewer meshes than Phase 3 (headless, high)", async () => {
+        const { BENCH_SCENE_SETUP, placeMenuCamera } = await import("../src/core/bench.js");
+        await withGame((game) => {
+            const { post } = stubPipeline(game);
+            post.setQuality("high");
+            game.post.setQuality("high");
+            game.runtime.reset({ showMenu: true });
+            game.runtime.simulate(1, idle());
+            const counts = BENCH_SCENE_SETUP.menu.poses.map((pose) => {
+                placeMenuCamera(game.camera, pose.orbit);
+                return renderModule.countDrawables(game.scene, game.camera);
+            });
+            const mean = counts.reduce((sum, value) => sum + value, 0) / counts.length;
+            console.log(`full-game menu drawables (high): mean ${mean} (Phase 3: ${PHASE3_PROPS.menuDrawables}) ${JSON.stringify(counts)}`);
+            assert.ok(mean <= PHASE3_PROPS.menuDrawables * 0.4, `menu draws ${mean}: at least 60 % under Phase 3`);
+        }, { tier: "high" });
+        setNpcShadowsEnabled(true);
+        setHeadlightSpotEnabled(true);
+    });
+});
+
+/** Distance from (x, z) to the footprint of a three.js box (2hw x 2hd) turned by rotation.y = yaw at (cx, cz). */
+function distanceToVisibleBox(x, z, { x: cx, z: cz, hw, hd, yaw }) {
+    const mesh = new THREE_LIB.Mesh(new THREE_LIB.BoxGeometry(hw * 2, 1, hd * 2));
+    mesh.position.set(cx, 0.5, cz);
+    mesh.rotation.y = yaw;
+    mesh.updateMatrixWorld(true);
+    const local = new THREE_LIB.Vector3(x, 0.5, z).applyMatrix4(mesh.matrixWorld.clone().invert());
+    const dx = Math.max(0, Math.abs(local.x) - hw);
+    const dz = Math.max(0, Math.abs(local.z) - hd);
+    return Math.hypot(dx, dz);
+}
+
+describe("container stacks as oriented boxes (Phase 4a: DRIVE-7)", () => {
+    const YAWS = [0, 0.18, -0.4, Math.PI / 4, 1.2, Math.PI / 2, 2.6];
+
+    it("circle vs a rotated box: the push-out leaves < 0.05 m overlap and stops at the visible edge, long side and ends", () => {
+        const r = 1.1;
+        for (const yaw of YAWS) {
+            const obb = createObb({ x: 6, z: -4, hw: 2.38, hd: 1.27, yaw });
+            const world = { grid: null, buildings: [], obstacles: [], obbs: [obb] };
+            // Approach from 16 directions in the box's frame.
+            for (let k = 0; k < 16; k += 1) {
+                const angle = (k / 16) * Math.PI * 2;
+                const lx = Math.cos(angle);
+                const lz = Math.sin(angle);
+                // A point on the box edge in that direction (local), turned into the world like rotation.y does...
+                const scale = 1 / Math.max(Math.abs(lx) / obb.hw, Math.abs(lz) / obb.hd);
+                const edgeX = obb.x + lx * scale * obb.cos + lz * scale * obb.sin;
+                const edgeZ = obb.z - lx * scale * obb.sin + lz * scale * obb.cos;
+                // ...and the circle centre r - 0.4 m out from it: the circle overlaps the box.
+                const outX = lx * obb.cos + lz * obb.sin;
+                const outZ = -lx * obb.sin + lz * obb.cos;
+                const pos = { x: edgeX + outX * (r - 0.4), z: edgeZ + outZ * (r - 0.4) };
+                const contact = pushOutBoxes(world, pos, r, createContact());
+                assert.ok(contact.hit, `yaw ${yaw}, dir ${k}: hit`);
+                const gap = distanceToVisibleBox(pos.x, pos.z, obb);
+                assert.ok(gap > r - 0.05, `yaw ${yaw}, dir ${k}: overlap ${(r - gap).toFixed(3)} m`);
+                assert.ok(gap < r + 0.05, `yaw ${yaw}, dir ${k}: blocks ${(gap - r).toFixed(3)} m outside the visible edge`);
+                assert.ok(Math.abs(Math.hypot(contact.nx, contact.nz) - 1) < 1e-9, "unit normal");
+            }
+            // A centre buried in the box leaves through the nearest (long) face.
+            const buried = { x: obb.x + 0.3 * obb.sin, z: obb.z + 0.3 * obb.cos };
+            const contact = pushOutBoxes(world, buried, r, createContact());
+            assert.ok(contact.hit && contact.inside);
+            assert.ok(distanceToVisibleBox(buried.x, buried.z, obb) > r - 0.05, `yaw ${yaw}: buried centre pushed out`);
+        }
+    });
+
+    it("the long side blocks no further than its visible edge: a car beside a rotated stack drives past", () => {
+        const obb = createObb({ x: 0, z: 0, hw: 2.38, hd: 0.59, yaw: 0.26 });
+        const world = { grid: null, buildings: [], obstacles: [], obbs: [obb] };
+        const r = 1.1;
+        // Outward along the long side's normal (local +z), 0.04 m clear of touching: no contact.
+        const nx = obb.sin;
+        const nz = obb.cos;
+        for (const along of [-2, -1, 0, 1, 2]) {
+            const pos = { x: obb.x + obb.cos * along + nx * (obb.hd + r + 0.04), z: obb.z - obb.sin * along + nz * (obb.hd + r + 0.04) };
+            assert.equal(pushOutBoxes(world, pos, r, createContact()).hit, false, `along ${along}: no invisible wall`);
+            const closer = { x: pos.x - nx * 0.08, z: pos.z - nz * 0.08 };
+            assert.equal(pushOutBoxes(world, closer, r, createContact()).hit, true, `along ${along}: touching the edge is a contact`);
+        }
+        // The old circle (radius max(hw, hd) = 2.38) blocked 1.8 m in front of this side.
+        assert.ok(2.38 - obb.hd > 1.7);
+    });
+
+    it("traffic, police and racers slide off the boxes too (pushOutBuildings); circleObbPush rotates back into world space", () => {
+        const obb = createObb({ x: 10, z: 10, hw: 1.15, hd: 1.27, yaw: -0.12 });
+        const world = { grid: null, buildings: [], obstacles: [], obbs: [obb] };
+        const pos = { x: 10.4, z: 10.2 };
+        assert.equal(pushOutBuildings(world, pos, 2.1), true);
+        assert.ok(distanceToVisibleBox(pos.x, pos.z, obb) > 2.1 - 1e-6, "an NPC circle ends outside");
+        const again = { ...pos };
+        assert.equal(pushOutObbs(world, again, 2.1), false, "resting contact is no new hit");
+        const out = { x: 0, z: 0, depth: 0, inside: false };
+        assert.equal(circleObbPush(obb, { x: 30, z: 30 }, 1, 0, out), false);
+        assert.equal(circleObbPush(obb, { x: 10.5, z: 10 }, 1, 0, out), true, "a centre inside pushes out");
+        assert.equal(out.inside, true);
+    });
+
+    it("the world: stacks leave world.obstacles for world.obbs, at the stacks' visible footprint; props collide as before", () => {
+        const { scene, world } = buildWorldScene();
+        assert.equal(world.buildings.length, PHASE3_WORLD.buildings, "world.buildings = the building count");
+        assert.equal(world.obbs.length, PHASE3_PROPS.containerStacks, "world.obbs = the container stacks");
+        assert.ok(world.obbs.every((obb) => obb.type === "containerStack" || obb.type === "dockContainer"));
+        assert.ok(world.obbs.some((obb) => obb.yaw !== 0), "the dock stacks stand askew");
+        assert.ok(world.obstacles.every((entry) => entry.type !== "containerStack" && entry.type !== "dockContainer"), "no container circle left");
+        assert.ok(world.grid.obbs instanceof Map, "the boxes are in the grid");
+        // Props: same positions, radii, types and destructibility as in Phase 3.
+        const round = (value) => Number(value.toFixed(4));
+        const props = world.obstacles.map((o) => [round(o.x), round(o.z), round(o.radius), o.type, Boolean(o.destructible)]);
+        assert.equal(world.obstacles.length, PHASE3_PROPS.propCount);
+        assert.equal(fnv1a(JSON.stringify(props)), PHASE3_PROPS.propHash, "prop collision data unchanged");
+        // Each box matches the merged containers: the corners of its footprint are vertices of the solid bucket.
+        const solid = cityMeshes(scene).filter((mesh) => mesh.userData.cityBucket.key === "solid");
+        const corner = new THREE_LIB.Vector3();
+        for (const obb of world.obbs) {
+            for (const [sx, sz] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+                const lx = sx * obb.hw;
+                const lz = sz * obb.hd;
+                corner.set(obb.x + lx * obb.cos + lz * obb.sin, 0.01, obb.z - lx * obb.sin + lz * obb.cos);
+                const found = solid.some((mesh) => {
+                    const position = mesh.geometry.attributes.position;
+                    for (let i = 0; i < position.count; i += 1) {
+                        if (Math.abs(position.getX(i) - corner.x) < 1e-3 && Math.abs(position.getY(i) - corner.y) < 1e-3 && Math.abs(position.getZ(i) - corner.z) < 1e-3) return true;
+                    }
+                    return false;
+                });
+                assert.ok(found, `${obb.type} at (${obb.x.toFixed(1)}, ${obb.z.toFixed(1)}): corner ${sx},${sz} is a container corner`);
+            }
+        }
+        // A car pushed against a real dock stack ends at its edge.
+        const dock = world.obbs.find((obb) => obb.yaw !== 0);
+        const pos = { x: dock.x + dock.sin * 0.5, z: dock.z + dock.cos * 0.5 };
+        pushOutBoxes(world, pos, 1.1, createContact());
+        const gap = distanceToVisibleBox(pos.x, pos.z, dock);
+        assert.ok(Math.abs(gap - 1.1) < 0.05, `dock stack: ${gap.toFixed(3)} m from the visible edge`);
     });
 });

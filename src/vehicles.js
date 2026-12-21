@@ -4,6 +4,7 @@ import { FINISHES, lookKey } from "./data/looks.js";
 import { archetypeFor, archetypeId, sideContour, wheelLayout } from "./data/vehicles.js";
 import { LIGHT_STYLES, PARTS, RIM_STYLES, TIRE_STYLES, box, partContext } from "./vehicleParts.js";
 import { markReflective, setFadeOpacity } from "./render/materials.js";
+import { mulberry32, withRandomSource } from "./core/rng.js";
 
 // Car builder. Two kinds of cars share the cached geometry:
 // - the player car (options.player or options.headlightSpot): per-car paint (looks, liveries), details and
@@ -903,6 +904,11 @@ function setVisible(objects, visible) {
     for (let i = 0; i < objects.length; i += 1) objects[i].visible = visible;
 }
 
+// Which representation a car builds, and when, depends on the tier (npcLodDist) and the camera; three draws a
+// uuid per built object from Math.random. The builds therefore run on their own stream, so the game's seeded
+// stream (and with it every ?bench scenario) is the same on every tier.
+const lodBuildRandom = mulberry32(0x10d5eed);
+
 /**
  * Switches an NPC between full detail and the 2-draw LOD (GPU-R9/PERF-1). The missing representation is built
  * on first use from cached geometry. The player car always stays full. Returns true when the level changed.
@@ -912,11 +918,11 @@ export function setCarLod(car, level) {
     if (!parts || parts.lod === level) return false;
     if (level === "low" && parts.player) return false;
     if (level === "low") {
-        if (!parts.low) buildLow(car);
+        if (!parts.low) withRandomSource(lodBuildRandom, () => buildLow(car));
         parts.low.visible = true;
         setVisible(parts.fullObjects, false);
     } else {
-        if (!parts.fullObjects) buildFull(car);
+        if (!parts.fullObjects) withRandomSource(lodBuildRandom, () => buildFull(car));
         setVisible(parts.fullObjects, true);
         if (parts.low) parts.low.visible = false;
     }
@@ -929,8 +935,9 @@ function revealParts(parts) {
     parts.revealed = true;
     if (parts.beacons) for (const mesh of parts.beacons) mesh.visible = true;
     if (parts.lowLights) {
+        // Only a car that has its LOD built (tier and distance dependent) builds this geometry: own stream too.
         const archetype = archetypeFor(parts.model);
-        parts.lowLights.geometry = lodLightGeometry(parts.model, archetype, parts.lowColors, parts.lowBeacons, true);
+        parts.lowLights.geometry = withRandomSource(lodBuildRandom, () => lodLightGeometry(parts.model, archetype, parts.lowColors, parts.lowBeacons, true));
     }
 }
 

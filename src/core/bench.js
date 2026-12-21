@@ -1,6 +1,6 @@
 import { createFakeInput, weaveInput } from "./fakeInput.js";
 import { mean, percentile, profiler } from "./profiler.js";
-import { installSeededRandom } from "./rng.js";
+import { installSeededRandom, mulberry32, withRandomSource } from "./rng.js";
 
 /**
  * In-browser benchmark (?bench=<menu|core|docks>&mode=<poses|flight>).
@@ -93,6 +93,10 @@ export function runPoseBench(context, { scene: sceneName, seed }) {
     const setup = BENCH_SCENE_SETUP[sceneName];
     const input = createFakeInput({ throttle: !setup.menu });
     const started = performance.now();
+    // The pipeline builds GPU resources lazily on its first frames (shadow map, targets: three uuids from
+    // Math.random), and which ones depends on the tier: rendering draws from its own stream, so the seeded
+    // scenario is the same on every tier.
+    const renderRandom = mulberry32((seed ?? 0) ^ 0x5eed);
     const poses = withFakeClock((tick) => {
         prepareScene(context, setup, seed);
         if (!setup.menu) {
@@ -118,7 +122,7 @@ export function runPoseBench(context, { scene: sceneName, seed }) {
                     runtime.simulate(1, input);
                 }
             }
-            post.render(1 / 60, setup.menu ? null : state.player);
+            withRandomSource(renderRandom, () => post.render(1 / 60, setup.menu ? null : state.player));
             // Headless estimate of the main-pass draws (render.js countDrawables), the Phase 4a baseline.
             const drawables = context.countDrawables?.() ?? null;
             return { index, ...pose, screen: state.screen, ...readFrame(renderer, post), drawables, entities: runtime.entityCounts() };

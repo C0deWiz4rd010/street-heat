@@ -2,8 +2,27 @@ import * as THREE from "three";
 import { DISTRICTS, REPUTATION_GAINS, TAGS_PER_DISTRICT } from "../config.js";
 import { generateTags } from "../progression.js";
 import { distanceSq } from "../util/math.js";
+import { skipRandom, withPrivateRandom } from "../core/rng.js";
 
-/** Graffiti tags: 10 per district, picked up by driving close. Collected ids live in state.tags (saved). */
+// Until Phase 4a every tag was its own mesh (40 meshes, 4 materials, 1 geometry: 45 three.js uuids of 4
+// Math.random draws each). The batches are built on a private stream and the game stream skips those draws,
+// so a seeded run keeps its scenario (like PICKUP_LEGACY_DRAWS in systems.js).
+const TAG_LEGACY_DRAWS = 180;
+const TAG_MESH_SEED = 0x7a65;
+const TAG_SIZE = Object.freeze({ width: 2.4, depth: 1.5 });
+
+// Scratch for the instance matrices. No Object3D: it would draw a uuid from Math.random at import time.
+const tagMatrix = new THREE.Matrix4();
+const tagPosition = new THREE.Vector3();
+const tagQuaternion = new THREE.Quaternion();
+const tagScale = new THREE.Vector3();
+const UP = new THREE.Vector3(0, 1, 0);
+
+/**
+ * Graffiti tags: 10 per district, picked up by driving close. Collected ids live in state.tags (saved).
+ * Drawn as one InstancedMesh per district (GPU-R1: 4 draws instead of 40 meshes); a tag record keeps a handle
+ * {mesh, index}. A collected tag scales its instance to 0, the roof bob writes the instance's y.
+ */
 export function createTagSystem({ state, scene, world, getDistrictAt, addCash, addReputation, addScore, refreshProgress, setStatus, spawnParticle, spawnPopup }) {
     // ---- Graffiti tags: 10 per district, picked up by driving close. -------------------------------
     const tagDefs = generateTags({
@@ -12,23 +31,32 @@ export function createTagSystem({ state, scene, world, getDistrictAt, addCash, a
         districtIdOf: (x, z) => getDistrictAt(x, z).id,
         perDistrict: TAGS_PER_DISTRICT,
     });
-    const tagGeometry = new THREE.PlaneGeometry(2.4, 1.5).rotateX(-Math.PI / 2);
-    const tagMaterials = Object.fromEntries(DISTRICTS.map((district) => [
-        district.id,
-        new THREE.MeshBasicMaterial({ color: new THREE.Color(district.color).multiplyScalar(2.2), side: THREE.DoubleSide, transparent: true, opacity: 0.9 }),
-    ]));
+    const { batches, materials: tagMaterialList } = withPrivateRandom(TAG_MESH_SEED, () => createTagBatches(scene, tagDefs));
+    skipRandom(TAG_LEGACY_DRAWS);
     const tags = tagDefs.map((def, index) => {
-        const mesh = new THREE.Mesh(tagGeometry, tagMaterials[def.districtId]);
-        mesh.position.set(def.x, def.y, def.z);
-        mesh.rotation.y = (index * 1.7) % Math.PI;
-        scene.add(mesh);
-        return { ...def, mesh, collected: state.tags.includes(def.id) };
+        const batch = batches[def.districtId];
+        const handle = { mesh: batch.mesh, index: batch.next };
+        batch.next += 1;
+        const tag = { ...def, ry: (index * 1.7) % Math.PI, handle, collected: state.tags.includes(def.id) };
+        writeTag(tag, def.y, !tag.collected);
+        return tag;
     });
-    for (const tag of tags) tag.mesh.visible = !tag.collected;
+    for (const district of Object.keys(batches)) finishBatch(batches[district].mesh);
     world.tags = tags;
 
-    // Listed once: Object.values per step allocated a fresh array (PERF-2).
-    const tagMaterialList = Object.values(tagMaterials);
+    /** Shows or hides a tag's instance (a collected tag is scaled to 0). */
+    function setTagVisible(tag, visible) {
+        writeTag(tag, tag.y, visible);
+        tag.handle.mesh.instanceMatrix.needsUpdate = true;
+    }
+
+    /** Every tag uncollected and visible again (profile reset). */
+    function resetTags() {
+        for (let i = 0; i < tags.length; i += 1) {
+            tags[i].collected = false;
+            setTagVisible(tags[i], true);
+        }
+    }
 
     function update(dt) {
         const now = performance.now();
@@ -38,10 +66,14 @@ export function createTagSystem({ state, scene, world, getDistrictAt, addCash, a
         for (let i = 0; i < tags.length; i += 1) {
             const tag = tags[i];
             if (tag.collected) continue;
-            tag.mesh.position.y = tag.y + (tag.roof ? Math.sin(now / 500 + tag.x) * 0.12 : 0);
+            if (tag.roof) {
+                // Only the instance's y changes: one float in the batch, no matrix rebuild.
+                tag.handle.mesh.instanceMatrix.array[tag.handle.index * 16 + 13] = tag.y + Math.sin(now / 500 + tag.x) * 0.12;
+                tag.handle.mesh.instanceMatrix.needsUpdate = true;
+            }
             if (distanceSq(state.player.x, state.player.z, tag.x, tag.z) > 4.2 * 4.2) continue;
             tag.collected = true;
-            tag.mesh.visible = false;
+            setTagVisible(tag, false);
             state.tags.push(tag.id);
             state.stats.tagsRun += 1;
             const district = DISTRICTS.find((entry) => entry.id === tag.districtId);
@@ -61,5 +93,43 @@ export function createTagSystem({ state, scene, world, getDistrictAt, addCash, a
         }
     }
 
-    return { tags, update };
+    return { tags, update, setTagVisible, resetTags, batches: Object.values(batches).map((batch) => batch.mesh) };
+}
+
+/** One InstancedMesh per district (shared plane geometry, the district's material), sized to its tags. */
+function createTagBatches(scene, tagDefs) {
+    const geometry = new THREE.PlaneGeometry(TAG_SIZE.width, TAG_SIZE.depth).rotateX(-Math.PI / 2);
+    const batches = {};
+    const materials = [];
+    for (const district of DISTRICTS) {
+        const count = tagDefs.filter((def) => def.districtId === district.id).length;
+        if (count === 0) continue;
+        const material = new THREE.MeshBasicMaterial({ color: new THREE.Color(district.color).multiplyScalar(2.2), side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
+        material.name = `tags:${district.id}`;
+        const mesh = new THREE.InstancedMesh(geometry, material, count);
+        mesh.name = `tags:${district.id}`;
+        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        mesh.matrixAutoUpdate = false;
+        mesh.updateMatrix();
+        scene.add(mesh);
+        batches[district.id] = { mesh, next: 0 };
+        materials.push(material);
+    }
+    return { batches, materials };
+}
+
+/** Writes a tag's instance: at (x, y, z) turned by its yaw, or scaled to 0 when hidden. */
+function writeTag(tag, y, visible) {
+    tagQuaternion.setFromAxisAngle(UP, tag.ry);
+    tagScale.setScalar(visible ? 1 : 0);
+    tagMatrix.compose(tagPosition.set(tag.x, y, tag.z), tagQuaternion, tagScale);
+    tag.handle.mesh.setMatrixAt(tag.handle.index, tagMatrix);
+}
+
+/** Culling per district batch: the sphere covers every tag (a roof tag bobs 0.12 m, well inside it). */
+function finishBatch(mesh) {
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.computeBoundingSphere();
+    mesh.boundingSphere.radius += 0.5;
+    mesh.frustumCulled = true;
 }

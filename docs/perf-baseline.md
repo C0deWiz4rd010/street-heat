@@ -183,3 +183,108 @@ Phase 4a vergleicht headless mit headless.
 | 2026-12-21 | Phase 3 nach Review (Index-Schleifen, feste Cop-Zahl, 9-Draw-Spieler) | ≈ 65 000 | ≈ 125 000 | 0 |
 
 Die Fahrt-Zahl ist nur bedingt mit den Zeilen davor vergleichbar: Die Route der Fahrt hängt vom Zufallsstrom ab, und der verschiebt sich mit jedem three-Objekt, das beim Bau entsteht (UUIDs aus `Math.random`).
+
+## Phase 4a (Welt-Performance auf der bestehenden Karte)
+
+- **Gemessen:** 2026-12-21, Browser-Pane (Software-Rendering), Arbeitsstand Phase 4a nach Review (noch nicht committet, Basis `7a6ed72`), Seed 1337, je ein frischer Seitenaufruf.
+- **Aufruf:** `/?bench=<menu|core|docks>&mode=poses&tier=<high|low|mobile>&dynres=0&audiotest`.
+- **Was sich geändert hat:** Höhenleiter (`src/world/heights.js`), statische Welt in 80-m-Chunks gemergt (`src/world/cityMesh.js`, 300 Quell-Meshes → 25 Chunk-Meshes), Props als InstancedMesh pro Teil und Chunk (`src/world/props.js`: Laternenmast und -birne, Kiosk, Schild, Müllcontainer, Kisten, Zaun, Baken, Bäume, Poller, Bänke, Antennen, Beacons, Pfützen), Lamp-Pools als Splats (ein Typ pro Lampenfarbe, im additiven Splat-Draw), Pickups als ein InstancedMesh pro Typ, Graffiti-Tags als ein InstancedMesh pro Bezirk (4 statt 40 Meshes; ein eingesammelter Tag wird auf 0 skaliert), Container-Stapel als OBB in `world.obbs`.
+- **Nach dem Review:** Hafen nur noch westlich und nördlich der Kaikante (x oder z < −63) Wasser, innen eine graue Kaifläche auf `OVERLAYS.harborQuay` (die Laternen stehen an Land); Parksee als Overlay auf dem Block (`OVERLAYS.parkLake`, 0,105 m) im freien Außenviertel des Parkblocks (44,5 / −44,5). Bäume, Bänke und alle Props stehen auf `surfaceHeightAt` (Gehweg 0,16 m). Schatten: kleine Caster (Masten, Pfosten, Zäune, Baken, Antennen, Poller, Bänke, Stämme, Pickups) und die übrigen Prop-Caster (Container, Kisten, Baumkronen; `propCasters`) werfen nur auf High. Low nutzt für die Welt einen eigenen `MeshStandardMaterial`-Zwilling pro Bucket ohne Bump- und Env-Map und ohne Vertex-Oberflächen (`toReducedStandard`). Ohne Shadow-Map behalten die stehenden Autos auch im Menü und auf dem Game-over-Bild ihre Blob-Schatten.
+- **Zufallsstrom:** Welt-Bau, Pickup- und Tag-Meshes laufen auf eigenen Generatoren; der Spielstrom überspringt die Phase-3-Ziehungen (`LEGACY_WORLD_DRAWS`, `PICKUP_LEGACY_DRAWS`, `TAG_LEGACY_DRAWS`). Seit dem Review ziehen auch die tierabhängigen Teile aus eigenen Strömen: NPC-LOD-Bauten und die Reveal-Lichter (`vehicles.js`, `lodBuildRandom`), alle Partikel (`effects.random`, auch die Regen-Spritzer) und das Rendern der Bench-Frames (`bench.js`, Schatten-Map und Ziele entstehen beim ersten Frame je nach Tier). **Damit spielen die Bench-Posen auf jedem Tier dasselbe Szenario** (`core`: Polizei pro Pose 9, 8, 8, 8, 8, 10, 14, 14 auf high, low und mobile; `docks`: 4, 7, 4, 4, 4, 4, 4, 4). Es ist aber ein anderes Szenario als in Phase 3 und im ersten Phase-4a-Stand; die Tabellen davor sind nur bedingt vergleichbar.
+
+### Abnahme
+
+| Prüfung | Ziel | Gemessen | |
+|---|---|---|---|
+| Menü-Orbit, `high`, Haupt-Calls | ≤ 300 | Ø 208,0 (p95 221) | erfüllt |
+| `core`/`high`, Haupt / Schatten | ≤ 250 / ≤ 100 | Ø 141,6 / 44,6 (p95 206 / 57) | erfüllt |
+| `core`/`low`, Haupt / Schatten | ≤ 160 / ≤ 40 | Ø 132,8 / 8,6 (p95 202 / 11) | im Mittel erfüllt, Pose 6 darüber (siehe unten) |
+| `core`/`mobile`, Haupt / Schatten | ≤ 110 / 0 | Ø 77,4 / 0 (p95 107 / 0) | erfüllt |
+| Phase-3-Ziel: `core`/`high` Haupt + Schatten ≤ 274 (−35 % gegen 422) | ≤ 274 | 186,3 (−55,9 %) | erfüllt |
+| `countDrawables` Menü-Posen, headless `high`, gegen Phase 3 (560,4) | −60 % | Ø 186,5 (−66,7 %) | erfüllt |
+| Mobile Schatten-Calls | 0 | 0 in allen Szenen | erfüllt |
+| Hafenwasser, Kai, Parksee, Lamp-Pools sichtbar | Screenshot | Hafen (−46, −46) mit Dockbecken und Kai, Parksee (44,5, −44,5) geprüft | erfüllt |
+
+**Pose 6 auf Low:** 202 Haupt-Calls gegen das Budget von 160. Die Spitze kommt von den Fahrzeugen, nicht von der Welt: headless (`countDrawables`, Pose 6 auf `low`) sind es 115 Draws aus Fahrzeug-Gruppen gegen 24 Chunk-Meshes und 25 Prop-Batches. Bei Heat 5 hängen in Pose 6 14 Cops dicht am Spieler, und innerhalb von 40 m baut Low jedes NPC voll (9 Draws); die Budget-Herleitung rechnet mit 6 nahen NPCs. Eine Obergrenze für voll gebaute NPCs gehört zur NPC-LOD (Phase 3) bzw. zur Neufestsetzung der Budgets nach Phase 4b und ist hier nicht umgesetzt.
+
+Zellen: Calls Haupt / Calls Schatten / Dreiecke (k). „Mittel / p95" aus `totals` (bei 8 Posen ist p95 = Maximum).
+
+### Szene `menu`
+
+| Pose | high | low | mobile |
+|---|---|---|---|
+| 0 | 197 / 45 / 55,1 | 166 / 9 / 45,7 | 109 / 0 / 44,3 |
+| 1 | 211 / 45 / 58,2 | 171 / 9 / 47,6 | 114 / 0 / 46,2 |
+| 2 | 212 / 45 / 58,5 | 172 / 9 / 48,0 | 115 / 0 / 46,5 |
+| 3 | 220 / 45 / 59,1 | 174 / 9 / 48,5 | 117 / 0 / 47,1 |
+| 4 | 221 / 45 / 58,8 | 177 / 9 / 48,3 | 120 / 0 / 46,8 |
+| 5 | 206 / 45 / 56,4 | 171 / 9 / 45,9 | 114 / 0 / 44,4 |
+| 6 | 204 / 45 / 56,1 | 169 / 9 / 45,5 | 112 / 0 / 44,1 |
+| 7 | 193 / 45 / 55,4 | 164 / 9 / 44,9 | 107 / 0 / 43,4 |
+| **Mittel / p95** | Ø 208,0 / 45 / 57,2<br>p95 221 / 45 / 59,1 | Ø 170,5 / 9 / 46,8<br>p95 177 / 9 / 48,5 | Ø 113,5 / 0 / 45,3<br>p95 120 / 0 / 47,1 |
+
+Phase 3 zum Vergleich: Ø 551,8 / 168 (high), 519,9 / 87 (low), 464,9 / 0 (mobile). Erster Phase-4a-Stand: Ø 208,5 / 39 (high), 191,9 / 14 (low), 146,3 / 0 (mobile); die 6 Schatten-Calls mehr auf High sind die Prop-Caster (Container, Kisten, Kronen), die nun nur dort werfen.
+
+### Szene `core` (Heat 5)
+
+| Pose | high | low | mobile |
+|---|---|---|---|
+| 0 | 124 / 41 / 41,2 | 105 / 9 / 29,8 | 73 / 0 / 25,0 |
+| 1 | 101 / 36 / 30,1 | 97 / 8 / 23,3 | 56 / 0 / 18,6 |
+| 2 | 166 / 38 / 49,3 | 150 / 8 / 38,7 | 91 / 0 / 33,7 |
+| 3 | 133 / 38 / 30,4 | 121 / 8 / 25,7 | 70 / 0 / 20,6 |
+| 4 | 151 / 52 / 39,9 | 147 / 9 / 27,9 | 79 / 0 / 22,1 |
+| 5 | 113 / 42 / 38,5 | 109 / 7 / 27,0 | 65 / 0 / 21,8 |
+| 6 | 206 / 57 / 60,1 | 202 / 11 / 48,4 | 107 / 0 / 41,8 |
+| 7 | 139 / 53 / 41,9 | 131 / 9 / 31,6 | 78 / 0 / 24,9 |
+| **Mittel / p95** | Ø 141,6 / 44,6 / 41,4<br>p95 206 / 57 / 60,1 | Ø 132,8 / 8,6 / 31,5<br>p95 202 / 11 / 48,4 | Ø 77,4 / 0 / 26,1<br>p95 107 / 0 / 41,8 |
+
+Low liegt jetzt in jeder Pose unter High (im ersten Phase-4a-Stand lag es darüber, weil jede Stufe ein anderes Szenario spielte).
+
+### Szene `docks` (Regen)
+
+| Pose | high | low | mobile |
+|---|---|---|---|
+| 0 | 96 / 48 / 45,4 | 92 / 7 / 31,9 | 65 / 0 / 27,7 |
+| 1 | 114 / 52 / 37,2 | 110 / 7 / 24,5 | 69 / 0 / 20,1 |
+| 2 | 140 / 52 / 46,6 | 136 / 7 / 34,0 | 89 / 0 / 29,6 |
+| 3 | 115 / 46 / 38,3 | 111 / 6 / 25,9 | 64 / 0 / 21,6 |
+| 4 | 118 / 53 / 37,7 | 114 / 7 / 25,0 | 67 / 0 / 20,1 |
+| 5 | 82 / 36 / 39,1 | 78 / 7 / 26,5 | 56 / 0 / 21,5 |
+| 6 | 166 / 52 / 61,1 | 144 / 8 / 47,9 | 104 / 0 / 42,7 |
+| 7 | 103 / 53 / 38,3 | 99 / 7 / 25,5 | 62 / 0 / 20,6 |
+| **Mittel / p95** | Ø 116,8 / 49,0 / 43,0<br>p95 166 / 53 / 61,1 | Ø 110,5 / 7,0 / 30,2<br>p95 144 / 8 / 47,9 | Ø 72,0 / 0 / 25,5<br>p95 104 / 0 / 42,7 |
+
+### `countDrawables` (headless, `npm test`)
+
+| Menü-Posen (8 Orbits) | high | low | mobile |
+|---|---|---|---|
+| Phase 3 (headless) | Ø 560,4 | Ø 528,8 | Ø 490,0 |
+| Phase 4a (headless, Log-Zeile `drawables menu poses`) | Ø 186,5 / max 199 | Ø 151,0 / max 159 | Ø 110,3 / max 116 |
+| Phase 4a, nur Welt (Log-Zeile `world-only menu drawables`) | Ø 58 (Phase 3: 399,75) | | |
+| Phase 4a, Pane-Bench `menu` (`totals.drawables`) | Ø 190,0 | Ø 156,5 | Ø 109,5 |
+
+### Allokationen (headless, 3600 Schritte, 0 GCs im Fenster)
+
+| Datum | Stand | Fahrt KB / 3600 | Steady KB / 3600 | GCs im Fenster |
+|---|---|---|---|---|
+| 2026-12-21 | Phase 3 nach Review (Vergleichswert) | ≈ 65 000 | ≈ 125 000–129 000 | 0 |
+| 2026-12-21 | Phase 4a vor Review | nicht vergleichbar (andere Route) | ≈ 137 700 | 0 |
+| 2026-12-21 | Phase 4a nach Review, altes Szenario (vor den eigenen Strömen für LOD und Partikel) | nicht vergleichbar | ≈ 126 000–128 000 | 0 |
+| 2026-12-21 | Phase 4a nach Review, tierunabhängiges Szenario | ≈ 120 000–133 000 | ≈ 154 000 | 0 |
+
+- **Woher der Zuwachs vor dem Review kam** (Heap-Sampling über `node:inspector`, inkl. der von Minor- und Major-GC eingesammelten Objekte): `pushLampPools` ≈ 690 B/Schritt (Doubles über die Aufrufgrenze in `splats.push`; jetzt `splats.pushTable` über eine einmal gebaute Tabelle, 0 B), `circleObbPush` ≈ 1,1–1,4 KB/Schritt (nur solange die Funktion als Maglev-Code läuft; im Mikro-Benchmark allokiert der TurboFan-Code nichts; `createObb` baut jetzt eine feste Form ohne Rest-Spread, das Ergebnis geht in ein wiederverwendetes Objekt), `updateDebris` über `surfaceHeightAt` (jetzt nur unterhalb der Gehweghöhe gefragt) und eine `for-of` in `isNearCraneCover` (jetzt Index-Schleife).
+- **Gleiches Szenario:** Mit dem Spielstrom von Phase 3 liegt Steady nach diesen Fixes bei ≈ 126–128 MB, also auf dem Phase-3-Niveau (125–129 MB). Die Regression aus dem ersten Phase-4a-Stand ist damit behoben.
+- **Neues Szenario:** Seit LOD-Bauten, Partikel, Tags und Bench-Frames eigene Ströme haben, spielt der Steady-Lauf mit demselben Seed eine andere Verfolgung (weiterhin 14 → 14 Cops, Heat 5). Sie allokiert ≈ 154 MB; das ist eine Eigenschaft des Szenarios, kein neuer Code-Pfad. Die Regressionsgrenze in `npm test` steht deshalb auf 180 MB (vorher 160 MB); das 64-KB-Ziel bleibt TODO.
+- **Fahrt:** Die Route hängt an den OBB-Kollisionen und am Zufallsstrom und ist mit den Zeilen davor nicht vergleichbar.
+
+### Build (`npm run build`, Vite 5)
+
+| Datei | Größe | gzip |
+|---|---|---|
+| `index-*.js` | 343,15 kB | 121,08 kB |
+| `three-*.js` | 516,08 kB | 131,36 kB |
+| `bench-*.js` (nur mit `?bench`) | 3,37 kB | 1,66 kB |
+| `index-*.css` | 18,19 kB | 4,55 kB |
+
+Phase 3 (`7a6ed72`, gleicher Build): `index` 327,32 kB (gzip 114,87), `three` 514,27 kB (gzip 131,24), `bench` 3,33 kB. Der Zuwachs von ≈ 16 kB in `index` sind Chunk-Merge, Props, Splat-Tabellen, Höhenleiter und Tag-Batches; `three` wächst um ≈ 1,8 kB (zusätzlich genutzte three-Klassen, nicht im Einzelnen aufgeschlüsselt).

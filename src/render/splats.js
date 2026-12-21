@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { HEIGHTS } from "../world/heights.js";
 
 /**
  * Instanced ground decals ("splats"): fake light pools, glows and blob shadows in exactly 2 draw calls,
@@ -6,18 +7,22 @@ import * as THREE from "three";
  * procedural shape (round falloff or a headlight beam), a colour and an intensity.
  *
  * Types live in a table (registerSplatType): Phase 3 registers blob shadows, the player's headlight and the
- * red/blue police glow; later phases add lamp pools, reflections and shop windows the same way, without
- * new meshes or materials.
+ * red/blue police glow; Phase 4a adds one lamp pool type per lamp tint (world/props.js lampPoolType); later
+ * phases add reflections and shop windows the same way, without new meshes or materials.
  *
- * Per frame: begin(), push(type, x, z, yaw, width, length, intensity) per splat, end(). Nothing allocates.
+ * Per frame: begin(), push(type, x, z, yaw, width, length, intensity) per splat (pushTable for a fixed table
+ * such as the lamp pools), end(). Nothing allocates.
  */
 
 export const SPLAT_LAYERS = Object.freeze(["add", "multiply"]);
 export const SPLAT_SHAPES = Object.freeze({ round: 0, beam: 1 });
-/** Instances per layer before density; a tier draws `capacity * splatDensity` of them. */
-export const SPLAT_CAPACITY = Object.freeze({ add: 64, multiply: 48 });
-/** Height of the decal plane: just above the block surfaces (top at 0.17 m) and the roads. */
-export const SPLAT_Y = 0.2;
+/**
+ * Instances per layer before density; a tier draws `capacity * splatDensity` of them. The add layer holds the
+ * lamp pools of the whole map (50 today, Phase 4a) next to police glow and the headlight, also at half density.
+ */
+export const SPLAT_CAPACITY = Object.freeze({ add: 160, multiply: 48 });
+/** Height of the decal plane: above every flat layer (world/heights.js, lamp pool level). */
+export const SPLAT_Y = HEIGHTS.lampPool;
 
 const types = new Map();
 
@@ -191,13 +196,55 @@ export function createSplats(scene, capacity = SPLAT_CAPACITY) {
         e[o + 13] = SPLAT_Y;
         e[o + 14] = z;
         e[o + 15] = 1;
+        writeLook(layer, i, type, intensity);
+        return true;
+    }
+
+    /** Colour, shape and intensity of instance `i`. */
+    function writeLook(layer, i, type, intensity) {
         const color = type.color;
         layer.colors.array[i * 3] = color.r;
         layer.colors.array[i * 3 + 1] = color.g;
         layer.colors.array[i * 3 + 2] = color.b;
         layer.params.array[i * 2] = type.shape;
         layer.params.array[i * 2 + 1] = type.intensity * intensity;
-        return true;
+    }
+
+    /**
+     * One flat splat (yaw 0, `size` square) per table row within sqrt(radiusSq) of (cx, cz): row i lies at
+     * (xz[2i], xz[2i + 1]) with type typeIds[i] and is skipped while records[i].destroyed. The loop, the distance
+     * test and the instance writes stay in this one function: no double crosses a call per row (lamp pools).
+     * Returns how many were pushed.
+     */
+    function pushTable(typeIds, xz, records, cx, cz, radiusSq, size) {
+        let pushed = 0;
+        for (let row = 0; row < typeIds.length; row += 1) {
+            if (records[row].destroyed) continue;
+            const x = xz[row * 2];
+            const z = xz[row * 2 + 1];
+            const dx = x - cx;
+            const dz = z - cz;
+            if (dx * dx + dz * dz > radiusSq) continue;
+            const type = types.get(typeIds[row]);
+            if (!type) continue;
+            const layer = type.layer === "add" ? layers.add : layers.multiply;
+            if (layer.count >= layer.limit) continue;
+            const i = layer.count;
+            layer.count += 1;
+            const e = layer.mesh.instanceMatrix.array;
+            const o = i * 16;
+            e.fill(0, o, o + 16);
+            e[o] = size;
+            e[o + 5] = 1;
+            e[o + 10] = size;
+            e[o + 12] = x;
+            e[o + 13] = SPLAT_Y;
+            e[o + 14] = z;
+            e[o + 15] = 1;
+            writeLook(layer, i, type, 1);
+            pushed += 1;
+        }
+        return pushed;
     }
 
     function finishLayer(layer) {
@@ -217,6 +264,7 @@ export function createSplats(scene, capacity = SPLAT_CAPACITY) {
         setDensity,
         begin,
         push,
+        pushTable,
         end,
         /** The two meshes (draw calls): { add, multiply }. */
         meshes: { add: layers.add.mesh, multiply: layers.multiply.mesh },

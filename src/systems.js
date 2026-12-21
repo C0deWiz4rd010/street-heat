@@ -26,11 +26,13 @@ import {
     sirenPulse, sirenRedLit, updateCarVisuals, updateSirenMaterials,
 } from "./vehicles.js";
 import { createSplats } from "./render/splats.js";
+import { createPickupMeshes } from "./systems/pickupMeshes.js";
+import { LAMP_POOL } from "./world/props.js";
 import { markSmallCaster, npcLodLevel } from "./render/quality.js";
 import { buildingsNear, insideBuilding, obstaclesNear, snapStreet } from "./world.js";
-import { nudgePlayer } from "./world/collision.js";
+import { nudgePlayer, obbsNear } from "./world/collision.js";
 import { profiler } from "./core/profiler.js";
-import { currentSeed } from "./core/rng.js";
+import { currentSeed, skipRandom, withPrivateRandom } from "./core/rng.js";
 import { PHYSICS_DT, applyPose, createFixedLoop, createFrameTrace, interpolatePose, savePose } from "./core/loop.js";
 import { setFadeOpacity } from "./render/materials.js";
 
@@ -38,7 +40,16 @@ const PROFILE_FLUSH_MS = 2000;
 const NEON_UNLOCK = "Kosmetik Unterboden-Neon";
 // Splats (src/render/splats.js): police glow and blob shadows within these radii of the player (m).
 const POLICE_GLOW_RADIUS = 45;
+// Until Phase 4a every pickup built its own mesh and material: two three.js uuids, 8 Math.random draws. A spawn
+// still skips them, so a seeded run (tests, ?bench) plays the scenario the Phase 3 baseline was measured with
+// (like LEGACY_WORLD_DRAWS in world.js; Phase 4b's new city may drop both).
+const PICKUP_LEGACY_DRAWS = 8;
+const PICKUP_MESH_SEED = 0x91c4;
 const BLOB_SHADOW_RADIUS = 48;
+// Escape cover: within this squared distance (7.2 m) of a crane or a dock container stack.
+const CRANE_COVER_RADIUS_SQ = 7.2 * 7.2;
+// Lamp pools are drawn for lamps within LAMP_POOL.radius of the drawn player (squared once, not per frame).
+const LAMP_POOL_RADIUS_SQ = LAMP_POOL.radius * LAMP_POOL.radius;
 // NPC skid marks: a cop turning harder than this lateral acceleration (m/s^2) above SKID_MIN_SPEED leaves marks,
 // a traffic car while it is shoved faster than SKID_PUSH_SPEED.
 const NPC_SKID_LATERAL = 14;
@@ -48,6 +59,22 @@ const NPC_SKID_PUSH_SPEED = 3;
 const NITRO_TRAIL = Object.freeze({ color: "#4fc3ff", additive: true, alpha: 0.5, size: 1.1, grow: 0.8, life: 0.35, rise: 0.1, y: 0.4 });
 // Ride heights of the car meshes (the sim is 2D; syncVisuals puts the meshes at these heights).
 const RIDE_HEIGHT = { player: 0.38, traffic: 0.35, police: 0.37, racer: 0.37, boss: 0.38 };
+
+/**
+ * The street lamps as a flat table for the per-frame lamp pool loop: positions in one Float64Array (x, z per
+ * lamp), the splat type ids in an array, and the lamp records only for their `destroyed` flag. The lamps never
+ * move, so the table is built once per runtime.
+ */
+export function createLampPoolTable(lamps) {
+    const xz = new Float64Array(lamps.length * 2);
+    const types = new Array(lamps.length);
+    for (let i = 0; i < lamps.length; i += 1) {
+        xz[i * 2] = lamps[i].x;
+        xz[i * 2 + 1] = lamps[i].z;
+        types[i] = lamps[i].poolType;
+    }
+    return { xz, types, lamps: lamps.slice() };
+}
 
 export function createGameRuntime({ scene, camera, renderer, world, ui, state, sharedMaterials, audio, lights, post, keepRunningHidden = false }) {
     const pickups = [];
@@ -66,6 +93,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     const eventGeo = new THREE.DodecahedronGeometry(0.85, 0);
     const hazardGeo = new THREE.BoxGeometry(4.8, 0.08, 0.7);
     markShared(pickupGeo, eventGeo, hazardGeo);
+    // One InstancedMesh per pickup type; the poses are written once per frame (presentFrame). Built on a private
+    // random stream, so the seeded game stream stays the one Phase 3 was measured with.
+    const pickupMeshes = withPrivateRandom(PICKUP_MESH_SEED, () => createPickupMeshes(scene, { types: PICKUP_TYPES, geometry: pickupGeo, quality: post.getQualityConfig() }));
+    const lampPools = createLampPoolTable(world.lamps ?? []);
     const roadGraph = buildRoadGraph();
     const crashLog = [];
     const cameraSystem = createCameraSystem({ state, camera, post, police });
@@ -199,13 +230,15 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         frameTrace.reset();
         cameraSystem.snap();
 
-        clearEntities(pickups);
+        pickups.length = 0;
         clearEntities(police);
         clearEntities(traffic);
         clearEntities(roadblocks);
         clearEntities(hazards);
         clearEntities(eventPickups);
         effects.clear();
+        // Every prop destroyed in the last run stands again (BUG-RESET1).
+        world.restoreObstacles?.();
 
         missionSystem.start();
         for (let index = 0; index < CONFIG.pickups.startCount; index += 1) spawnPickup();
@@ -372,6 +405,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             profiler.end("particles");
             updateTimeOfDay(realDt, true);
             updateWeather(realDt, true);
+            // Menu, garage and game over: the lamp pools still light the view and the standing cars keep their blob
+            // shadows on tiers without a shadow map (a paused run keeps its frame).
+            if (state.screen !== "playing") updateIdleSplats();
             cameraSystem.update(realDt);
             presentFrame(realDt);
             return;
@@ -397,6 +433,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
 
     /** Audio, HUD and the render submit, each measured, then the profiler frame is closed. */
     function presentFrame(realDt) {
+        pickupMeshes.sync(pickups);
         // Paused in a run the picture is still: the pipeline stops submitting after 2 frames (GPU-M4).
         post.setStill?.(state.paused && state.screen === "playing");
         // The sky is only visible from the menu and garage orbit (GPU-R13).
@@ -430,6 +467,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             updateVehicleVisuals(PHYSICS_DT);
             cameraSystem.update(PHYSICS_DT);
         }
+        pickupMeshes.sync(pickups);
     }
 
     /** Places the player (bench poses): position, heading, standing still. */
@@ -507,9 +545,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         for (let index = pickups.length - 1; index >= 0; index -= 1) {
             const pickup = pickups[index];
             pickup.t += dt;
-            pickup.mesh.position.y = pickup.baseY + Math.sin(pickup.t * 2.3) * 0.26;
-            pickup.mesh.rotation.y += pickup.spin * dt;
-            pickup.mesh.rotation.x += pickup.spin * 0.35 * dt;
+            pickup.y = pickup.baseY + Math.sin(pickup.t * 2.3) * 0.26;
+            pickup.ry += pickup.spin * dt;
+            pickup.rx += pickup.spin * 0.35 * dt;
             if (distanceSq(state.player.x, state.player.z, pickup.x, pickup.z) < CONFIG.pickups.collectRadius * CONFIG.pickups.collectRadius) {
                 collectPickup(index);
             }
@@ -538,7 +576,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         audio?.pickup(pickup.type);
         spawnParticle(pickup.x, pickup.z, info.color, 16);
         setStatus(`${info.label} aufgenommen. +${Math.round(gained)} Score.`, 1.5);
-        removeMesh(pickup.mesh);
         pickups.splice(index, 1);
 
         if (state.mission.type === "pickup") {
@@ -909,11 +946,13 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (state.weather.mode === "rain" || state.weather.mode === "storm") {
             // 180 (rain) / 300 (storm) drops per second, independent of the step size
             const rainRate = state.weather.mode === "storm" ? 300 : 180;
-            const rainBursts = Math.floor(rainRate * (post.getQualityConfig().particleScale ?? 1) * dt + Math.random());
+            // Tier-scaled: drawn from the effects' stream, so the game's stream is the same on every tier.
+            const fxRandom = effects.random;
+            const rainBursts = Math.floor(rainRate * (post.getQualityConfig().particleScale ?? 1) * dt + fxRandom());
             for (let i = 0; i < rainBursts; i += 1) {
                 effects.spawnRain(
-                    state.player.x + (Math.random() - 0.5) * 54,
-                    state.player.z + (Math.random() - 0.5) * 54
+                    state.player.x + (fxRandom() - 0.5) * 54,
+                    state.player.z + (fxRandom() - 0.5) * 54
                 );
             }
         }
@@ -995,19 +1034,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         return markSmallCaster(mesh, post.getQualityConfig());
     }
 
+    /** A pickup is data only: its type's InstancedMesh draws it (pickupMeshes.sync). */
     function createPickupAt(type, x, z, district = getDistrictAt(x, z)) {
-        const info = PICKUP_TYPES[type];
-        if (!info) return null;
-        const mesh = new THREE.Mesh(pickupGeo, createMaterial(info.color, {
-            roughness: 0.14,
-            metalness: 0.78,
-            emissive: info.color,
-            emissiveIntensity: 0.55,
-        }));
-        mesh.position.set(x, 1.35, z);
-        tierCaster(mesh);
-        scene.add(mesh);
-        const pickup = { mesh, type, x, z, baseY: 1.35, spin: 1.6 + Math.random() * 2.8, t: Math.random() * 10, districtId: district.id };
+        if (!PICKUP_TYPES[type]) return null;
+        skipRandom(PICKUP_LEGACY_DRAWS);
+        const pickup = { type, x, z, baseY: 1.35, y: 1.35, rx: 0, ry: 0, spin: 1.6 + Math.random() * 2.8, t: Math.random() * 10, districtId: district.id };
         pickups.push(pickup);
         return pickup;
     }
@@ -1318,7 +1349,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     function triggerEmp(x, z) {
         audio?.emp();
         let disabled = 0;
-        for (let index = police.length - 1; index >= 0; index -= 1) {
+        // Frozen spawns (bench/steady-state measurements) also freeze removals, like police.update does.
+        for (let index = police.length - 1; index >= 0 && !state.spawnsFrozen; index -= 1) {
             const agent = police[index];
             if (distanceSq(x, z, agent.x, agent.z) < 34 * 34) {
                 removeMesh(agent.mesh);
@@ -1662,10 +1694,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         state.tags = [];
         state.unlocks = [];
         state.look = { ...fresh.look };
-        for (const tag of world.tags ?? []) {
-            tag.collected = false;
-            tag.mesh.visible = true;
-        }
+        tagSystem.resetTags();
         state.lifetime = { ...fresh.lifetime };
         state.upgrades = { ...fresh.upgrades };
         state.upgradeVersion = (state.upgradeVersion ?? 0) + 1;
@@ -1708,12 +1737,14 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         saveProfile(state.profile);
     }
 
+    /**
+     * A destructible prop breaks: its instances are scaled to 0 and it stops colliding (destroyed), but it keeps
+     * its place in world.obstacles and the grid, so reset() can bring it back (BUG-RESET1).
+     */
     function destroyObstacle(obstacle, impact) {
-        if (!obstacle.mesh || obstacle.destroyed) return;
+        if (!obstacle.destructible || obstacle.destroyed) return;
         obstacle.destroyed = true;
-        removeMesh(obstacle.mesh);
-        const index = world.obstacles.indexOf(obstacle);
-        if (index >= 0) world.obstacles.splice(index, 1);
+        world.hideObstacle?.(obstacle);
         const reward = obstacle.reward ?? Math.round(20 + impact * 5);
         addScore(reward, false, "props");
         state.stats.propsDestroyed += 1;
@@ -1854,7 +1885,51 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             const distance = visualizeNpc(agent.mesh, dt, agent.speed ?? 0, (agent.speed ?? 0) < 1.5, lodDist, blobs);
             pushPoliceGlow(agent.mesh, distance, seconds);
         }
+        // Last: a full layer drops lamp pools before police glow.
+        pushLampPools();
         splats.end();
+    }
+
+    /**
+     * Splats outside a run (menu, garage, game over): police glow and the lamp pools, no NPC animation. On tiers
+     * without a shadow map / headlight spot the standing cars keep their blob shadows and the headlight pool, as
+     * in the run (the game-over screen shows the frozen last frame).
+     */
+    function updateIdleSplats() {
+        const q = post.getQualityConfig();
+        const seconds = performance.now() / 1000;
+        splats.setDensity(q.splatDensity ?? 1);
+        splats.begin();
+        if (!(q.shadowMap > 0)) {
+            pushBlobShadow(playerCar);
+            pushIdleBlobs(traffic);
+            pushIdleBlobs(police);
+        }
+        if (!q.playerSpot) pushHeadlightPool();
+        for (let i = 0; i < police.length; i += 1) {
+            const mesh = police[i].mesh;
+            pushPoliceGlow(mesh, Math.hypot(mesh.position.x - renderPose.x, mesh.position.z - renderPose.z), seconds);
+        }
+        pushLampPools();
+        splats.end();
+    }
+
+    /** Blob shadows of standing NPC cars near the drawn player (idle screens; the run uses visualizeNpc). */
+    function pushIdleBlobs(agents) {
+        for (let i = 0; i < agents.length; i += 1) {
+            const mesh = agents[i].mesh;
+            const dx = mesh.position.x - renderPose.x;
+            const dz = mesh.position.z - renderPose.z;
+            if (dx * dx + dz * dz < BLOB_SHADOW_RADIUS * BLOB_SHADOW_RADIUS) pushBlobShadow(mesh);
+        }
+    }
+
+    /**
+     * The ground light of every standing street lamp within LAMP_POOL.radius of the drawn player (Phase 4a).
+     * Positions and splat types come from a table built once (lampPools); splats.pushTable loops over it.
+     */
+    function pushLampPools() {
+        splats.pushTable(lampPools.types, lampPools.xz, lampPools.lamps, renderPose.x, renderPose.z, LAMP_POOL_RADIUS_SQ, LAMP_POOL.size);
     }
 
     /** LOD switch, body animation and blob shadow of one NPC car; returns its distance to the drawn player. */
@@ -2011,10 +2086,18 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     }
 
     function isNearCraneCover(x, z) {
-        for (const obstacle of obstaclesNear(world, x, z)) {
-            if (obstacle.destroyed) continue;
-            if (obstacle.type !== "crane" && obstacle.type !== "dockContainer") continue;
-            if (distanceSq(x, z, obstacle.x, obstacle.z) < 7.2 * 7.2) return true;
+        // Indexed loops: a for-of iterator allocates per element until the optimizing tier runs (PERF-2).
+        const obstacles = obstaclesNear(world, x, z);
+        for (let i = 0; i < obstacles.length; i += 1) {
+            const obstacle = obstacles[i];
+            if (obstacle.destroyed || obstacle.type !== "crane") continue;
+            if (distanceSq(x, z, obstacle.x, obstacle.z) < CRANE_COVER_RADIUS_SQ) return true;
+        }
+        // Dock containers are oriented boxes now (world.obbs), not props.
+        const boxes = obbsNear(world, x, z);
+        for (let i = 0; i < boxes.length; i += 1) {
+            const box = boxes[i];
+            if (box.type === "dockContainer" && distanceSq(x, z, box.x, box.z) < CRANE_COVER_RADIUS_SQ) return true;
         }
         return false;
     }

@@ -18,6 +18,7 @@ import {
     detectTier,
 } from "./render/quality.js";
 import { setReflectionEnvironment } from "./render/materials.js";
+import { applyWorldMaterial } from "./world/cityMesh.js";
 import { setHeadlightSpotEnabled, setNpcShadowsEnabled } from "./vehicles.js";
 
 export { QUALITY_LEVELS } from "./render/quality.js";
@@ -652,14 +653,20 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
 }
 
 /**
- * Tier state that lives on scene objects: small shadow casters, the player's headlight spot (light count
- * constant per tier, GPU-R3) and a material refresh so programs pick up the new shadow type (GPU-R4).
+ * Tier state that lives on scene objects: small and prop shadow casters, the player's headlight spot (light
+ * count constant per tier, GPU-R3), the world chunk material (standard, reduced or Lambert) and a material
+ * refresh so programs pick up the new shadow type (GPU-R4).
  */
 export function applyTierToScene(scene, q) {
     scene.traverse((object) => {
         if (object.userData.smallCaster) object.castShadow = q.smallCasters;
+        // Larger props (kiosks, dumpsters, crates, tree crowns) cast on high only: low casts chunks and player.
+        if (object.userData.propCaster) object.castShadow = Boolean(q.propCasters);
         if (object.userData.npcCaster) object.castShadow = q.npcShadows;
         if (object.isSpotLight) object.visible = q.playerSpot;
+        // Merged city chunks: MeshStandard on high, its reduced twin on low, the Lambert twin on mobile
+        // (Phase 4a, worldMaterial).
+        if (object.userData.cityBucket) applyWorldMaterial(object, q.worldMaterial);
         const material = object.material;
         if (!material) return;
         if (Array.isArray(material)) for (const entry of material) entry.needsUpdate = true;

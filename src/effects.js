@@ -1,15 +1,25 @@
 import * as THREE from "three";
 import { PARTICLE_CAPACITY_MAX } from "./render/quality.js";
+import { HEIGHTS, surfaceHeightAt } from "./world/heights.js";
+import { mulberry32 } from "./core/rng.js";
 
 // Effects (PERF-R11, GPU-R12): debris, sparks, smoke and rain live in struct-of-arrays pools that are allocated
 // once at the largest tier size; a tier only caps how many slots are used. Dead particles are swap-removed,
 // a full pool overwrites a slot through a ring index instead of growing. Skid marks sit in fixed ring slots
 // and only the slots that change are uploaded (addUpdateRange).
 
+const EFFECTS_SEED = 0xeffec7;
 const SKID_LIFE = 16;
 const SKID_FADE = 4;
 const SKID_SPACING = 1.4;
-const SKID_Y = 0.13;
+// Marks, debris and sparks follow the surface they land on (world/heights.js): a skid's centre sits this far
+// above the surface top, so it clears every overlay (+0.02) on road, block and sidewalk (GPU-M5).
+const SKID_LIFT = 0.03;
+const DEBRIS_HALF = 0.07;
+const SPARK_LIFT = 0.02;
+// The highest surface top (the sidewalk): a particle above it plus its lift cannot touch the ground, so the
+// per-particle surface lookup only runs for particles that are falling low (it returns a fresh double per call).
+const SURFACE_MAX = HEIGHTS.sidewalk;
 
 const dummy = new THREE.Object3D();
 const NO_OPTIONS = Object.freeze({});
@@ -208,6 +218,9 @@ function finishSmokeLayer(layer) {
  * .skids); call it every frame, it only acts when the tier object changes.
  */
 export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
+    // Particles draw from their own stream, not Math.random: how many a burst spawns depends on the tier
+    // (particleScale, pool sizes), and the game's seeded stream must be the same on every tier (?bench).
+    const random = mulberry32(EFFECTS_SEED);
     // Skid marks: fixed ring slots, one draw call. A slot's matrix is written when the mark is laid and again
     // only while it fades; dead slots are scaled to zero.
     const skidGeometry = new THREE.BoxGeometry(1, 0.018, 2.1);
@@ -220,6 +233,7 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
     const skidX = new Float32Array(capacity.skids);
     const skidZ = new Float32Array(capacity.skids);
     const skidRot = new Float32Array(capacity.skids);
+    const skidY = new Float32Array(capacity.skids);
     const skidRange = { start: 0, count: 0 };
     const lastSkid = { skidX: Infinity, skidZ: Infinity };
     let skidLimit = capacity.skids;
@@ -307,7 +321,7 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
         e[o + 10] = c;
         e[o + 11] = 0;
         e[o + 12] = skidX[slot];
-        e[o + 13] = SKID_Y;
+        e[o + 13] = skidY[slot];
         e[o + 14] = skidZ[slot];
         e[o + 15] = 1;
         markSkidDirty(slot);
@@ -328,6 +342,7 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
         skidX[slot] = x;
         skidZ[slot] = z;
         skidRot[slot] = rotation;
+        skidY[slot] = surfaceHeightAt(x, z) + SKID_LIFT;
         skidWidth[slot] = width;
         skidBirth[slot] = skidClock;
         writeSkid(slot, width);
@@ -417,17 +432,17 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
             const i = debris.spawn();
             if (i < 0) return;
             d.x[i] = x;
-            d.y[i] = 0.8 + Math.random() * 0.8;
+            d.y[i] = 0.8 + random() * 0.8;
             d.z[i] = z;
-            d.vx[i] = (Math.random() - 0.5) * 10;
-            d.vy[i] = 3 + Math.random() * 7;
-            d.vz[i] = (Math.random() - 0.5) * 10;
-            d.life[i] = 0.8 + Math.random() * 0.9;
+            d.vx[i] = (random() - 0.5) * 10;
+            d.vy[i] = 3 + random() * 7;
+            d.vz[i] = (random() - 0.5) * 10;
+            d.life[i] = 0.8 + random() * 0.9;
             d.age[i] = 0;
-            d.rx[i] = Math.random() * 6;
-            d.ry[i] = Math.random() * 6;
-            d.spinX[i] = (Math.random() - 0.5) * 14;
-            d.spinY[i] = (Math.random() - 0.5) * 14;
+            d.rx[i] = random() * 6;
+            d.ry[i] = random() * 6;
+            d.spinX[i] = (random() - 0.5) * 14;
+            d.spinY[i] = (random() - 0.5) * 14;
             d.r[i] = tint.r;
             d.g[i] = tint.g;
             d.b[i] = tint.b;
@@ -440,12 +455,12 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
         if (i < 0) return;
         const s = smoke.data;
         const tint = cachedColor(options.color ?? "#c8cdd6");
-        s.vx[i] = (Math.random() - 0.5) * 1.4 + (options.vx ?? 0);
-        s.vy[i] = (options.rise ?? 0.8) + Math.random() * 0.7;
-        s.vz[i] = (Math.random() - 0.5) * 1.4 + (options.vz ?? 0);
-        s.life[i] = (options.life ?? 0.7) + Math.random() * 0.5;
+        s.vx[i] = (random() - 0.5) * 1.4 + (options.vx ?? 0);
+        s.vy[i] = (options.rise ?? 0.8) + random() * 0.7;
+        s.vz[i] = (random() - 0.5) * 1.4 + (options.vz ?? 0);
+        s.life[i] = (options.life ?? 0.7) + random() * 0.5;
         s.age[i] = 0;
-        s.size[i] = (options.size ?? 1.5) * (0.7 + Math.random() * 0.6);
+        s.size[i] = (options.size ?? 1.5) * (0.7 + random() * 0.6);
         s.alpha[i] = options.alpha ?? 0.3;
         s.grow[i] = options.grow ?? 1.8;
         s.r[i] = tint.r;
@@ -462,17 +477,17 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
         for (let n = 0; n < count; n += 1) {
             const i = sparks.spawn();
             if (i < 0) return;
-            const angle = Math.random() * Math.PI * 2;
-            const speed = 3 + Math.random() * 8;
+            const angle = random() * Math.PI * 2;
+            const speed = 3 + random() * 8;
             s.x[i] = x;
-            s.y[i] = y + Math.random() * 0.5;
+            s.y[i] = y + random() * 0.5;
             s.z[i] = z;
             s.vx[i] = Math.cos(angle) * speed;
-            s.vy[i] = 2 + Math.random() * 5;
+            s.vy[i] = 2 + random() * 5;
             s.vz[i] = Math.sin(angle) * speed;
             s.age[i] = 0;
-            s.life[i] = 0.35 + Math.random() * 0.45;
-            s.hot[i] = Math.random();
+            s.life[i] = 0.35 + random() * 0.45;
+            s.hot[i] = random();
         }
     }
 
@@ -489,8 +504,8 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
             d.x[i] += d.vx[i] * dt;
             d.y[i] += d.vy[i] * dt;
             d.z[i] += d.vz[i] * dt;
-            if (d.y[i] < 0.16 && d.vy[i] < 0) {
-                d.y[i] = 0.16;
+            if (d.vy[i] < 0 && d.y[i] < SURFACE_MAX + DEBRIS_HALF && d.y[i] < surfaceHeightAt(d.x[i], d.z[i]) + DEBRIS_HALF) {
+                d.y[i] = surfaceHeightAt(d.x[i], d.z[i]) + DEBRIS_HALF;
                 d.vy[i] *= -0.45;
                 d.vx[i] *= 0.7;
                 d.vz[i] *= 0.7;
@@ -554,8 +569,8 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
             s.x[i] += s.vx[i] * dt;
             s.y[i] += s.vy[i] * dt;
             s.z[i] += s.vz[i] * dt;
-            if (s.y[i] < 0.14 && s.vy[i] < 0) {
-                s.y[i] = 0.14;
+            if (s.vy[i] < 0 && s.y[i] < SURFACE_MAX + SPARK_LIFT && s.y[i] < surfaceHeightAt(s.x[i], s.z[i]) + SPARK_LIFT) {
+                s.y[i] = surfaceHeightAt(s.x[i], s.z[i]) + SPARK_LIFT;
                 s.vy[i] *= -0.4;
             }
             const fade = 1 - s.age[i] / s.life[i];
@@ -587,9 +602,9 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
         if (rain.count >= rain.limit) return;
         const i = rain.spawn();
         rain.data.x[i] = x;
-        rain.data.y[i] = 12 + Math.random() * 12;
+        rain.data.y[i] = 12 + random() * 12;
         rain.data.z[i] = z;
-        rain.data.life[i] = 0.55 + Math.random() * 0.35;
+        rain.data.life[i] = 0.55 + random() * 0.35;
     }
 
     function updateRain(dt) {
@@ -637,6 +652,8 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
         spawnRain,
         updateRain,
         clear,
+        /** The effects' own random stream, for tier-scaled visual randomness elsewhere (rain bursts). */
+        random,
         /** The pools (tests, F3): debris, sparks, smoke, rain. */
         pools: { debris, sparks, smoke, rain },
         meshes: { skids: skidMesh, debris: debrisMesh, smoke: smokeLayers.normal.mesh, smokeAdditive: smokeLayers.additive.mesh, sparks: sparkPoints, rain: rainMesh },

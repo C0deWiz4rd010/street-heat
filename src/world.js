@@ -6,7 +6,10 @@ import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js
 import { createMaterial } from "./vehicles.js";
 import { mulberry32 } from "./core/rng.js";
 import { markReflective, setFadeOpacity } from "./render/materials.js";
-import { buildGrid, buildingsNear, obstaclesNear } from "./world/collision.js";
+import { buildGrid, buildingsNear, createObb, obstaclesNear, pushOutObbs } from "./world/collision.js";
+import { HARBOR, HEIGHTS, OVERLAYS, SIDEWALK_WIDTH, surfaceHeightAt } from "./world/heights.js";
+import { createCityMeshBuilder, enableVertexSurface, scaleUv } from "./world/cityMesh.js";
+import { createPropBuilder, instanceEmissive, lampPoolType, partMatrix, propFrame } from "./world/props.js";
 
 // The spatial grid lives with the collision code (pure, testable); re-exported for existing callers.
 export { buildGrid, buildingsNear, obstaclesNear } from "./world/collision.js";
@@ -17,51 +20,58 @@ const WORLD_SEED = 0x57ee7;
 export const BUILDING_PAD = 0.45;
 const NEON_COLORS = [[1.7, 0.18, 0.95], [0.15, 1.3, 1.7], [0.95, 0.35, 1.8]];
 const LAMP_TINTS = { downtown: "#ff7ad9", industrial: "#ff9a3c", park: "#ffd9a0", harbor: "#7fc4ff" };
+// The park lake: a disc in the outer quarter (+x, -z) of the corner park block (centre 39, -39), the quarter the
+// seeded world leaves free of trees, benches, fences and lamps (a test checks it).
+export const PARK_LAKE = Object.freeze({ x: 44.5, z: -44.5, radius: 3.6, scaleZ: 1 });
 
 let random = mulberry32(WORLD_SEED);
 
-// Collected while the world is built, then flushed into one InstancedMesh per kind.
+// Window and neon emitters collected while the buildings are built, then merged into the city mesh
+// (flushBuildingEmitters).
 let sink = null;
 function createSink() {
+    return { windows: [], neon: [] };
+}
+
+// Lamps, destructible props and the small decor (trees, bollards, benches, antennas, beacons, puddles) are
+// instanced parts (world/props.js): one InstancedMesh per part and chunk.
+let props = null;
+
+// Static geometry (ground, roads, blocks, sidewalks, markings, buildings, windows, neon, water, static decor)
+// goes into the city mesh builder and is merged per 80 m chunk and material bucket (GPU-R1, world/cityMesh.js).
+let city = null;
+// Window and neon emitters: unlit, vertex-coloured, their level follows the night in updateVisuals.
+let windowMaterial = null;
+let neonMaterial = null;
+const ROAD_TILE = 6;
+// Water boxes get planar uv: one bump tile (repeated 3x by the texture) per 6 m, like the old 6.5 m basins.
+const WATER_TILE = Object.freeze({ x: 6, z: 6 });
+
+/** The shared bucket materials of the merged city: textures are applied once, colour comes per vertex. */
+function createCityBuckets(sharedMaterials) {
+    const asphalt = sharedMaterials.asphalt;
+    asphalt.map = createAsphaltTexture();
+    asphalt.needsUpdate = true;
+    const facade = new THREE.MeshStandardMaterial({ name: "city:facade", vertexColors: true, map: getFacadeTexture(), roughness: 0.55, metalness: 0.12 });
+    const roof = new THREE.MeshStandardMaterial({ name: "city:roof", vertexColors: true, map: getRoofTexture(), roughness: 0.45, metalness: 0.25 });
     return {
-        windows: [], neon: [], markings: [], crosswalks: [], sidewalks: [], trunks: [], crownsSphere: [], crownsCone: [],
-        antennas: [], bollards: [], benches: [], beaconsA: [], beaconsB: [], puddles: [],
+        flat: { material: enableVertexSurface(new THREE.MeshStandardMaterial({ name: "city:flat" })), cast: false, receive: true },
+        solid: { material: enableVertexSurface(new THREE.MeshStandardMaterial({ name: "city:solid" })), cast: true, receive: true },
+        asphalt: { material: asphalt, cast: false, receive: true },
+        facade: { material: facade, cast: true, receive: true },
+        // The body already casts the building's shadow; the thin roof slab would only add shadow work (GPU-R10).
+        roof: { material: roof, cast: false, receive: true },
     };
 }
 
-const dummy = new THREE.Object3D();
-const tmpColor = new THREE.Color();
-
-/** Thin props that only cast on the high tier (render.js toggles castShadow on userData.smallCaster, GPU-R4). */
-function smallCaster(mesh) {
-    if (!mesh) return mesh;
-    mesh.castShadow = true;
-    mesh.userData.smallCaster = true;
-    return mesh;
+/** Plain surface attributes for the city builder from a colour and material numbers. */
+function flatSurface(color, roughness = 0.85, metalness = 0.05, emissive = undefined) {
+    return { color: color.isColor ? color : new THREE.Color(color), roughness, metalness, emissive };
 }
 
-function flushInstances(scene, geometry, material, list, { shadow = false, receive = false } = {}) {
-    if (!list.length) return null;
-    const mesh = new THREE.InstancedMesh(geometry, material, list.length);
-    list.forEach((item, index) => {
-        dummy.position.set(item.x, item.y, item.z);
-        dummy.rotation.set(0, item.ry ?? 0, 0);
-        dummy.scale.set(item.sx ?? 1, item.sy ?? 1, item.sz ?? 1);
-        dummy.updateMatrix();
-        mesh.setMatrixAt(index, dummy.matrix);
-        if (item.color) {
-            if (Array.isArray(item.color)) tmpColor.setRGB(item.color[0], item.color[1], item.color[2]);
-            else tmpColor.set(item.color);
-            mesh.setColorAt(index, tmpColor);
-        }
-    });
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    mesh.castShadow = shadow;
-    mesh.receiveShadow = receive;
-    mesh.frustumCulled = false;
-    scene.add(mesh);
-    return mesh;
+/** A horizontal quad (w across x, d along z) with its top at y, turned by ry. */
+function groundQuad(w, d, x, y, z, ry = 0) {
+    return new THREE.PlaneGeometry(w, d).rotateX(-Math.PI / 2).rotateY(ry).translate(x, y, z);
 }
 
 function canvasTexture(size, draw) {
@@ -75,28 +85,10 @@ function canvasTexture(size, draw) {
     return texture;
 }
 
-let hazardMaterial = null;
-function getHazardMaterial() {
-    if (!hazardMaterial) {
-        const map = canvasTexture(64, (ctx, size) => {
-            ctx.fillStyle = "#e8b923";
-            ctx.fillRect(0, 0, size, size);
-            ctx.fillStyle = "#16181b";
-            for (let i = -size; i < size * 2; i += 32) {
-                ctx.beginPath();
-                ctx.moveTo(i, 0);
-                ctx.lineTo(i + 16, 0);
-                ctx.lineTo(i + 16 - size, size);
-                ctx.lineTo(i - size, size);
-                ctx.fill();
-            }
-        });
-        map.repeat.set(1, 9);
-        hazardMaterial = createMaterial("#ffffff", { roughness: 0.7, metalness: 0.04 });
-        hazardMaterial.map = map;
-    }
-    return hazardMaterial;
-}
+// Hazard stripes as alternating yellow/black bands of vertex colour (was a texture: 9 repeats of 2 + 2 bands).
+const HAZARD_YELLOW = flatSurface("#e8b923", 0.7, 0.04);
+const HAZARD_BLACK = flatSurface("#16181b", 0.7, 0.04);
+const HAZARD_BANDS = 36;
 
 let facadeTexture = null;
 let roofTexture = null;
@@ -205,122 +197,142 @@ function createWaterMaterial() {
     }));
 }
 
+// Math.random draws the Phase 3 world build took from the game's stream (three's object uuids; the first build
+// also created 14 cached textures and materials). The build now runs on its own generator and the game stream
+// skips exactly these draws, so a seeded run (tests, ?bench poses) plays the same scenario as the Phase 3
+// baseline it is measured against. Phase 4b's new city may drop this.
+const LEGACY_WORLD_DRAWS = Object.freeze({ first: 5292, again: 5236 });
+let worldBuilds = 0;
+
+/**
+ * Builds the city. three draws every object's uuid from Math.random, so the build runs on its own generator:
+ * the game's (seeded) random stream must not depend on how many objects the city mesh happens to create.
+ */
 export function createWorld(scene, sharedMaterials) {
+    const gameRandom = Math.random;
+    Math.random = mulberry32(WORLD_SEED ^ 0x1d5);
+    try {
+        return buildWorld(scene, sharedMaterials);
+    } finally {
+        Math.random = gameRandom;
+        const draws = worldBuilds === 0 ? LEGACY_WORLD_DRAWS.first : LEGACY_WORLD_DRAWS.again;
+        worldBuilds += 1;
+        for (let i = 0; i < draws; i += 1) gameRandom();
+    }
+}
+
+function buildWorld(scene, sharedMaterials) {
     random = mulberry32(WORLD_SEED);
     sink = createSink();
+    city = createCityMeshBuilder({ buckets: createCityBuckets(sharedMaterials) });
+    props = createPropBuilder();
+    windowMaterial = new THREE.MeshBasicMaterial({ name: "city:windows", color: "#ffffff", vertexColors: true });
+    windowMaterial.userData.cityMerge = "self";
+    neonMaterial = new THREE.MeshBasicMaterial({ name: "city:neon", color: "#ffffff", vertexColors: true, side: THREE.DoubleSide });
+    neonMaterial.userData.cityMerge = "self";
     const buildings = [];
     const obstacles = [];
+    // Container stacks: oriented boxes (DRIVE-7), checked like buildings by every car.
+    const obbs = [];
     const objects = [];
     const shortcutZones = [];
     const scannerZones = [];
     const districtMaterials = createDistrictMaterials(sharedMaterials);
+    // Shared by many props and chunks: never disposed with one of them (GPU-R15).
+    markShared(...Object.values(districtMaterials));
+    const propHandles = defineProps(districtMaterials);
     const waterMaterial = createWaterMaterial();
+    waterMaterial.name = "city:water";
+    waterMaterial.userData.cityMerge = "self";
     districtMaterials.harborWater = waterMaterial;
+    const { size, streets, streetWidth } = CONFIG.map;
 
-    const ground = new THREE.Mesh(
-        new THREE.BoxGeometry(CONFIG.map.size + 32, 0.28, CONFIG.map.size + 32),
-        sharedMaterials.grass
-    );
-    ground.position.y = -0.16;
-    ground.receiveShadow = true;
-    scene.add(ground);
+    // Ground plane: top at HEIGHTS.ground, 16 m past the map edge on every side.
+    const groundHalf = size / 2 + 16;
+    const grass = sharedMaterials.grass;
+    city.addBox("flat", -groundHalf, groundHalf, -groundHalf, groundHalf, HEIGHTS.ground - 0.28, HEIGHTS.ground, flatSurface(grass.color, grass.roughness, grass.metalness));
 
-    const asphaltTexture = createAsphaltTexture();
-    asphaltTexture.repeat.set(1, 24);
-    sharedMaterials.asphalt.map = asphaltTexture;
-    sharedMaterials.asphalt.needsUpdate = true;
-    const asphaltAcross = sharedMaterials.asphalt.clone();
-    asphaltAcross.map = asphaltTexture.clone();
-    asphaltAcross.map.repeat.set(24, 1);
-    asphaltAcross.map.needsUpdate = true;
-    const asphaltMaterials = [sharedMaterials.asphalt, asphaltAcross];
-
-    for (const sx of CONFIG.map.streets) {
-        const road = new THREE.Mesh(new THREE.BoxGeometry(CONFIG.map.streetWidth, 0.08, CONFIG.map.size + 16), sharedMaterials.asphalt);
-        road.position.set(sx, 0.01, 0);
-        road.receiveShadow = true;
-        scene.add(road);
+    // Roads: the vertical roads run through, the horizontal ones stop at every crossing, so no two road tops
+    // overlap (they share HEIGHTS.road). Planar uv: one asphalt tile per ROAD_TILE metres along the road.
+    const roadHalf = (size + 16) / 2;
+    const halfStreet = streetWidth / 2;
+    for (const sx of streets) {
+        city.addBox("asphalt", sx - halfStreet, sx + halfStreet, -roadHalf, roadHalf, HEIGHTS.ground, HEIGHTS.road, undefined, { uvTile: { x: streetWidth, z: ROAD_TILE } });
         addRoadMarkings(true, sx);
     }
-
-    for (const sz of CONFIG.map.streets) {
-        const road = new THREE.Mesh(new THREE.BoxGeometry(CONFIG.map.size + 16, 0.09, CONFIG.map.streetWidth), asphaltAcross);
-        road.position.set(0, 0.02, sz);
-        road.receiveShadow = true;
-        scene.add(road);
+    const crossings = [-roadHalf, ...streets.flatMap((sx) => [sx - halfStreet, sx + halfStreet]), roadHalf];
+    for (const sz of streets) {
+        for (let i = 0; i < crossings.length; i += 2) {
+            city.addBox("asphalt", crossings[i], crossings[i + 1], sz - halfStreet, sz + halfStreet, HEIGHTS.ground, HEIGHTS.road, undefined, { uvTile: { x: ROAD_TILE, z: streetWidth } });
+        }
         addRoadMarkings(false, sz);
     }
 
     for (const bx of CONFIG.map.blockCenters) {
         for (const bz of CONFIG.map.blockCenters) {
             const district = getDistrictForPosition(bx, bz);
-            const surface = createDistrictSurface(district, districtMaterials);
-            surface.position.set(bx, surface.position.y, bz);
-            scene.add(surface);
+            addDistrictSurface(district, districtMaterials, bx, bz);
 
             if (district.id === "downtown") {
-                decorateDowntownBlock(scene, objects, buildings, obstacles, districtMaterials, bx, bz);
+                decorateDowntownBlock(buildings, obstacles, districtMaterials, bx, bz);
             } else if (district.id === "industrial") {
-                decorateIndustrialBlock(scene, objects, buildings, obstacles, districtMaterials, bx, bz);
+                decorateIndustrialBlock(buildings, obstacles, obbs, districtMaterials, bx, bz);
             } else if (district.id === "park") {
-                decorateParkBlock(scene, objects, buildings, obstacles, shortcutZones, districtMaterials, bx, bz);
+                decorateParkBlock(buildings, obstacles, shortcutZones, districtMaterials, bx, bz);
             } else {
-                decorateHarborBlock(scene, objects, buildings, obstacles, districtMaterials, bx, bz);
+                decorateHarborBlock(buildings, obstacles, obbs, districtMaterials, bx, bz);
             }
         }
     }
 
-    for (const sx of CONFIG.map.streets) {
-        for (const sz of CONFIG.map.streets) {
+    for (const sx of streets) {
+        for (const sz of streets) {
             const district = getDistrictForPosition(sx, sz);
             const lampTint = LAMP_TINTS[district.id] ?? district.color;
-            createLamp(scene, obstacles, sx + 8.8, sz + 8.8, lampTint);
-            createLamp(scene, obstacles, sx - 8.8, sz - 8.8, lampTint);
+            createLamp(obstacles, sx + 8.8, sz + 8.8, lampTint);
+            createLamp(obstacles, sx - 8.8, sz - 8.8, lampTint);
         }
     }
 
-    for (const poi of POIS) {
-        const marker = createPoiMarker(poi);
-        scene.add(marker);
-        objects.push(marker);
-    }
+    for (const poi of POIS) city.addObject(createPoiMarker(poi));
 
-    // Harbor: large water base plane under the entire quadrant
-    const harborBase = new THREE.Mesh(new THREE.BoxGeometry(CONFIG.map.size / 2 - 4, 0.07, CONFIG.map.size / 2 - 4), waterMaterial);
-    harborBase.position.set(-CONFIG.map.size / 4, -0.08, -CONFIG.map.size / 4);
-    harborBase.receiveShadow = true;
-    scene.add(harborBase);
-    objects.push(harborBase);
+    // Harbor: open water on the ground layer west and north of the quay edge, out to the ground edge (was buried
+    // under the ground plane, GPU-R7); the moored ship floats in it. Inside the quay edge a dock-grey quay covers
+    // the ground between the harbour roads and blocks, so the street lamps stand on land.
+    const harborWaterTop = OVERLAYS.harborWater.top;
+    const { inner, quayEdge, outer } = HARBOR;
+    city.addBox(waterMaterial, outer, quayEdge, outer, inner, harborWaterTop - 0.05, harborWaterTop, undefined, { uvTile: WATER_TILE });
+    city.addBox(waterMaterial, quayEdge, inner, outer, quayEdge, harborWaterTop - 0.05, harborWaterTop, undefined, { uvTile: WATER_TILE });
+    city.addBox("flat", quayEdge, inner, quayEdge, inner, HEIGHTS.ground, OVERLAYS.harborQuay.top, surfaceOfMaterial(districtMaterials.harborDock));
 
     // Downtown: central landmark tower (skyline anchor)
-    const downtownTower = createLandmarkTower(scene, 38, 38);
-    objects.push(downtownTower);
+    city.addObject(createLandmarkTower(38, 38));
     buildings.push({ x: 38, z: 38, hw: 5.5, hd: 5.5, h: 52 });
 
-    // Industrial: tall smokestack with point light
-    createSmokestack(scene, objects, -38, 38);
+    // Industrial: tall smokestack
+    city.addObject(createSmokestack(-38, 38));
 
-    // Park: large central lake
-    const parkLake = new THREE.Mesh(new THREE.CylinderGeometry(10, 10.5, 0.1, 32), waterMaterial);
-    parkLake.scale.z = 0.72;
-    parkLake.position.set(35, -0.02, -35);
-    parkLake.receiveShadow = true;
-    scene.add(parkLake);
-    objects.push(parkLake);
+    // Park: the lake lies on the corner park block's lawn, in its free quarter (PARK_LAKE), under ponds and paths (it used to sit under the ground's top, mostly buried by the block, GPU-R7).
+    const parkLake = new THREE.Mesh(new THREE.CylinderGeometry(PARK_LAKE.radius, PARK_LAKE.radius, 0.06, 32), waterMaterial);
+    parkLake.scale.z = PARK_LAKE.scaleZ;
+    parkLake.position.set(PARK_LAKE.x, OVERLAYS.parkLake.top - 0.03, PARK_LAKE.z);
+    city.addObject(parkLake);
 
-    // Harbor: extra dock water accent strips near edges
-    const dockWaterEast = new THREE.Mesh(new THREE.BoxGeometry(6, 0.07, CONFIG.map.size / 2 - 2), waterMaterial);
-    dockWaterEast.position.set(-CONFIG.map.size / 2 + 3, -0.06, -CONFIG.map.size / 4);
-    scene.add(dockWaterEast);
-    const dockWaterNorth = new THREE.Mesh(new THREE.BoxGeometry(CONFIG.map.size / 2 - 2, 0.07, 6), waterMaterial);
-    dockWaterNorth.position.set(-CONFIG.map.size / 4, -0.06, -CONFIG.map.size / 2 + 3);
-    scene.add(dockWaterNorth);
-
-    createShip(scene, objects);
+    city.addObject(createShip());
     createScannerZones(scene, scannerZones);
 
     addStreetFurniture();
-    const handles = flushWorldInstances(scene, sharedMaterials);
+    const builtProps = props.build(scene);
+    objects.push(builtProps.group);
+    props = null;
+    flushBuildingEmitters();
+    const cityMesh = city.build(scene);
+    objects.push(cityMesh.group);
+    city = null;
+    const handles = propHandles;
+    const asphaltMaterial = sharedMaterials.asphalt;
+    const windows = windowMaterial;
+    const neonSigns = neonMaterial;
     const waterBump = waterMaterial.bumpMap;
     let visualTime = 0;
     const WINDOW_DAY = new THREE.Color(0.3, 0.42, 0.52);
@@ -330,18 +342,16 @@ export function createWorld(scene, sharedMaterials) {
     function updateVisuals(dt, night, wet) {
         visualTime += dt;
         waterBump.offset.set(visualTime * 0.012, visualTime * 0.02);
-        handles.windowMaterial.color.copy(WINDOW_DAY).lerp(WINDOW_NIGHT, night);
+        windows.color.copy(WINDOW_DAY).lerp(WINDOW_NIGHT, night);
         const neon = 0.08 + night * 1.5;
-        handles.neonMaterial.color.setRGB(neon, neon, neon);
+        neonSigns.color.setRGB(neon, neon, neon);
         for (let i = 0; i < 2; i += 1) {
             const pulse = Math.sin(visualTime * 3.2 + i * Math.PI) > 0.2 ? 1 : 0.12;
             const level = (0.5 + night * 2.5) * pulse;
             handles.beaconMaterials[i].color.setRGB(level, level * 0.1, level * 0.1);
         }
-        for (const asphalt of asphaltMaterials) {
-            asphalt.roughness = 0.92 - wet * 0.62;
-            asphalt.metalness = 0.03 + wet * 0.2;
-        }
+        asphaltMaterial.roughness = 0.92 - wet * 0.62;
+        asphaltMaterial.metalness = 0.03 + wet * 0.2;
         // Dry puddles leave the render lists entirely (GPU-R8).
         if (handles.puddleMaterial) setFadeOpacity(handles.puddleMaterial, wet * 0.85);
     }
@@ -349,9 +359,32 @@ export function createWorld(scene, sharedMaterials) {
     const grid = {
         buildings: buildGrid(buildings, 6),
         obstacles: buildGrid(obstacles, 8),
+        // Margin 8 like the props: the crane cover check (systems.js) looks 7.2 m around a dock stack.
+        obbs: buildGrid(obbs, 8),
     };
+    const lamps = obstacles.filter((obstacle) => obstacle.type === "lamp");
 
-    return { buildings, obstacles, objects, pointsOfInterest: POIS, districts: DISTRICTS, shortcutZones, scannerZones, grid, updateVisuals };
+    /** A destroyed prop leaves the picture (instances scaled to 0) but keeps its slot and its grid entry. */
+    function hideObstacle(obstacle) {
+        if (obstacle.instances) builtProps.hide(obstacle.instances);
+    }
+
+    /** Brings every destroyed prop back (reset between runs, BUG-RESET1). Returns how many came back. */
+    function restoreObstacles() {
+        let restored = 0;
+        for (const obstacle of obstacles) {
+            if (!obstacle.destroyed) continue;
+            obstacle.destroyed = false;
+            if (obstacle.instances) builtProps.show(obstacle.instances);
+            restored += 1;
+        }
+        return restored;
+    }
+
+    return {
+        buildings, obstacles, obbs, lamps, objects, pointsOfInterest: POIS, districts: DISTRICTS, shortcutZones, scannerZones, grid,
+        updateVisuals, hideObstacle, restoreObstacles, cityMesh, props: builtProps,
+    };
 }
 
 export function insideBuilding(world, x, z, radius) {
@@ -368,6 +401,7 @@ export function insideBuilding(world, x, z, radius) {
     return false;
 }
 
+/** Pushes an NPC circle out of the buildings and the container boxes near it; returns whether it touched one. */
 export function pushOutBuildings(world, pos, radius) {
     let hit = false;
     const buildings = buildingsNear(world, pos.x, pos.z);
@@ -397,6 +431,8 @@ export function pushOutBuildings(world, pos, radius) {
             pos.z += (dz / distance) * overlap;
         }
     }
+    // Container stacks are oriented boxes (DRIVE-7): traffic, police and racers slide along them too.
+    if (pushOutObbs(world, pos, radius)) hit = true;
     return hit;
 }
 
@@ -445,22 +481,21 @@ function createDistrictMaterials(sharedMaterials) {
     };
 }
 
-function createDistrictSurface(district, materials) {
+/** The block's ground slab from the ground up to HEIGHTS.block. */
+function addDistrictSurface(district, materials, bx, bz) {
     let material = materials.downtown;
     if (district.id === "industrial") material = materials.industrial;
     else if (district.id === "park") material = materials.parkGrass;
     else if (district.id === "harbor") material = materials.harborDock;
-
-    const base = new THREE.Mesh(
-        new THREE.BoxGeometry(CONFIG.map.blockSize, 0.16, CONFIG.map.blockSize),
-        material
-    );
-    base.position.y = 0.09;
-    base.receiveShadow = true;
-    return base;
+    const half = CONFIG.map.blockSize / 2;
+    city.addBox("flat", bx - half, bx + half, bz - half, bz + half, HEIGHTS.ground, HEIGHTS.block, surfaceOfMaterial(material));
 }
 
-function decorateDowntownBlock(scene, objects, buildings, obstacles, materials, bx, bz) {
+function surfaceOfMaterial(material) {
+    return flatSurface(material.color, material.roughness, material.metalness);
+}
+
+function decorateDowntownBlock(buildings, obstacles, materials, bx, bz) {
     const slots = shuffle([
         { x: -4.6, z: -4.8 },
         { x: 4.5, z: -4.7 },
@@ -477,7 +512,7 @@ function decorateDowntownBlock(scene, objects, buildings, obstacles, materials, 
         const height = 14 + random() * 10;
         const x = bx + slot.x + (random() - 0.5) * 0.8;
         const z = bz + slot.z + (random() - 0.5) * 0.8;
-        const tower = createBuilding(width, depth, height, x, z, {
+        createBuilding(width, depth, height, x, z, {
             baseHue: 0.57 + random() * 0.05,
             saturation: 0.16,
             lightness: 0.34 + random() * 0.1,
@@ -486,8 +521,6 @@ function decorateDowntownBlock(scene, objects, buildings, obstacles, materials, 
             neon: true,
             antenna: true,
         });
-        scene.add(tower);
-        objects.push(tower);
         buildings.push({ x, z, hw: width / 2 + BUILDING_PAD, hd: depth / 2 + BUILDING_PAD, h: height });
     }
 
@@ -495,30 +528,26 @@ function decorateDowntownBlock(scene, objects, buildings, obstacles, materials, 
         new THREE.BoxGeometry(CONFIG.map.blockSize * 0.18, 0.22, CONFIG.map.blockSize * 0.74),
         createMaterial("#5d676f", { roughness: 0.78, metalness: 0.1 })
     );
-    median.position.set(bx, 0.14, bz);
-    median.receiveShadow = true;
-    scene.add(median);
-    objects.push(median);
+    median.position.set(bx, HEIGHTS.block + 0.11, bz);
+    city.addObject(median);
 
     for (let index = 0; index < 3; index += 1) {
         const x = bx + (random() - 0.5) * (CONFIG.map.blockSize - 2.5);
         const z = bz + (random() - 0.5) * (CONFIG.map.blockSize - 2.5);
-        if (!insideBuilding({ buildings }, x, z, 1.4)) {
-            const prop = createStreetProp(x, z, index, materials.kioskAccent);
-            scene.add(prop);
-            objects.push(prop);
-            appendObstacleFromMesh(obstacles, prop, x, z);
-        }
+        if (!insideBuilding({ buildings }, x, z, 1.4)) obstacles.push(createStreetProp(x, z, index));
     }
 }
 
-function decorateIndustrialBlock(scene, objects, buildings, obstacles, materials, bx, bz) {
-    const stripeMat = getHazardMaterial();
+function decorateIndustrialBlock(buildings, obstacles, obbs, materials, bx, bz) {
+    // Hazard stripes lie on the lot as an overlay (they used to sit under the block top, GPU-R7).
+    const stripeLength = CONFIG.map.blockSize * 0.8;
+    const band = stripeLength / HAZARD_BANDS;
+    const stripeTop = OVERLAYS.hazardStripe.top;
     for (const offset of [-3.8, 0, 3.8]) {
-        const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.03, CONFIG.map.blockSize * 0.8), stripeMat);
-        stripe.position.set(bx + offset, 0.11, bz);
-        stripe.receiveShadow = true;
-        scene.add(stripe);
+        for (let i = 0; i < HAZARD_BANDS; i += 1) {
+            const z = bz - stripeLength / 2 + (i + 0.5) * band;
+            city.addGeometry("flat", groundQuad(0.28, band, bx + offset, stripeTop, z), i % 2 ? HAZARD_BLACK : HAZARD_YELLOW, { count: i === 0 });
+        }
     }
 
     {
@@ -527,9 +556,8 @@ function decorateIndustrialBlock(scene, objects, buildings, obstacles, materials
         const tank = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.5, 3.6, 18), createMaterial("#8b939a", { roughness: 0.4, metalness: 0.55 }));
         tank.position.set(tankX, 1.9, tankZ);
         tank.castShadow = true;
-        scene.add(tank);
-        objects.push(tank);
-        obstacles.push({ x: tankX, z: tankZ, radius: 1.7, type: "tank", label: "Tank", reward: 0, color: "#8b939a", mesh: tank });
+        city.addObject(tank);
+        obstacles.push({ x: tankX, z: tankZ, radius: 1.7, type: "tank", label: "Tank", reward: 0, color: "#8b939a" });
     }
 
     const warehouseCount = 1 + Math.floor(random() * 2);
@@ -546,21 +574,18 @@ function decorateIndustrialBlock(scene, objects, buildings, obstacles, materials
         const height = 5.4 + random() * 3.6;
         const x = bx + slot.x;
         const z = bz + slot.z;
-        const warehouse = createBuilding(width, depth, height, x, z, {
+        createBuilding(width, depth, height, x, z, {
             baseHue: 0.08 + random() * 0.04,
             saturation: 0.1,
             lightness: 0.38 + random() * 0.06,
             roofColor: "#252a30",
             windowKind: "warm",
         });
-        scene.add(warehouse);
-        objects.push(warehouse);
         buildings.push({ x, z, hw: width / 2 + BUILDING_PAD, hd: depth / 2 + BUILDING_PAD, h: height });
         const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, width, 8), createMaterial("#b8692f", { roughness: 0.5, metalness: 0.5 }));
         pipe.rotation.z = Math.PI / 2;
         pipe.position.set(x, 2.4, z + depth / 2 + 0.28);
-        scene.add(pipe);
-        objects.push(pipe);
+        city.addObject(pipe);
     }
 
     const stacks = 3 + Math.floor(random() * 2);
@@ -569,42 +594,36 @@ function decorateIndustrialBlock(scene, objects, buildings, obstacles, materials
         const z = bz + (random() - 0.5) * (CONFIG.map.blockSize - 5);
         if (insideBuilding({ buildings }, x, z, 1.6)) continue;
         const stack = createContainerStack(x, z, materials, 2 + Math.floor(random() * 2));
-        scene.add(stack.mesh);
-        objects.push(stack.mesh);
-        obstacles.push({ x, z, radius: stack.radius, type: "containerStack", label: "Container", reward: 0, color: "#7fa0b2", mesh: stack.mesh });
+        city.addObject(stack.mesh);
+        obbs.push(createObb({ ...stack.box, type: "containerStack", label: "Container", color: "#7fa0b2" }));
     }
 
     for (let index = 0; index < 4; index += 1) {
         const x = bx + (random() - 0.5) * (CONFIG.map.blockSize - 3);
         const z = bz + (random() - 0.5) * (CONFIG.map.blockSize - 3);
         if (insideBuilding({ buildings }, x, z, 1.2)) continue;
-        const prop = random() < 0.55
+        obstacles.push(random() < 0.55
             ? createCrateStackProp(x, z, 2 + Math.floor(random() * 2))
-            : createConstructionBeacon(x, z, index);
-        scene.add(prop);
-        objects.push(prop);
-        appendObstacleFromMesh(obstacles, prop, x, z);
+            : createConstructionBeacon(x, z, index));
     }
 
-    const fence = createFenceSegment(bx, bz - 6.1, "x", 4 + Math.floor(random() * 2));
-    scene.add(fence);
-    objects.push(fence);
-    appendObstacleFromMesh(obstacles, fence, bx, bz - 6.1);
+    obstacles.push(createFenceSegment(bx, bz - 6.1, "x", 4 + Math.floor(random() * 2)));
 }
 
-function decorateParkBlock(scene, objects, buildings, obstacles, shortcutZones, materials, bx, bz) {
+function decorateParkBlock(buildings, obstacles, shortcutZones, materials, bx, bz) {
     const pathOffsetZ = (random() - 0.5) * 2;
+    // Paths and ponds are overlays on the lawn (they used to sit under the block top, GPU-R7). A pond sits half
+    // an overlay lower than the paths, so a path crossing it reads as a footbridge instead of z-fighting.
+    const pathY = OVERLAYS.parkPath.top - 0.02;
     const pathX = new THREE.Mesh(new THREE.BoxGeometry(CONFIG.map.blockSize * 0.9, 0.04, 2.4), materials.parkPath);
-    pathX.position.set(bx, 0.12, bz + pathOffsetZ);
-    pathX.receiveShadow = true;
-    scene.add(pathX);
+    pathX.position.set(bx, pathY, bz + pathOffsetZ);
+    city.addObject(pathX);
     shortcutZones.push({ x: bx, z: bz + pathOffsetZ, width: CONFIG.map.blockSize * 0.9, depth: 2.8 });
 
     const pathOffsetX = (random() - 0.5) * 2;
     const pathZ = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.04, CONFIG.map.blockSize * 0.9), materials.parkPath);
-    pathZ.position.set(bx + pathOffsetX, 0.12, bz);
-    pathZ.receiveShadow = true;
-    scene.add(pathZ);
+    pathZ.position.set(bx + pathOffsetX, pathY, bz);
+    city.addObject(pathZ);
     shortcutZones.push({ x: bx + pathOffsetX, z: bz, width: 2.8, depth: CONFIG.map.blockSize * 0.9 });
 
     if (random() < 0.55) {
@@ -613,16 +632,13 @@ function decorateParkBlock(scene, objects, buildings, obstacles, shortcutZones, 
             materials.harborWater
         );
         pond.scale.z = 1.35;
-        pond.position.set(bx + (random() - 0.5) * 5, 0.08, bz + (random() - 0.5) * 5);
-        pond.receiveShadow = true;
-        scene.add(pond);
-        objects.push(pond);
+        pond.position.set(bx + (random() - 0.5) * 5, OVERLAYS.pond.top - 0.04, bz + (random() - 0.5) * 5);
+        city.addObject(pond);
     }
 
     if (random() < 0.4) {
         const pavilion = createPavilion(bx + (random() - 0.5) * 3, bz + (random() - 0.5) * 3);
-        scene.add(pavilion);
-        objects.push(pavilion);
+        city.addObject(pavilion);
         obstacles.push({
             x: pavilion.position.x,
             z: pavilion.position.z,
@@ -631,7 +647,6 @@ function decorateParkBlock(scene, objects, buildings, obstacles, shortcutZones, 
             label: "Pavillon",
             reward: 0,
             color: "#d7cfb8",
-            mesh: pavilion,
         });
     }
 
@@ -639,7 +654,8 @@ function decorateParkBlock(scene, objects, buildings, obstacles, shortcutZones, 
         const benchX = bx + bxo;
         const benchZ = bz + bzo;
         if (insideBuilding({ buildings }, benchX, benchZ, 1.2)) continue;
-        sink.benches.push({ x: benchX, y: 0.2, z: benchZ, ry });
+        // The bench legs reach 0.05 m below the part origin: it stands on the lawn.
+        addDecor("bench", { x: benchX, y: surfaceHeightAt(benchX, benchZ) + 0.05, z: benchZ, ry });
         obstacles.push({ x: benchX, z: benchZ, radius: 0.9, type: "bench", label: "Bank", reward: 0, color: "#8a6a44" });
     }
 
@@ -654,39 +670,39 @@ function decorateParkBlock(scene, objects, buildings, obstacles, shortcutZones, 
     }
 
     if (random() < 0.55) {
-        const fence = createFenceSegment(bx + (random() - 0.5) * 4, bz + (random() - 0.5) * 4, random() < 0.5 ? "x" : "z", 3);
-        scene.add(fence);
-        objects.push(fence);
-        appendObstacleFromMesh(obstacles, fence, fence.position.x, fence.position.z);
+        obstacles.push(createFenceSegment(bx + (random() - 0.5) * 4, bz + (random() - 0.5) * 4, random() < 0.5 ? "x" : "z", 3));
     }
 }
 
-function decorateHarborBlock(scene, objects, buildings, obstacles, materials, bx, bz) {
+function decorateHarborBlock(buildings, obstacles, obbs, materials, bx, bz) {
     const isWestEdge = bx < -20;
     const isNorthEdge = bz < -20;
+    // Basin water on the dock as an overlay (it used to sit under the block top, GPU-R7). In the corner block
+    // the north basin starts where the west basin ends, so the two never overlap.
+    const waterTop = OVERLAYS.dockWater.top;
+    const basinHalfWidth = CONFIG.map.blockSize * 0.17;
+    const basinHalfLength = CONFIG.map.blockSize * 0.51;
+    const westBasinEnd = bx - 5.8 + basinHalfWidth;
 
     if (isWestEdge) {
-        const water = new THREE.Mesh(new THREE.BoxGeometry(CONFIG.map.blockSize * 0.34, 0.05, CONFIG.map.blockSize * 1.02), materials.harborWater);
-        water.position.set(bx - 5.8, 0.03, bz);
-        scene.add(water);
+        city.addBox(materials.harborWater, bx - 5.8 - basinHalfWidth, westBasinEnd, bz - basinHalfLength, bz + basinHalfLength, HEIGHTS.block, waterTop, undefined, { uvTile: WATER_TILE });
 
-        for (let i = -3; i <= 3; i += 1) sink.bollards.push({ x: bx - 2.9, y: 0.4, z: bz + i * 2.6 });
+        for (let i = -3; i <= 3; i += 1) addDecor("bollard", { x: bx - 2.9, y: 0.4, z: bz + i * 2.6 });
         const edge = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.26, CONFIG.map.blockSize * 0.96), materials.harborEdge);
         edge.position.set(bx - 2.6, 0.18, bz);
         edge.castShadow = true;
-        scene.add(edge);
+        city.addObject(edge);
     }
 
     if (isNorthEdge) {
-        const water = new THREE.Mesh(new THREE.BoxGeometry(CONFIG.map.blockSize * 1.02, 0.05, CONFIG.map.blockSize * 0.34), materials.harborWater);
-        water.position.set(bx, 0.03, bz - 5.8);
-        scene.add(water);
+        const fromX = isWestEdge ? westBasinEnd : bx - basinHalfLength;
+        city.addBox(materials.harborWater, fromX, bx + basinHalfLength, bz - 5.8 - basinHalfWidth, bz - 5.8 + basinHalfWidth, HEIGHTS.block, waterTop, undefined, { uvTile: WATER_TILE });
 
-        for (let i = -3; i <= 3; i += 1) sink.bollards.push({ x: bx + i * 2.6, y: 0.4, z: bz - 2.9 });
+        for (let i = -3; i <= 3; i += 1) addDecor("bollard", { x: bx + i * 2.6, y: 0.4, z: bz - 2.9 });
         const edge = new THREE.Mesh(new THREE.BoxGeometry(CONFIG.map.blockSize * 0.96, 0.26, 0.28), materials.harborEdge);
         edge.position.set(bx, 0.18, bz - 2.6);
         edge.castShadow = true;
-        scene.add(edge);
+        city.addObject(edge);
     }
 
     const warehouseWidth = 8 + random() * 2.4;
@@ -694,15 +710,13 @@ function decorateHarborBlock(scene, objects, buildings, obstacles, materials, bx
     const warehouseHeight = 5.6 + random() * 2.6;
     const warehouseX = bx + 3.3;
     const warehouseZ = bz + 2.2;
-    const warehouse = createBuilding(warehouseWidth, warehouseDepth, warehouseHeight, warehouseX, warehouseZ, {
+    createBuilding(warehouseWidth, warehouseDepth, warehouseHeight, warehouseX, warehouseZ, {
         baseHue: 0.56,
         saturation: 0.11,
         lightness: 0.42,
         roofColor: "#24303a",
         windowKind: "cool",
     });
-    scene.add(warehouse);
-    objects.push(warehouse);
     buildings.push({ x: warehouseX, z: warehouseZ, hw: warehouseWidth / 2 + BUILDING_PAD, hd: warehouseDepth / 2 + BUILDING_PAD, h: warehouseHeight });
 
     const stacks = 2 + Math.floor(random() * 3);
@@ -710,75 +724,87 @@ function decorateHarborBlock(scene, objects, buildings, obstacles, materials, bx
         const x = bx + (random() - 0.5) * 8 - 2;
         const z = bz + (random() - 0.5) * 7 + 1;
         if (insideBuilding({ buildings }, x, z, 1.6)) continue;
-        const stack = createContainerStack(x, z, materials, 2 + Math.floor(random() * 2));
-        scene.add(stack.mesh);
-        objects.push(stack.mesh);
-        obstacles.push({ x, z, radius: stack.radius, type: "dockContainer", label: "Dock-Container", reward: 0, color: "#5a8ba8", mesh: stack.mesh });
+        // Dock stacks stand a little askew (a fixed angle per slot: no extra draw from the world generator).
+        const stack = createContainerStack(x, z, materials, 2 + Math.floor(random() * 2), DOCK_STACK_YAWS[index % DOCK_STACK_YAWS.length]);
+        city.addObject(stack.mesh);
+        obbs.push(createObb({ ...stack.box, type: "dockContainer", label: "Dock-Container", color: "#5a8ba8" }));
     }
 
     if (random() < 0.8) {
         const crane = createDockCrane(bx - 3.6, bz + 3.5, materials.crane);
-        scene.add(crane);
-        objects.push(crane);
-        sink.beaconsA.push({ x: bx - 3.6 + 4.9, y: 7.6, z: bz + 3.5 });
-        sink.beaconsB.push({ x: bx - 3.6, y: 8.1, z: bz + 3.5 });
-        obstacles.push({ x: bx - 3.6, z: bz + 3.5, radius: 1.45, type: "crane", label: "Kran", reward: 0, color: "#d29549", mesh: crane });
+        city.addObject(crane);
+        addDecor("beaconA", { x: bx - 3.6 + 4.9, y: 7.6, z: bz + 3.5 });
+        addDecor("beaconB", { x: bx - 3.6, y: 8.1, z: bz + 3.5 });
+        obstacles.push({ x: bx - 3.6, z: bz + 3.5, radius: 1.45, type: "crane", label: "Kran", reward: 0, color: "#d29549" });
     }
 
     if (random() < 0.7) {
-        const ramp = createDockRamp(bx - 0.4, bz - 3.6, materials.ramp);
-        scene.add(ramp);
-        objects.push(ramp);
+        city.addObject(createDockRamp(bx - 0.4, bz - 3.6, materials.ramp));
     }
 
     for (let index = 0; index < 3; index += 1) {
         const x = bx + (random() - 0.5) * 9 - 1.5;
         const z = bz + (random() - 0.5) * 7 + 0.5;
         if (insideBuilding({ buildings }, x, z, 1.1)) continue;
-        const crate = createHarborCrateProp(x, z, index);
-        scene.add(crate);
-        objects.push(crate);
-        appendObstacleFromMesh(obstacles, crate, x, z);
+        obstacles.push(createHarborCrateProp(x, z, index));
     }
 }
 
+const MARKING_LENGTH = 2.8;
+
+/** Dashed centre line as overlay quads on the road; dashes that would lie in a crossing are left out. */
 function addRoadMarkings(vertical, pos) {
+    const line = sharedMarkingSurface();
+    const clearance = CONFIG.map.streetWidth / 2 + MARKING_LENGTH / 2;
+    const top = OVERLAYS.roadMarking.top;
+    let first = true;
     for (let value = -CONFIG.map.size / 2; value <= CONFIG.map.size / 2; value += 6) {
-        sink.markings.push({
-            x: vertical ? pos : value,
-            y: 0.09,
-            z: vertical ? value : pos,
-            ry: vertical ? 0 : Math.PI / 2,
-        });
+        if (CONFIG.map.streets.some((street) => Math.abs(value - street) < clearance)) continue;
+        const geometry = vertical ? groundQuad(0.22, MARKING_LENGTH, pos, top, value) : groundQuad(MARKING_LENGTH, 0.22, value, top, pos);
+        city.addGeometry("flat", geometry, line, { count: first });
+        first = false;
     }
+}
+
+let markingSurface = null;
+function sharedMarkingSurface() {
+    markingSurface ??= flatSurface("#eee9da", 0.5, 0);
+    return markingSurface;
 }
 
 function addStreetFurniture() {
     const width = CONFIG.map.streetWidth;
     const barCount = Math.floor(width / 0.95);
+    const crosswalk = flatSurface("#d8d4c6", 0.6, 0);
+    const crosswalkTop = OVERLAYS.crosswalk.top;
+    let first = true;
     for (const sx of CONFIG.map.streets) {
         for (const sz of CONFIG.map.streets) {
             for (const dir of [-1, 1]) {
                 const offset = width / 2 + 1.5;
                 for (let i = 0; i < barCount; i += 1) {
                     const across = (i - (barCount - 1) / 2) * 0.95;
-                    sink.crosswalks.push({ x: sx + dir * offset, y: 0.12, z: sz + across, ry: 0 });
-                    sink.crosswalks.push({ x: sx + across, y: 0.12, z: sz + dir * offset, ry: Math.PI / 2 });
+                    city.addGeometry("flat", groundQuad(1.7, 0.5, sx + dir * offset, crosswalkTop, sz + across), crosswalk, { count: first });
+                    city.addGeometry("flat", groundQuad(0.5, 1.7, sx + across, crosswalkTop, sz + dir * offset), crosswalk, { count: false });
+                    first = false;
                 }
             }
         }
     }
+    // Sidewalk ring on every non-park block: from the block top up to HEIGHTS.sidewalk.
     const half = CONFIG.map.blockSize / 2;
+    const ring = SIDEWALK_WIDTH;
     for (const bx of CONFIG.map.blockCenters) {
         for (const bz of CONFIG.map.blockCenters) {
             const id = getDistrictForPosition(bx, bz).id;
             if (id === "park") continue;
-            const inset = 0.55;
-            const shade = id === "harbor" ? "#7c8791" : "#9a978f";
-            sink.sidewalks.push({ x: bx, y: 0.19, z: bz - half + inset, sx: CONFIG.map.blockSize, sz: 1.1, color: shade });
-            sink.sidewalks.push({ x: bx, y: 0.19, z: bz + half - inset, sx: CONFIG.map.blockSize, sz: 1.1, color: shade });
-            sink.sidewalks.push({ x: bx - half + inset, y: 0.19, z: bz, sx: 1.1, sz: CONFIG.map.blockSize - 2.2, color: shade });
-            sink.sidewalks.push({ x: bx + half - inset, y: 0.19, z: bz, sx: 1.1, sz: CONFIG.map.blockSize - 2.2, color: shade });
+            const shade = flatSurface(id === "harbor" ? "#7c8791" : "#9a978f", 0.78, 0.02);
+            const bottom = HEIGHTS.block;
+            const top = HEIGHTS.sidewalk;
+            city.addBox("flat", bx - half, bx + half, bz - half, bz - half + ring, bottom, top, shade);
+            city.addBox("flat", bx - half, bx + half, bz + half - ring, bz + half, bottom, top, shade);
+            city.addBox("flat", bx - half, bx - half + ring, bz - half + ring, bz + half - ring, bottom, top, shade);
+            city.addBox("flat", bx + half - ring, bx + half, bz - half + ring, bz + half - ring, bottom, top, shade);
         }
     }
     for (let i = 0; i < 46; i += 1) {
@@ -787,9 +813,10 @@ function addStreetFurniture() {
         const along = (random() - 0.5) * (CONFIG.map.size - 16);
         const across = (random() - 0.5) * (width - 1.6);
         const size = 0.9 + random() * 1.4;
-        sink.puddles.push({
+        addDecor("puddle", {
             x: onVertical ? street + across : along,
-            y: 0.115,
+            // Between the asphalt and the markings (the puddle layer is transparent and fades out when dry).
+            y: OVERLAYS.puddle.top,
             z: onVertical ? along : street + across,
             ry: random() * Math.PI,
             sx: size * (1.2 + random() * 0.8),
@@ -798,53 +825,58 @@ function addStreetFurniture() {
     }
 }
 
-function flushWorldInstances(scene, sharedMaterials) {
-    const handles = {};
+// Emissive share of the instance colour for parts whose glow differs per instance (props.js instanceEmissive).
+const BULB_GLOW = 0.82;
+const SIGN_GLOW = 0.06;
 
-    handles.markings = flushInstances(scene, new THREE.BoxGeometry(0.22, 0.045, 2.8), sharedMaterials.line, sink.markings, { receive: true });
+/**
+ * Every prop part as a shared geometry and material (GPU-R15: built once, marked shared). Thin parts are small
+ * casters (no shadow on low and mobile, GPU-R10). Returns the handles updateVisuals animates.
+ */
+function defineProps(materials) {
+    const part = (key, geometry, material, options = {}) => {
+        markShared(geometry, material);
+        props.definePart(key, { geometry, material, ...options });
+    };
+    const white = (roughness, metalness) => createMaterial("#ffffff", { roughness, metalness });
 
-    const crosswalkMat = new THREE.MeshStandardMaterial({ color: "#d8d4c6", roughness: 0.6 });
-    handles.crosswalks = flushInstances(scene, new THREE.BoxGeometry(1.7, 0.03, 0.5), crosswalkMat, sink.crosswalks, { receive: true });
+    // Street lamps: pole and bulb; the light pool is a splat (lampPoolType).
+    part("lampPole", new THREE.CylinderGeometry(0.08, 0.12, 4.5, 8), createMaterial("#10151c", { roughness: 0.45, metalness: 0.25 }), { cast: true, smallCaster: true });
+    part("lampBulb", new THREE.SphereGeometry(0.28, 10, 8), instanceEmissive(white(0.38, 0.25), BULB_GLOW));
 
-    const sidewalkMat = new THREE.MeshStandardMaterial({ color: "#ffffff", roughness: 0.78, metalness: 0.02 });
-    handles.sidewalks = flushInstances(scene, new THREE.BoxGeometry(1, 0.06, 1), sidewalkMat, sink.sidewalks, { receive: true });
+    // Destructible street props.
+    part("kioskBase", new THREE.BoxGeometry(1.6, 0.72, 1.05), createMaterial("#26313a", { roughness: 0.64, metalness: 0.18 }), { cast: true });
+    part("kioskTop", new THREE.BoxGeometry(1.76, 0.12, 1.18), materials.kioskAccent);
+    part("signPost", new THREE.CylinderGeometry(0.08, 0.12, 2.9, 8), createMaterial("#151a21", { roughness: 0.5, metalness: 0.4 }), { cast: true, smallCaster: true });
+    part("signBoard", new THREE.BoxGeometry(2.3, 1.0, 0.14), instanceEmissive(white(0.24, 0.22), SIGN_GLOW));
+    part("dumpster", new THREE.BoxGeometry(2.2, 0.88, 1.35), createMaterial("#7b8790", { roughness: 0.72, metalness: 0.08 }), { cast: true });
+    part("dumpsterLid", new THREE.BoxGeometry(2.32, 0.12, 1.45), createMaterial("#10151c", { roughness: 0.5, metalness: 0.28 }));
+    part("crate", new THREE.BoxGeometry(1.15, 0.72, 1.15), createMaterial("#9a6d42", { roughness: 0.84, metalness: 0.04 }), { cast: true, receive: true });
+    part("fencePost", new THREE.BoxGeometry(0.14, 1.2, 0.14), createMaterial("#3e454d", { roughness: 0.66, metalness: 0.16 }), { cast: true, smallCaster: true });
+    // A unit-long rail along x, scaled to the fence length (turned for fences along z).
+    part("fenceRail", new THREE.BoxGeometry(1, 0.09, 0.12), createMaterial("#9eb2bd", { roughness: 0.38, metalness: 0.24 }), { cast: true, smallCaster: true });
+    part("beaconCone", new THREE.ConeGeometry(0.34, 0.82, 12), createMaterial("#ff9c45", { roughness: 0.48, metalness: 0.08 }), { cast: true, smallCaster: true });
+    part("beaconBand", new THREE.CylinderGeometry(0.24, 0.3, 0.12, 12), white(0.3, 0.16));
 
-    // One shared emissive-style material for every window; colour is raised at night so bloom picks it up.
-    const windowMaterial = new THREE.MeshBasicMaterial({ color: "#ffffff" });
-    handles.windowMaterial = windowMaterial;
-    handles.windows = flushInstances(scene, new THREE.BoxGeometry(0.55, 0.85, 0.08), windowMaterial, sink.windows);
-
-    const neonMaterial = new THREE.MeshBasicMaterial({ color: "#ffffff", side: THREE.DoubleSide });
-    handles.neonMaterial = neonMaterial;
-    handles.neon = flushInstances(scene, new THREE.PlaneGeometry(1, 1), neonMaterial, sink.neon);
-
-    const darkMetal = new THREE.MeshStandardMaterial({ color: "#2a323a", roughness: 0.5, metalness: 0.6 });
-    smallCaster(flushInstances(scene, new THREE.CylinderGeometry(0.05, 0.08, 1, 6), darkMetal, sink.antennas, { shadow: true }));
-
+    // Decor.
+    part("antenna", new THREE.CylinderGeometry(0.05, 0.08, 1, 6), new THREE.MeshStandardMaterial({ color: "#2a323a", roughness: 0.5, metalness: 0.6 }), { cast: true, smallCaster: true });
     const beaconGeometry = new THREE.SphereGeometry(0.22, 8, 6);
-    handles.beaconMaterials = [
-        new THREE.MeshBasicMaterial({ color: "#ff2a2a" }),
-        new THREE.MeshBasicMaterial({ color: "#ff2a2a" }),
-    ];
-    flushInstances(scene, beaconGeometry, handles.beaconMaterials[0], sink.beaconsA);
-    flushInstances(scene, beaconGeometry, handles.beaconMaterials[1], sink.beaconsB);
-
-    flushInstances(scene, new THREE.CylinderGeometry(0.2, 0.32, 2.2, 8), new THREE.MeshStandardMaterial({ color: "#77583a", roughness: 0.8 }), sink.trunks, { shadow: true });
-    const crownMat = new THREE.MeshStandardMaterial({ color: "#ffffff", roughness: 0.78 });
-    flushInstances(scene, new THREE.SphereGeometry(1.7, 12, 10), crownMat, sink.crownsSphere, { shadow: true, receive: true });
-    flushInstances(scene, new THREE.ConeGeometry(1.4, 3.6, 10), crownMat, sink.crownsCone, { shadow: true, receive: true });
-
-    smallCaster(flushInstances(scene, new THREE.CylinderGeometry(0.18, 0.22, 0.8, 8), new THREE.MeshStandardMaterial({ color: "#c9a23a", roughness: 0.5, metalness: 0.4 }), sink.bollards, { shadow: true }));
-
+    const beaconMaterials = [new THREE.MeshBasicMaterial({ color: "#ff2a2a" }), new THREE.MeshBasicMaterial({ color: "#ff2a2a" })];
+    part("beaconA", beaconGeometry, beaconMaterials[0]);
+    part("beaconB", beaconGeometry, beaconMaterials[1]);
+    part("trunk", new THREE.CylinderGeometry(0.2, 0.32, 2.2, 8), new THREE.MeshStandardMaterial({ color: "#77583a", roughness: 0.8 }), { cast: true, smallCaster: true });
+    const crownMaterial = new THREE.MeshStandardMaterial({ color: "#ffffff", roughness: 0.78 });
+    part("crownSphere", new THREE.SphereGeometry(1.7, 12, 10), crownMaterial, { cast: true, receive: true });
+    part("crownCone", new THREE.ConeGeometry(1.4, 3.6, 10), crownMaterial, { cast: true, receive: true });
+    part("bollard", new THREE.CylinderGeometry(0.18, 0.22, 0.8, 8), new THREE.MeshStandardMaterial({ color: "#c9a23a", roughness: 0.5, metalness: 0.4 }), { cast: true, smallCaster: true });
     const benchGeometry = mergeGeometries([
         new THREE.BoxGeometry(1.6, 0.12, 0.5).translate(0, 0.28, 0),
         new THREE.BoxGeometry(1.6, 0.5, 0.1).translate(0, 0.6, -0.24),
         new THREE.BoxGeometry(0.1, 0.3, 0.45).translate(-0.7, 0.1, 0),
         new THREE.BoxGeometry(0.1, 0.3, 0.45).translate(0.7, 0.1, 0),
     ]);
-    smallCaster(flushInstances(scene, benchGeometry, new THREE.MeshStandardMaterial({ color: "#8a6a44", roughness: 0.8 }), sink.benches, { shadow: true }));
-
-    const puddleMat = new THREE.MeshStandardMaterial({
+    part("bench", benchGeometry, new THREE.MeshStandardMaterial({ color: "#8a6a44", roughness: 0.8 }), { cast: true, smallCaster: true });
+    const puddleMaterial = new THREE.MeshStandardMaterial({
         color: "#0a0f16",
         roughness: 0.04,
         metalness: 0.3,
@@ -852,33 +884,30 @@ function flushWorldInstances(scene, sharedMaterials) {
         opacity: 0,
         depthWrite: false,
     });
-    puddleMat.visible = false;
-    handles.puddleMaterial = puddleMat;
-    handles.puddles = flushInstances(scene, new THREE.CircleGeometry(1, 16).rotateX(-Math.PI / 2), puddleMat, sink.puddles, { receive: true });
-    if (handles.puddles) handles.puddles.renderOrder = 2;
-    return handles;
+    puddleMaterial.visible = false;
+    part("puddle", new THREE.CircleGeometry(1, 16).rotateX(-Math.PI / 2), puddleMaterial, { receive: true, renderOrder: 2 });
+    return { beaconMaterials, puddleMaterial };
 }
 
+/** One instance of a decor part at a world position: {x, y, z, ry, sx, sy, sz}. */
+function addDecor(key, placement, color = null) {
+    return props.add(key, partMatrix(null, placement), color);
+}
+
+// Windows are flat quads just off the facade (were 12-triangle boxes, GPU-R15).
+const WINDOW_OFFSET = 0.02;
+
+/**
+ * A building into the city mesh: facade body (colour per vertex, texture repeat baked into the uv), windows,
+ * neon signs, antenna and roof. The caller registers the collision box (world.buildings) from the same numbers.
+ */
 function createBuilding(width, depth, height, x, z, style = {}) {
-    const group = new THREE.Group();
     const baseHue = style.baseHue ?? 0.54 + random() * 0.1;
     const saturation = style.saturation ?? 0.18;
     const lightness = style.lightness ?? 0.38 + random() * 0.16;
-    const body = new THREE.Mesh(
-        new THREE.BoxGeometry(width, height, depth),
-        new THREE.MeshStandardMaterial({
-            color: new THREE.Color().setHSL(baseHue, saturation, lightness),
-            roughness: style.roughness ?? 0.55,
-            metalness: style.metalness ?? 0.12,
-        })
-    );
-    body.material.map = getFacadeTexture().clone();
-    body.material.map.repeat.set(Math.max(1, Math.round(width / 3)), Math.max(1, Math.round(height / 3)));
-    body.material.map.needsUpdate = true;
-    body.position.y = height / 2;
-    body.castShadow = true;
-    body.receiveShadow = true;
-    group.add(body);
+    const body = new THREE.BoxGeometry(width, height, depth).translate(x, height / 2, z);
+    scaleUv(body, Math.max(1, Math.round(width / 3)), Math.max(1, Math.round(height / 3)));
+    city.addGeometry("facade", body, { color: new THREE.Color().setHSL(baseHue, saturation, lightness) });
 
     const floors = Math.max(1, Math.floor(height / 2.4));
     const columns = Math.max(1, Math.floor(width / 2.2));
@@ -898,14 +927,14 @@ function createBuilding(width, depth, height, x, z, style = {}) {
         for (let column = 0; column < columns; column += 1) {
             const wx = -width / 2 + 1 + column * 2.1;
             if (wx > width / 2 - 0.7 || random() < 0.22) continue;
-            addWindow(wx, wy, depth / 2 + 0.045, 0);
-            addWindow(wx, wy, -depth / 2 - 0.045, 0);
+            addWindow(wx, wy, depth / 2 + WINDOW_OFFSET, 0);
+            addWindow(wx, wy, -depth / 2 - WINDOW_OFFSET, Math.PI);
         }
         for (let column = 0; column < sideColumns; column += 1) {
             const wz = -depth / 2 + 1 + column * 2.1;
             if (wz > depth / 2 - 0.7 || random() < 0.22) continue;
-            addWindow(width / 2 + 0.045, wy, wz, Math.PI / 2);
-            addWindow(-width / 2 - 0.045, wy, wz, Math.PI / 2);
+            addWindow(width / 2 + WINDOW_OFFSET, wy, wz, Math.PI / 2);
+            addWindow(-width / 2 - WINDOW_OFFSET, wy, wz, -Math.PI / 2);
         }
     }
 
@@ -929,180 +958,180 @@ function createBuilding(width, depth, height, x, z, style = {}) {
 
     if (style.antenna) {
         const antennaHeight = 2.6 + random() * 2.2;
-        sink.antennas.push({ x, y: height + 0.34 + antennaHeight / 2, z, sy: antennaHeight });
-        (random() < 0.5 ? sink.beaconsA : sink.beaconsB).push({ x, y: height + 0.34 + antennaHeight + 0.1, z });
+        addDecor("antenna", { x, y: height + 0.34 + antennaHeight / 2, z, sy: antennaHeight });
+        addDecor(random() < 0.5 ? "beaconA" : "beaconB", { x, y: height + 0.34 + antennaHeight + 0.1, z });
     }
 
-    const roof = new THREE.Mesh(
-        new THREE.BoxGeometry(width + 0.9, 0.34, depth + 0.9),
-        createMaterial(style.roofColor ?? "#10151c", { roughness: 0.45, metalness: 0.25 })
-    );
-    roof.material.map = getRoofTexture();
-    roof.material.needsUpdate = true;
-    roof.position.y = height + 0.18;
-    // The body already casts the building's shadow; the thin roof slab only adds a shadow draw (GPU-R10).
-    roof.castShadow = false;
-    group.add(roof);
-    group.position.set(x, 0, z);
-    return group;
+    const roof = new THREE.BoxGeometry(width + 0.9, 0.34, depth + 0.9).translate(x, height + 0.18, z);
+    city.addGeometry("roof", roof, { color: new THREE.Color(style.roofColor ?? "#10151c") });
+}
+
+/** Windows and neon signs of all buildings into the city mesh (unlit, vertex colour; level set per frame). */
+function flushBuildingEmitters() {
+    const windowGeometry = new THREE.PlaneGeometry(0.55, 0.85);
+    const neonGeometry = new THREE.PlaneGeometry(1, 1);
+    for (const item of sink.windows) {
+        const geometry = windowGeometry.clone().rotateY(item.ry).translate(item.x, item.y, item.z);
+        city.addGeometry(windowMaterial, geometry, { color: rgb(item.color) }, { count: false });
+    }
+    for (const item of sink.neon) {
+        const geometry = neonGeometry.clone().scale(item.sx, item.sy, 1).rotateY(item.ry).translate(item.x, item.y, item.z);
+        city.addGeometry(neonMaterial, geometry, { color: rgb(item.color) }, { count: false });
+    }
+}
+
+function rgb(values) {
+    return { r: values[0], g: values[1], b: values[2] };
 }
 
 function addTree(x, z) {
     const cone = random() < 0.4;
     const scale = 0.85 + random() * 0.6;
     const color = new THREE.Color().setHSL(0.3 + random() * 0.06, 0.45, 0.22 + random() * 0.1);
-    sink.trunks.push({ x, y: 1.1, z, sy: scale });
+    // The trunk (2.2 m, scaled) stands on the surface it grows from; the crown follows it.
+    const ground = surfaceHeightAt(x, z);
+    addDecor("trunk", { x, y: ground + 1.1 * scale, z, sy: scale });
     if (cone) {
-        sink.crownsCone.push({ x, y: 1.6 + 2.4 * scale, z, sx: scale, sy: scale, sz: scale, color });
+        addDecor("crownCone", { x, y: ground + 1.6 + 2.4 * scale, z, sx: scale, sy: scale, sz: scale }, color);
     } else {
-        sink.crownsSphere.push({ x, y: 2.7 * scale, z, sx: scale, sy: scale * 0.76, sz: scale, color });
+        addDecor("crownSphere", { x, y: ground + 2.7 * scale, z, sx: scale, sy: scale * 0.76, sz: scale }, color);
     }
 }
 
-function createStreetProp(x, z, variant, kioskAccentMaterial) {
-    const group = new THREE.Group();
+/** Obstacle record of a destructible prop at (x, z) made of the instanced parts behind `instances`. */
+function destructibleProp(x, z, instances, info) {
+    return { x, z, ...info, destructible: true, instances };
+}
+
+function createStreetProp(x, z, variant) {
     const roll = random();
 
     if (roll < 0.34) {
-        const base = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.72, 1.05), createMaterial("#26313a", { roughness: 0.64, metalness: 0.18 }));
-        base.position.y = 0.38;
-        base.castShadow = true;
-        group.add(base);
-        const top = new THREE.Mesh(new THREE.BoxGeometry(1.76, 0.12, 1.18), kioskAccentMaterial ?? createMaterial("#63c8ff", {
-            roughness: 0.26,
-            metalness: 0.3,
-            emissive: "#1d6f96",
-            emissiveIntensity: 0.34,
-        }));
-        top.position.y = 0.82;
-        group.add(top);
-        group.userData = {
+        const frame = propFrame(x, z, random() * Math.PI);
+        return destructibleProp(x, z, [
+            props.add("kioskBase", partMatrix(frame, { y: 0.38 })),
+            props.add("kioskTop", partMatrix(frame, { y: 0.82 })),
+        ], {
             radius: 1.15,
             type: "kiosk",
             label: "Kiosk",
             reward: 90,
             color: "#63c8ff",
-            destructible: true,
             minImpact: 8.5,
             hitDamageScale: 0.42,
             speedDamping: 0.42,
             particleCount: 16,
-        };
-    } else if (roll < 0.68) {
-        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 2.9, 8), createMaterial("#151a21", { roughness: 0.5, metalness: 0.4 }));
-        post.position.y = 1.45;
-        smallCaster(post);
-        group.add(post);
-        const sign = new THREE.Mesh(new THREE.BoxGeometry(2.3, 1.0, 0.14), createMaterial(variant % 2 ? "#ffc64d" : "#ff6a4f", {
-            roughness: 0.24,
-            metalness: 0.22,
-            emissive: variant % 2 ? "#6d4914" : "#7b2217",
-            emissiveIntensity: 0.42,
-        }));
-        sign.position.y = 2.6;
-        sign.rotation.y = random() * Math.PI;
-        group.add(sign);
-        group.userData = {
+        });
+    }
+    if (roll < 0.68) {
+        const color = variant % 2 ? "#ffc64d" : "#ff6a4f";
+        // The board turns on its post (drawn before the prop's own turn, as before).
+        const boardYaw = random() * Math.PI;
+        const frame = propFrame(x, z, random() * Math.PI);
+        return destructibleProp(x, z, [
+            props.add("signPost", partMatrix(frame, { y: 1.45 })),
+            props.add("signBoard", partMatrix(frame, { y: 2.6, ry: boardYaw }), color),
+        ], {
             radius: 0.95,
             type: "sign",
             label: "Werbeschild",
             reward: 70,
-            color: variant % 2 ? "#ffc64d" : "#ff6a4f",
-            destructible: true,
+            color,
             minImpact: 5.4,
             hitDamageScale: 0.18,
             speedDamping: 0.7,
             particleCount: 12,
-        };
-    } else {
-        const skip = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.88, 1.35), createMaterial("#7b8790", { roughness: 0.72, metalness: 0.08 }));
-        skip.position.y = 0.45;
-        skip.castShadow = true;
-        group.add(skip);
-        const lid = new THREE.Mesh(new THREE.BoxGeometry(2.32, 0.12, 1.45), createMaterial("#10151c", { roughness: 0.5, metalness: 0.28 }));
-        lid.position.y = 0.94;
-        group.add(lid);
-        group.userData = {
-            radius: 1.55,
-            type: "dumpster",
-            label: "Müllcontainer",
-            reward: 80,
-            color: "#7b8790",
-            destructible: true,
-            minImpact: 10.2,
-            hitDamageScale: 0.74,
-            speedDamping: 0.24,
-            particleCount: 20,
-            shake: 0.65,
-        };
+        });
     }
-
-    group.position.set(x, 0, z);
-    group.rotation.y = random() * Math.PI;
-    return group;
+    const frame = propFrame(x, z, random() * Math.PI);
+    return destructibleProp(x, z, [
+        props.add("dumpster", partMatrix(frame, { y: 0.45 })),
+        props.add("dumpsterLid", partMatrix(frame, { y: 0.94 })),
+    ], {
+        radius: 1.55,
+        type: "dumpster",
+        label: "Müllcontainer",
+        reward: 80,
+        color: "#7b8790",
+        minImpact: 10.2,
+        hitDamageScale: 0.74,
+        speedDamping: 0.24,
+        particleCount: 20,
+        shake: 0.65,
+    });
 }
 
-function createContainerStack(x, z, materials, levels = 2) {
+// Container: 2.3 x 1.1 x 1.18 m, columns 2.45 m and rows 1.35 m apart, levels 1.12 m.
+const CONTAINER = Object.freeze({ length: 2.3, height: 1.1, width: 1.18, colStep: 2.45, rowStep: 1.35, levelStep: 1.12 });
+// Fixed angles for the harbour stacks by slot (rad).
+const DOCK_STACK_YAWS = Object.freeze([0.18, -0.12, 0.26, -0.22]);
+
+/**
+ * A stack of 1-2 x 1-2 containers, 1..levels high, turned by `yaw`. Returns the mesh for the city mesh and its
+ * oriented box at the visible edge (hw along the columns, hd along the rows).
+ */
+function createContainerStack(x, z, materials, levels = 2, yaw = 0) {
     const group = new THREE.Group();
     const palettes = [materials.containerBlue, materials.containerRed, materials.containerGreen];
     const rows = 1 + Math.floor(random() * 2);
     const cols = 1 + Math.floor(random() * 2);
-    let maxX = 0;
-    let maxZ = 0;
+    let topLevels = 0;
 
     for (let row = 0; row < rows; row += 1) {
         for (let col = 0; col < cols; col += 1) {
             const levelCount = Math.max(1, levels - Math.floor(random() * 2));
+            topLevels = Math.max(topLevels, levelCount);
             for (let level = 0; level < levelCount; level += 1) {
                 const mesh = new THREE.Mesh(
-                    new THREE.BoxGeometry(2.3, 1.1, 1.18),
+                    new THREE.BoxGeometry(CONTAINER.length, CONTAINER.height, CONTAINER.width),
                     palettes[(row + col + level) % palettes.length]
                 );
-                mesh.position.set((col - (cols - 1) / 2) * 2.45, 0.56 + level * 1.12, (row - (rows - 1) / 2) * 1.35);
+                mesh.position.set((col - (cols - 1) / 2) * CONTAINER.colStep, 0.56 + level * CONTAINER.levelStep, (row - (rows - 1) / 2) * CONTAINER.rowStep);
                 mesh.castShadow = true;
                 mesh.receiveShadow = true;
                 group.add(mesh);
-                maxX = Math.max(maxX, Math.abs(mesh.position.x) + 1.2);
-                maxZ = Math.max(maxZ, Math.abs(mesh.position.z) + 0.7);
             }
         }
     }
 
     group.position.set(x, 0, z);
-    return { mesh: group, radius: Math.max(1.4, Math.max(maxX, maxZ)) };
+    group.rotation.y = yaw;
+    const box = {
+        x,
+        z,
+        yaw,
+        hw: ((cols - 1) * CONTAINER.colStep + CONTAINER.length) / 2,
+        hd: ((rows - 1) * CONTAINER.rowStep + CONTAINER.width) / 2,
+        h: 0.56 + (topLevels - 1) * CONTAINER.levelStep + CONTAINER.height / 2,
+    };
+    return { mesh: group, box };
 }
 
-function createCrateStackProp(x, z, levels = 2) {
-    const group = new THREE.Group();
-    const woodMat = createMaterial("#9a6d42", { roughness: 0.84, metalness: 0.04 });
+const CRATE_INFO = Object.freeze({
+    radius: 1.05,
+    type: "crate",
+    label: "Kistenstapel",
+    reward: 65,
+    color: "#d9a06a",
+    minImpact: 4.8,
+    hitDamageScale: 0.1,
+    speedDamping: 0.76,
+    particleCount: 18,
+});
+
+/** A crate stack: `levels` crates, every other one shifted; the stack is turned at random. */
+function createCrateStackProp(x, z, levels = 2, info = CRATE_INFO) {
+    const frame = propFrame(x, z, random() * Math.PI);
+    const instances = [];
     for (let level = 0; level < levels; level += 1) {
-        const mesh = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.72, 1.15), woodMat);
-        mesh.position.set((level % 2) * 0.18, 0.36 + level * 0.74, (level % 2 ? -0.14 : 0.14));
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        group.add(mesh);
+        instances.push(props.add("crate", partMatrix(frame, { x: (level % 2) * 0.18, y: 0.36 + level * 0.74, z: level % 2 ? -0.14 : 0.14 })));
     }
-    group.position.set(x, 0, z);
-    group.rotation.y = random() * Math.PI;
-    group.userData = {
-        radius: 1.05,
-        type: "crate",
-        label: "Kistenstapel",
-        reward: 65,
-        color: "#d9a06a",
-        destructible: true,
-        minImpact: 4.8,
-        hitDamageScale: 0.1,
-        speedDamping: 0.76,
-        particleCount: 18,
-    };
-    return group;
+    return destructibleProp(x, z, instances, info);
 }
 
 function createHarborCrateProp(x, z, variant) {
-    const group = createCrateStackProp(x, z, 2 + (variant % 2));
-    group.userData = {
-        ...group.userData,
+    return createCrateStackProp(x, z, 2 + (variant % 2), {
+        ...CRATE_INFO,
         type: "harborCrate",
         label: "Hafenkiste",
         reward: 78,
@@ -1112,72 +1141,51 @@ function createHarborCrateProp(x, z, variant) {
         speedDamping: 0.68,
         particleCount: 20,
         shake: 0.3,
-    };
-    return group;
+    });
 }
 
+/** A fence of `sections` posts along `axis` with two rails. */
 function createFenceSegment(x, z, axis = "x", sections = 4) {
-    const group = new THREE.Group();
-    const postMat = createMaterial("#3e454d", { roughness: 0.66, metalness: 0.16 });
-    const railMat = createMaterial("#9eb2bd", { roughness: 0.38, metalness: 0.24 });
     const spacing = 1.15;
     const total = (sections - 1) * spacing;
+    const frame = propFrame(x, z, axis === "x" ? 0 : Math.PI / 2);
+    const instances = [];
+    // Along the frame's local x (turned onto z for a fence along z).
     for (let index = 0; index < sections; index += 1) {
-        const offset = index * spacing - total / 2;
-        const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.2, 0.14), postMat);
-        if (axis === "x") post.position.set(offset, 0.6, 0);
-        else post.position.set(0, 0.6, offset);
-        smallCaster(post);
-        group.add(post);
+        instances.push(props.add("fencePost", partMatrix(frame, { x: index * spacing - total / 2, y: 0.6 })));
     }
     for (const height of [0.48, 0.84]) {
-        const rail = new THREE.Mesh(
-            axis === "x" ? new THREE.BoxGeometry(total + 0.35, 0.09, 0.12) : new THREE.BoxGeometry(0.12, 0.09, total + 0.35),
-            railMat
-        );
-        rail.position.y = height;
-        smallCaster(rail);
-        group.add(rail);
+        instances.push(props.add("fenceRail", partMatrix(frame, { y: height, sx: total + 0.35 })));
     }
-    group.position.set(x, 0, z);
-    group.userData = {
+    return destructibleProp(x, z, instances, {
         radius: Math.max(0.8, total / 2 + 0.3),
         type: "fence",
         label: "Zaun",
         reward: 58,
         color: "#c2d2da",
-        destructible: true,
         minImpact: 6.2,
         hitDamageScale: 0.2,
         speedDamping: 0.62,
         particleCount: 16,
-    };
-    return group;
+    });
 }
 
 function createConstructionBeacon(x, z, variant) {
-    const group = new THREE.Group();
-    const cone = new THREE.Mesh(new THREE.ConeGeometry(0.34, 0.82, 12), createMaterial("#ff9c45", { roughness: 0.48, metalness: 0.08 }));
-    cone.position.y = 0.41;
-    smallCaster(cone);
-    group.add(cone);
-    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.3, 0.12, 12), createMaterial(variant % 2 ? "#f7fbff" : "#10151c", { roughness: 0.3, metalness: 0.16 }));
-    band.position.y = 0.45;
-    group.add(band);
-    group.position.set(x, 0, z);
-    group.userData = {
+    const frame = propFrame(x, z);
+    return destructibleProp(x, z, [
+        props.add("beaconCone", partMatrix(frame, { y: 0.41 })),
+        props.add("beaconBand", partMatrix(frame, { y: 0.45 }), variant % 2 ? "#f7fbff" : "#10151c"),
+    ], {
         radius: 0.48,
         type: "constructionBeacon",
         label: "Baustellenbake",
         reward: 32,
         color: "#ffb25c",
-        destructible: true,
         minImpact: 2.8,
         hitDamageScale: 0.04,
         speedDamping: 0.9,
         particleCount: 10,
-    };
-    return group;
+    });
 }
 
 function createPavilion(x, z) {
@@ -1195,7 +1203,7 @@ function createPavilion(x, z) {
     for (const angle of [0, Math.PI / 2, Math.PI, Math.PI * 1.5]) {
         const post = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 2.2, 8), createMaterial("#ece4cf", { roughness: 0.46, metalness: 0.06 }));
         post.position.set(Math.cos(angle) * 1.55, 1.15, Math.sin(angle) * 1.55);
-        smallCaster(post);
+        // Thin posts cast no shadow: merged into the city mesh they could not be switched per tier (GPU-R10).
         group.add(post);
     }
 
@@ -1238,66 +1246,9 @@ function createDockRamp(x, z, material) {
     return group;
 }
 
-let lampPoolGeometry = null;
-let lampPoolTexture = null;
-const lampPoolMaterials = new Map();
-
-function getLampPoolGeometry() {
-    if (!lampPoolGeometry) {
-        lampPoolGeometry = new THREE.PlaneGeometry(10, 10);
-        markShared(lampPoolGeometry);
-    }
-    return lampPoolGeometry;
-}
-
-function getLampPoolMaterial(tint) {
-    if (!lampPoolTexture) {
-        const canvas = document.createElement("canvas");
-        canvas.width = 64;
-        canvas.height = 64;
-        const context = canvas.getContext("2d");
-        const gradient = context.createRadialGradient(32, 32, 0, 32, 32, 32);
-        gradient.addColorStop(0, "rgba(255,255,255,0.9)");
-        gradient.addColorStop(0.45, "rgba(255,255,255,0.28)");
-        gradient.addColorStop(1, "rgba(255,255,255,0)");
-        context.fillStyle = gradient;
-        context.fillRect(0, 0, 64, 64);
-        lampPoolTexture = new THREE.CanvasTexture(canvas);
-    }
-    let material = lampPoolMaterials.get(tint);
-    if (!material) {
-        material = new THREE.MeshBasicMaterial({
-            color: tint,
-            map: lampPoolTexture,
-            transparent: true,
-            opacity: 0.42,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-        });
-        markShared(material);
-        lampPoolMaterials.set(tint, material);
-    }
-    return material;
-}
-
-function createLamp(scene, obstacles, x, z, tint = "#ffc64d") {
-    const group = new THREE.Group();
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 4.5, 8), createMaterial("#10151c", { roughness: 0.45, metalness: 0.25 }));
-    pole.position.y = 2.25;
-    smallCaster(pole);
-    group.add(pole);
-    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), createMaterial("#ffe9b0", { emissive: tint, emissiveIntensity: 0.82 }));
-    lamp.position.y = 4.55;
-    group.add(lamp);
-    // Fake light pool on the ground instead of a PointLight: ~50 real lights made every
-    // material shader loop over all of them (and recompile when a lamp was destroyed).
-    const pool = new THREE.Mesh(getLampPoolGeometry(), getLampPoolMaterial(tint));
-    pool.rotation.x = -Math.PI / 2;
-    pool.position.y = 0.16;
-    pool.renderOrder = 1;
-    group.add(pool);
-    group.position.set(x, 0, z);
-    scene.add(group);
+/** A street lamp: instanced pole and bulb; its ground light is a splat of the tint's lamp pool type. */
+function createLamp(obstacles, x, z, tint = "#ffc64d") {
+    const frame = propFrame(x, z);
     obstacles.push({
         x,
         z,
@@ -1312,7 +1263,12 @@ function createLamp(scene, obstacles, x, z, tint = "#ffc64d") {
         speedDamping: 0.58,
         particleCount: 18,
         shake: 0.48,
-        mesh: group,
+        instances: [
+            props.add("lampPole", partMatrix(frame, { y: 2.25 })),
+            props.add("lampBulb", partMatrix(frame, { y: 4.55 }), tint),
+        ],
+        // Light pool on the ground instead of a PointLight (~50 real lights would make every shader loop over all).
+        poolType: lampPoolType(tint),
     });
 }
 
@@ -1394,7 +1350,8 @@ function createScannerZones(scene, scannerZones) {
                 opacity: 0.08,
             })
         );
-        core.position.set(zone.x, 0.05, zone.z);
+        // The (transparent) core covers road, blocks and sidewalks: its top sits just above the sidewalk layer.
+        core.position.set(zone.x, OVERLAYS.scannerCore.top - 0.02, zone.z);
         scene.add(core);
 
         // coreLevel 0..1: the core only glows while the player is near (systems.js fades it, GPU-R8).
@@ -1402,7 +1359,7 @@ function createScannerZones(scene, scannerZones) {
     }
 }
 
-function createLandmarkTower(scene, x, z) {
+function createLandmarkTower(x, z) {
     const group = new THREE.Group();
 
     // Wide base section
@@ -1424,12 +1381,12 @@ function createLandmarkTower(scene, x, z) {
     mid.castShadow = true;
     group.add(mid);
 
-    // Glass facade accents
+    // Glass facade accents: one shared material, merged into its own chunk mesh.
+    const glassMaterial = markReflective(new THREE.MeshStandardMaterial({ color: "#63c8ff", roughness: 0.08, metalness: 0.72, emissive: "#1a4d6e", emissiveIntensity: 0.3, transparent: true, opacity: 0.72 }));
+    glassMaterial.name = "city:landmarkGlass";
+    glassMaterial.userData.cityMerge = "self";
     for (const side of [-1, 1]) {
-        const glass = new THREE.Mesh(
-            new THREE.BoxGeometry(5.6, 14, 0.1),
-            markReflective(new THREE.MeshStandardMaterial({ color: "#63c8ff", roughness: 0.08, metalness: 0.72, emissive: "#1a4d6e", emissiveIntensity: 0.3, transparent: true, opacity: 0.72 }))
-        );
+        const glass = new THREE.Mesh(new THREE.BoxGeometry(5.6, 14, 0.1), glassMaterial);
         glass.position.set(0, 26, side * 3.55);
         group.add(glass);
         const glassX = glass.clone();
@@ -1463,11 +1420,10 @@ function createLandmarkTower(scene, x, z) {
     group.add(spire);
 
     group.position.set(x, 0, z);
-    scene.add(group);
     return group;
 }
 
-function createSmokestack(scene, objects, x, z) {
+function createSmokestack(x, z) {
     const group = new THREE.Group();
 
     // Chimney body
@@ -1497,21 +1453,10 @@ function createSmokestack(scene, objects, x, z) {
     group.add(basePlatform);
 
     group.position.set(x, 0, z);
-    scene.add(group);
-    objects.push(group);
     return group;
 }
 
-function appendObstacleFromMesh(obstacles, mesh, x, z) {
-    obstacles.push({
-        x,
-        z,
-        mesh,
-        ...mesh.userData,
-    });
-}
-
-function createShip(scene, objects) {
+function createShip() {
     const group = new THREE.Group();
     const hull = new THREE.Mesh(new THREE.BoxGeometry(4, 2.4, 24), createMaterial("#7a2b2b", { roughness: 0.6, metalness: 0.3 }));
     hull.position.y = 0.6;
@@ -1528,6 +1473,5 @@ function createShip(scene, objects) {
     funnel.position.set(0, 5.6, 8.6);
     group.add(funnel);
     group.position.set(-CONFIG.map.size / 2 - 4.5, 0, -14);
-    scene.add(group);
-    objects.push(group);
+    return group;
 }

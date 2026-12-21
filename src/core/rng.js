@@ -33,3 +33,30 @@ export function restoreRandom() {
 export function currentSeed() {
     return activeSeed;
 }
+
+/**
+ * Runs `build` with Math.random on a private mulberry32(seed) stream and restores the caller's generator after.
+ * three draws every object's uuid from Math.random: objects built here do not shift the game's (seeded) stream.
+ */
+export function withPrivateRandom(seed, build) {
+    return withRandomSource(mulberry32(seed), build);
+}
+
+/**
+ * Runs `build` with Math.random on `source` (a generator such as mulberry32(seed) that the caller keeps across
+ * calls, so object uuids stay unique) and restores the caller's generator after.
+ */
+export function withRandomSource(source, build) {
+    const outer = Math.random;
+    Math.random = source;
+    try {
+        return build();
+    } finally {
+        Math.random = outer;
+    }
+}
+
+/** Draws and drops `count` values of Math.random (keeps a seeded stream aligned with an older build). */
+export function skipRandom(count) {
+    for (let i = 0; i < count; i += 1) Math.random();
+}
