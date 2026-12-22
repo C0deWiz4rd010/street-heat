@@ -322,6 +322,9 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
     const gate = createStillFrameGate(2);
     let still = false;
     let skyVisible = true;
+    // Garage: the world is only a backdrop (no bloom, its slower frames are not judged); `overlay` draws on top.
+    let backdrop = false;
+    let overlay = null;
 
     const renderPass = new RenderPass(scene, camera);
     const bloomPass = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.3, 0.55, 0.95);
@@ -531,7 +534,7 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
     /** `player` drives the nitro grade; `pose` (default: the player) is where the shadow focus follows. */
     function render(dt, player, pose = player) {
         if (!gate.shouldRender(still)) return;
-        if (probe) {
+        if (probe && !backdrop) {
             const verdict = probe.feed(dt);
             if (verdict) {
                 probe = null;
@@ -541,7 +544,7 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
                 }
             }
         }
-        if (dynres.update(dt)) applyResolution();
+        if (!backdrop && dynres.update(dt)) applyResolution();
 
         const k = 1 - Math.exp(-dt * 3);
         grade.uLift.value.lerp(target.lift, k);
@@ -578,6 +581,7 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
             renderer.setRenderTarget(null);
             renderer.render(scene, camera);
         }
+        overlay?.();
         profiler.end("submit");
         renderer.toneMappingExposure = baseExposure;
     }
@@ -646,6 +650,15 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
         requestFrame: () => gate.force(),
         setSkyVisible(value) {
             skyVisible = Boolean(value);
+        },
+        /** The world as a backdrop: bloom pass off (the chain and its programs stay). */
+        setBackdrop(value) {
+            backdrop = Boolean(value);
+            bloomPass.enabled = !backdrop;
+        },
+        /** `draw` runs after every drawn world frame (the garage preview). */
+        setOverlay(draw) {
+            overlay = draw;
         },
         setAtmosphere,
         setSpeed,

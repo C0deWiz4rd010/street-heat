@@ -7,6 +7,7 @@ import { normalizeLook, resolveLook } from "./data/looks.js";
 import { random } from "./core/rng.js";
 import { newRun } from "./game/run.js";
 import { newPopups } from "./game/feedback.js";
+import { newPhone } from "./game/phone.js";
 import { createStyleState } from "./scoring.js";
 
 /** Id of the car the player drives (falls back to the first car for an out-of-range index). */
@@ -286,8 +287,6 @@ export function createInitialState() {
             // Physics steps run in the last frame (F3 "Schritte/Frame").
             stepsPerFrame: 0,
         },
-        statusMessage: "Direkt im Spiel. Fahre los.",
-        statusTimer: 0,
         actionPrompt: "",
         cameraShake: 0,
         garageCooldown: 0,
@@ -301,6 +300,10 @@ export function createInitialState() {
         nearestPoliceClosing: 0,
         nearestPoliceId: null,
         popups: newPopups(),
+        // The job phone (game/phone.js).
+        phone: newPhone(),
+        // Reputation at the start of the night: the results screen counts what was gained. Kept outside stats.
+        repStart: {},
         // Nitro style system (scoring.js): drift trail, move chain and slipstream.
         style: createStyleState(),
         // Phase 6.1: Provoke mechanic

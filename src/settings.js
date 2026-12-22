@@ -17,7 +17,11 @@ export const SETTINGS_DEFAULTS = {
     cameraMode: "normal",
     // Camera orientation: "chase" follows the travel direction, "north" keeps north up like the minimap.
     camera: "chase",
+    // Minimap orientation: "auto" follows `camera` (chase: driving direction up), "north" keeps north up.
+    minimap: "auto",
     shake: 1,
+    // "HUD-Größe" in percent (styles.css --hud-scale).
+    hudScale: 100,
     reducedMotion: false,
     // "Bildrate begrenzen": 30 FPS cap; the default is on for touch phones and tablets (see normalizeSettings).
     frameCap: false,
@@ -31,6 +35,8 @@ export const SETTINGS_DEFAULTS = {
 const LEGACY_QUALITY = { medium: "auto" };
 const CAMERA_MODES = ["near", "normal", "far"];
 export const CAMERA_VIEWS = ["chase", "north"];
+export const MINIMAP_ORIENTATIONS = ["auto", "north"];
+export const HUD_SCALES = [90, 100, 115];
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const number = (value, fallback, min, max) => (Number.isFinite(Number(value)) && value !== null && value !== "" ? clamp(Number(value), min, max) : fallback);
 
@@ -58,7 +64,9 @@ export function normalizeSettings(raw = {}, prefersReducedMotion = false, touchD
         quality: normalizeQuality(raw.quality, defaults.quality),
         cameraMode: CAMERA_MODES.includes(raw.cameraMode) ? raw.cameraMode : defaults.cameraMode,
         camera: CAMERA_VIEWS.includes(raw.camera) ? raw.camera : defaults.camera,
+        minimap: MINIMAP_ORIENTATIONS.includes(raw.minimap) ? raw.minimap : defaults.minimap,
         shake: number(raw.shake, defaults.shake, 0, 1.5),
+        hudScale: HUD_SCALES.includes(Number(raw.hudScale)) ? Number(raw.hudScale) : defaults.hudScale,
         reducedMotion: typeof raw.reducedMotion === "boolean" ? raw.reducedMotion : defaults.reducedMotion,
         frameCap: typeof raw.frameCap === "boolean" ? raw.frameCap : defaults.frameCap,
         muted: raw.muted === true,

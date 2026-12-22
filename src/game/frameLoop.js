@@ -1,7 +1,6 @@
 import { CONFIG } from "../config.js";
 import { PHYSICS_DT } from "../core/loop.js";
 import { profiler } from "../core/profiler.js";
-import { syncStatus } from "../core/notify.js";
 import { garageKeysAllowed, inRun, isSimulating } from "../core/screens.js";
 
 /** One rendered frame (hotkeys, fixed steps, particles, presentation) and the render-free bench variant. */
@@ -11,7 +10,6 @@ export function createFrameLoop(ctx) {
     function update(realDt, input) {
         systems.profile.tick();
         notifier.tick(realDt);
-        syncStatus(state, notifier.top());
         handleHotkeys(input);
         systems.perfStats.updateDebug(realDt);
         // Particle pools and skid capacity follow the tier (allocated once at the largest size).
@@ -63,7 +61,11 @@ export function createFrameLoop(ctx) {
             notify(`Grafik: ${post.getQualityLabel?.() ?? post.getQualityConfig().label}`, { duration: 1.6, key: "settings" });
         }
         if (input.consume("g") && garageKeysAllowed(state)) systems.garage.toggleGarage();
-        if (input.consume("escape")) systems.screenControl.togglePause();
+        // Esc: the garage goes back to where it was opened from, a run pauses or resumes.
+        if (input.consume("escape")) {
+            if (state.screen === "garage") systems.garage.closeGarage();
+            else systems.screenControl.togglePause();
+        }
         if (input.consume("c")) {
             const order = Object.keys(CONFIG.camera.modes);
             const current = state.settings?.cameraMode ?? state.cameraMode ?? "normal";
@@ -76,7 +78,9 @@ export function createFrameLoop(ctx) {
         // P only toggles the in-run pause; menu, garage and results have none (FLOW-P).
         if (input.consume("p")) systems.screenControl.togglePause();
         // Phase 6.1: Provoke key (Q) — handled outside physics step so it triggers once per real frame
-        if (input.consume("q")) systems.player.provoke();
+        // In the garage Q switches tabs, so the press must not provoke anyone.
+        if (input.consume("q") && state.screen !== "garage") systems.player.provoke();
+        systems.phone.update(input);
     }
 
     /**

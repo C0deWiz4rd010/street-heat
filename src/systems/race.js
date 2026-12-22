@@ -47,7 +47,7 @@ export function createRaceSystem({
         state.race = { active: true, checkpoints, racers, player: { index: 0 }, order: [], timer: RACE.timeLimit, districtId: district.id };
         updateWanted(state.wanted.level + 1);
         raceMarker.visible = true;
-        spawnPopup("RENNEN!", "bounty");
+        spawnPopup("RENNEN!", "race");
         notify(`Illegales Rennen in ${district.name}: ${RACE.checkpoints} Checkpoints, ${RACE.rivals} Rivalen. Sei Erster!`, { priority: "critical", duration: 3.5, key: "race" });
         audio?.mission?.();
     }
@@ -151,10 +151,10 @@ export function createRaceSystem({
             state.lifetime.events += 1;
         }
         refreshProgress();
-        spawnPopup(`PLATZ ${place}!`, "bounty");
+        spawnPopup(`PLATZ ${place}!`, "race");
         notify(`Rennen: Platz ${place} von ${race.racers.length + 1}. Preisgeld +$${cash}.`, { priority: "critical", duration: 3.2, key: "race" });
         audio?.mission?.();
     }
 
-    return { start, update, end };
+    return { start, update, end, place: racePlaceNow };
 }

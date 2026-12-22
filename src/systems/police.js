@@ -1,7 +1,7 @@
 import { CAR_MODELS, CONFIG, POLICE_UNITS } from "../config.js";
 import { seesTarget } from "../ai/police.js";
 import { PLAYER_CONTACT_SHARE } from "../game/run.js";
-import { assignRoles, pickSirenTargets, rearQuarterSide } from "../ai/policeRoles.js";
+import { assignRoles, pickSirenTargets, predictSearch, rearQuarterSide } from "../ai/policeRoles.js";
 import { createPoliceDriver } from "./policeDrive.js";
 import { createPolicePool } from "./policePool.js";
 import { createPoliceSpawner } from "./policeSpawn.js";
@@ -77,6 +77,7 @@ export function createPoliceSystem({
     const bodies = new Array(CONFIG.police.maxCount).fill(null);
     const bodyContact = createBodyContact();
     let nextPoliceId = 0;
+    const fan = { x: 0, z: 0, radius: 0 };
     // Scratch objects reused every step (PERF-R6, PERF-2): the settle target, the retired list, the siren
     // targets and the offset to the nearest of them (state.nearestPoliceOffset points at it while one exists).
     const next = { x: 0, z: 0 };
@@ -630,5 +631,11 @@ export function createPoliceSystem({
         seen.t = clock;
     }
 
-    return { update, scramble, reset, stun, disable, report, spawn: spawnPolice, prewarm: pool.prewarm };
+    /** Radius (m) of the search fan around the last sighting, 0 before anyone has seen the player (minimap). */
+    function searchRadius() {
+        const seen = state.wanted.lastSeen;
+        return seen.t < 0 ? 0 : predictSearch(seen, clock, fan).radius;
+    }
+
+    return { update, searchRadius, scramble, reset, stun, disable, report, spawn: spawnPolice, prewarm: pool.prewarm };
 }

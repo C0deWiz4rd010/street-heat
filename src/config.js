@@ -129,7 +129,7 @@ export const COMBO_TIERS = [
 export const REPUTATION_TIERS = [
     { name: "Unbekannt", at: 0, cashBonus: 0, unlock: null },
     { name: "Bekannt", at: 120, cashBonus: 0.05, unlock: "Lackfarbe Neon-Pink" },
-    { name: "Respektiert", at: 320, cashBonus: 0.1, unlock: "Bezirks-Contract" },
+    { name: "Respektiert", at: 320, cashBonus: 0.1, unlock: "Bezirks-Tagesziel" },
     { name: "Straßenlegende", at: 700, cashBonus: 0.15, unlock: "Lackfarbe Chrom" },
     { name: "Bezirkskönig", at: 1400, cashBonus: 0.2, unlock: "Kosmetik Unterboden-Neon" },
 ];
@@ -418,7 +418,7 @@ export const ACHIEVEMENTS = [
     { id: "firstMission", label: "Erster Auftrag", description: "Schließe deine erste Mission ab.", metric: "lifetimeMissions", target: 1, reward: 250 },
     { id: "collector", label: "Sammler", description: "Sammle 30 Pickups insgesamt.", metric: "lifetimePickups", target: 30, reward: 300 },
     { id: "demolition", label: "Abrissbirne", description: "Zerstöre 25 Props insgesamt.", metric: "lifetimeProps", target: 25, reward: 360 },
-    { id: "highRoller", label: "High Roller", description: "Erreiche 10.000 Bestscore.", metric: "bestScore", target: 10000, reward: 600 },
+    { id: "highRoller", label: "High Roller", description: "Erreiche 10.000 Punkte in einem Run.", metric: "bestScore", target: 10000, reward: 600 },
     { id: "fullGarage", label: "Fuhrpark", description: "Schalte alle Autos frei.", metric: "unlockedCars", target: 4, reward: 900 },
 ];
 

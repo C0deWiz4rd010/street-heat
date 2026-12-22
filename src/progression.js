@@ -86,6 +86,22 @@ export function generateTags({ buildings, districtIds, districtIdOf, perDistrict
     return tags;
 }
 
+const bestReputation = (reputation) => Math.max(0, ...DISTRICTS.map((district) => reputation[district.id] ?? 0));
+
+/** Reputation points still missing for a car's requirement (0 when met or without one). */
+export function reputationMissing(car, reputation = {}) {
+    const need = car.requires;
+    if (!need) return 0;
+    const have = need.district ? reputation[canonicalDistrictId(need.district)] ?? 0 : bestReputation(reputation);
+    return Math.max(0, (REPUTATION_TIERS[need.tier]?.at ?? 0) - have);
+}
+
+/** Points still missing for a named reputation unlock (cosmetics), judged by the best district. */
+export function unlockMissing(unlock, reputation = {}) {
+    const tier = REPUTATION_TIERS.find((entry) => entry.unlock === unlock);
+    return Math.max(0, (tier?.at ?? 0) - bestReputation(reputation));
+}
+
 /**
  * Whether a car's reputation requirement is met. `requires: { district, tier }` needs that tier in one district,
  * `requires: { tier }` in any district. Cars without `requires` are only gated by price.

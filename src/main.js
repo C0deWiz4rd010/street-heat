@@ -7,9 +7,13 @@ import { createFrameCap, isTouchDevice, resolveQualityChoice } from "./render/qu
 import { createInitialState, currentLook } from "./state.js";
 import { inRun } from "./core/screens.js";
 import { createGameRuntime } from "./systems.js";
-import { closeModal, closeTopModal, mountHud, openModal, topModalPanel } from "./ui.js";
+import { closeModal, closeTopModal, createResultsPress, isCounting, mountHud, openModal, renderControls, skipCount, topModalPanel } from "./ui.js";
+import { setInputDevice } from "./inputGlyphs.js";
+import { fullscreenSupported, soundHintVisible, toggleFullscreen, watchTouchMode } from "./ui/shell.js";
+import { setHidden } from "./ui/dom.js";
 import { ACTION_LABELS, DEFAULT_BINDINGS, keyLabel, rebind } from "./bindings.js";
 import { confirmFocus, moveFocus } from "./menuNav.js";
+import { createGarageControls } from "./ui/garage.js";
 import { createOnboarding } from "./onboarding.js";
 import { createSettings } from "./settings.js";
 import { CAR_MODELS } from "./config.js";
@@ -64,6 +68,11 @@ const runtime = createGameRuntime({
 });
 // ?scenario: switched off before the first reset, so the profile is not written at all.
 if (overrides.scenario || overrides.bench) runtime.disableSaving();
+// Touch layout and prompts in touch terms on a phone, else from the first touch; the first key or pad button
+// switches the prompts back (inputGlyphs.js).
+watchTouchMode({ body: document.body, target: window, touchDevice, onTouch: () => setInputDevice("touch") });
+// A long press on stick or buttons must not open the browser's context menu.
+ui.touchControls.addEventListener("contextmenu", (event) => event.preventDefault());
 const settings = createSettings({
     prefersReducedMotion: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
     touchDevice,
@@ -92,8 +101,13 @@ function applySetting(key) {
         // Capped frames are slow by design: dynres and the auto probe must not read them as a slow GPU.
         post.setFrameBudget(v.frameCap ? frameCap.budgetSeconds : null);
     }
-    if (key === "reducedMotion") post.setReducedMotion(v.reducedMotion);
+    if (key === "reducedMotion") {
+        post.setReducedMotion(v.reducedMotion);
+        // styles.css switches its transitions and animations off.
+        document.body.classList.toggle("reduced-motion", v.reducedMotion);
+    }
     if (key === "cameraMode") state.cameraMode = v.cameraMode;
+    if (key === "hudScale") document.body.style.setProperty("--hud-size", String(v.hudScale / 100));
 }
 
 function syncMuteButton() {
@@ -102,7 +116,7 @@ function syncMuteButton() {
     ui.muteBtn.setAttribute("aria-pressed", String(settings.values.muted));
 }
 
-for (const key of ["master", "music", "sfx", "muted", "quality", "frameCap", "reducedMotion"]) applySetting(key);
+for (const key of ["master", "music", "sfx", "muted", "quality", "frameCap", "reducedMotion", "hudScale"]) applySetting(key);
 syncMuteButton();
 if (overrides.audiotest) audio.unlock();
 
@@ -130,7 +144,9 @@ const input = createInput({
         const scope = menuScope();
         if (scope) moveFocus(scope, direction);
     },
+    driving: () => state.screen === "playing" && !topModalPanel(),
     onMenuConfirm: () => {
+        if (skipResultsCount()) return;
         const scope = menuScope();
         if (scope) confirmFocus(scope);
     },
@@ -139,11 +155,45 @@ const input = createInput({
         else if (state.screen === "garage") runtime.closeGarage();
         else runtime.resume();
     },
+    onMenuTab: (delta) => {
+        if (state.screen === "garage" && !topModalPanel()) garageControls.cycle(delta);
+    },
     onPadConnection: (connected) => {
         runtime.notify(connected ? "Controller verbunden." : "Controller getrennt.", { duration: 2.5, key: "pad" });
     },
 });
 state.rumble = (force) => input.rumble(force);
+
+/** While the results count up, the first press jumps to the end instead of pressing a button. */
+function skipResultsCount() {
+    if (state.screen !== "results" || topModalPanel() || !isCounting(ui)) return false;
+    skipCount(ui, state);
+    return true;
+}
+const resultsPress = createResultsPress({ screen: () => state.screen, skip: skipResultsCount });
+window.addEventListener("keydown", resultsPress.keydown, true);
+ui.gameOver.addEventListener("pointerdown", resultsPress.pointerdown);
+ui.gameOver.addEventListener("click", resultsPress.click, true);
+
+// Job phone (touch): the button opens and closes the list, a tap on an offer takes it. pointerdown, because a
+// second finger (the stick is held) gets no click.
+ui.phoneBtn.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    runtime.phone.toggle();
+});
+ui.phone.addEventListener("pointerdown", (event) => {
+    const offer = event.target.closest("[data-offer]");
+    if (!offer) return;
+    event.preventDefault();
+    runtime.phone.pick(Number(offer.dataset.offer));
+});
+
+ui.menuDistrict.addEventListener("input", () => runtime.setStartDistrict(ui.menuDistrict.value || null));
+ui.pauseSkipBtn.addEventListener("click", () => {
+    onboarding.skip();
+    state.tip = "";
+    runtime.resume();
+});
 
 // Key rebinding list inside the settings dialog.
 const bindingList = document.getElementById("bindingList");
@@ -185,6 +235,8 @@ ui.muteBtn.addEventListener("click", () => {
     audio.unlock();
     settings.set("muted", !settings.values.muted);
 });
+// Any click is a gesture the browser accepts for sound; the hint in menu and pause is one of them.
+document.addEventListener("click", () => audio.unlock(), true);
 
 // Pause menu
 ui.pauseResumeBtn.addEventListener("click", () => runtime.resume());
@@ -205,7 +257,9 @@ const settingControls = {
     quality: controlsById("setQuality"),
     cameraMode: controlsById("setCamera"),
     camera: controlsById("setCameraView"),
+    minimap: controlsById("setMinimap"),
     shake: controlsById("setShake"),
+    hudScale: controlsById("setHudScale"),
     reducedMotion: controlsById("setReduced"),
     frameCap: controlsById("setFrameCap"),
     muted: controlsById("setMuted"),
@@ -221,12 +275,14 @@ function syncSettingsPanel() {
 function openSettings() {
     audio.unlock();
     syncSettingsPanel();
+    // The profile is only wiped from the main menu, never in the middle of a run.
+    ui.wipeProfileBtn.hidden = state.screen !== "menu";
     openModal(ui.settingsPanel);
 }
 
 for (const [key, control] of Object.entries(settingControls)) {
     control.addEventListener("input", () => {
-        settings.set(key, control.type === "checkbox" ? control.checked : control.type === "range" ? Number(control.value) : control.value);
+        settings.set(key, control.type === "checkbox" ? control.checked : control.type === "range" || key === "hudScale" ? Number(control.value) : control.value);
     });
 }
 controlsById("settingsCloseBtn").addEventListener("click", () => closeModal(ui.settingsPanel));
@@ -236,12 +292,26 @@ controlsById("setOnboarding").addEventListener("click", () => {
     runtime.notify("Tutorial zurückgesetzt. Es startet im nächsten Run.", { duration: 2.5, key: "settings" });
 });
 ui.menuSettingsBtn.addEventListener("click", () => openSettings());
-ui.menuControlsBtn.addEventListener("click", () => openModal(ui.controlsPanel));
+ui.menuControlsBtn.addEventListener("click", () => {
+    renderControls(ui);
+    openModal(ui.controlsPanel);
+});
 controlsById("controlsCloseBtn").addEventListener("click", () => closeModal(ui.controlsPanel));
 controlsById("confirmNoBtn").addEventListener("click", () => closeModal(ui.confirmPanel));
 controlsById("confirmYesBtn").addEventListener("click", () => {
     closeModal(ui.confirmPanel);
+    closeModal(ui.settingsPanel);
     runtime.resetProfile();
+    ui.startBtn.focus();
+});
+
+// Fullscreen: offered only where the browser can (not on iPhone).
+ui.fullscreenBtn.hidden = !fullscreenSupported(document);
+ui.fullscreenBtn.addEventListener("click", async () => {
+    if (!(await toggleFullscreen(document))) runtime.notify("Vollbild wurde vom Browser abgelehnt.", { duration: 2.5, key: "settings" });
+});
+document.addEventListener("fullscreenchange", () => {
+    ui.fullscreenBtn.textContent = document.fullscreenElement ? "Vollbild beenden" : "Vollbild";
 });
 
 // UI sounds: a tick when the pointer enters a button, a click when it is pressed.
@@ -266,22 +336,17 @@ ui.startBtn.addEventListener("click", () => {
 ui.garageBtn.addEventListener("click", () => runtime.openGarage());
 ui.closeGarageBtn.addEventListener("click", () => runtime.closeGarage());
 ui.wipeProfileBtn.addEventListener("click", () => openModal(ui.confirmPanel));
-ui.lookList.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-look-key]");
-    if (button) runtime.setLookOption(button.dataset.lookKey, button.dataset.lookId);
-});
-ui.carList.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-car-index]");
-    if (!button) return;
-    runtime.buyOrSelectCar(Number(button.dataset.carIndex));
-});
-ui.upgradeList.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-upgrade-id]");
-    if (!button) return;
-    runtime.buyUpgrade(button.dataset.upgradeId);
+const garageControls = createGarageControls({ ui, runtime });
+window.addEventListener("keydown", (event) => {
+    if (state.screen === "garage" && !topModalPanel() && garageControls.handleKey(event, settings.values.bindings)) event.preventDefault();
 });
 runtime.reset({ showMenu: true });
-const garagePreview = createGaragePreview({ renderer, canvas: ui.garagePreview, sharedMaterials });
+ui.startBtn.focus();
+// The preview's layer is copied over the world after each world frame, while the garage is up.
+const garagePreview = createGaragePreview({ renderer, element: ui.garagePreview, sharedMaterials });
+post.setOverlay(() => {
+    if (state.screen === "garage") garagePreview.composite();
+});
 
 const clock = new THREE.Clock();
 
@@ -292,7 +357,7 @@ loading.textContent = "Lädt …";
 document.body.appendChild(loading);
 const hideLoading = () => loading.remove();
 setTimeout(hideLoading, 6000);
-runtime.prewarm().then(hideLoading);
+Promise.all([runtime.prewarm(), garagePreview.prewarm(CAR_MODELS[state.playerModelIndex], currentLook(state))]).then(hideLoading);
 
 // Dev-only vehicle gallery: open the game with ?gallery.
 let gallery = null;
@@ -325,9 +390,15 @@ function animate(now = performance.now()) {
     const activeInput = flight?.input ?? input;
     input.update(dt);
     state.restartHold = input.restartHold;
+    // Held Esc or pause skips the tutorial; the press itself has paused the run, so it goes on.
+    if (inRun(state.screen) && onboarding.hold(dt, Boolean(input.keys.escape || input.keys.p))) runtime.resume();
     state.tip = onboarding.update(state, dt);
+    // Before the world frame, which copies the preview layer into the canvas.
+    if (state.screen === "garage") {
+        garagePreview.update(dt, CAR_MODELS[state.playerModelIndex], currentLook(state), { spin: input.lookX, still: settings.values.reducedMotion });
+    } else garagePreview.release();
     runtime.update(dt, activeInput);
-    if (state.screen === "garage") garagePreview.update(dt, CAR_MODELS[state.playerModelIndex], currentLook(state));
+    setHidden(ui.soundHint, !soundHintVisible(state.screen, audio.state, settings.values.muted));
 }
 
 window.addEventListener("resize", () => {
@@ -348,7 +419,11 @@ const perf = { snapshot: () => runtime.perfSnapshot(), profiler };
 // or with the real `input` to exercise touch buttons and keys.
 if (import.meta.env.DEV) {
     const fakeInput = { create: createFakeInput, weave: weaveInput };
-    window.__street = { state, post, runtime, renderer, ui, audio, input, perf, overrides, fakeInput, bench: null };
+    window.__street = { state, post, runtime, renderer, ui, audio, input, perf, overrides, fakeInput, garagePreview, bench: null };
+    // __street.layout(): overlaps, off-screen and clipped elements, small text and touch targets (core/layoutCheck.js).
+    import("./core/layoutCheck.js").then(({ checkLayout, projectCarRect }) => {
+        window.__street.layout = () => checkLayout({ car: projectCarRect(runtime.playerCar.position, camera) });
+    });
 }
 
 if (overrides.bench) {

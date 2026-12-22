@@ -1,5 +1,6 @@
 import { DEFAULT_BINDINGS, translateKey } from "./bindings.js";
 import { PAD_TO_LOGICAL, readGamepad, rumbleFor, triggersToAxis } from "./gamepad.js";
+import { setInputDevice, setPromptBindings } from "./inputGlyphs.js";
 
 // A key press stays consumable only briefly, so an unused E/G/Q press cannot fire later.
 const PRESS_WINDOW_MS = 250;
@@ -11,6 +12,9 @@ const STEER_FLIP = 10;
 
 // R restarts a running night only after being held this long (INPUT-HOTKEYS).
 export const RESTART_HOLD_MS = 800;
+
+// While the job phone is held open: D-pad directions and number keys pick an offer.
+const PHONE_PICKS = { left: "job1", up: "job2", right: "job3" };
 
 /** Moves `current` toward `target` (both -1..1): gentle build-up, quicker return, fastest when reversing. */
 export function rampSteer(current, target, dt) {
@@ -50,19 +54,24 @@ export function createInput({
     onMenuMove = () => {},
     onMenuConfirm = () => {},
     onMenuBack = () => {},
+    /** LB / RB in a menu: the previous (-1) or next (+1) tab. */
+    onMenuTab = () => {},
     onPadConnection = () => {},
+    /** The car is being driven: Tab belongs to the job phone and must not move the browser focus. */
+    driving = () => false,
 }) {
     const keys = Object.create(null);
     const pressed = Object.create(null);
     let bindings = { ...initialBindings };
     let capture = null;
+    setPromptBindings(bindings);
     let padWasMenu = false;
     let lastRumble = 0;
     const padState = { buttons: {}, nav: { x: 0, y: 0 }, connected: false };
     const touch = { x: 0, y: 0 };
     const analog = { x: 0, y: 0 };
     // restartHold: 0..1 while R is held for a restart, for the on-screen hint.
-    const api = { keys, analog, steer: 0, restartHold: 0 };
+    const api = { keys, analog, steer: 0, restartHold: 0, lookX: 0 };
     let holdStart = null;
     const cancelHold = () => {
         holdStart = null;
@@ -81,6 +90,7 @@ export function createInput({
             done(physical === "escape" ? null : physical);
             return;
         }
+        setInputDevice("keyboard");
         const key = translateKey(physical, bindings);
         if (key === null) return;
         const wasDown = Boolean(keys[key]);
@@ -98,6 +108,11 @@ export function createInput({
             if (restartNeedsHold()) holdStart = performance.now();
             else onRestart();
         }
+        if (physical === "tab" && driving()) event.preventDefault();
+        if (keys.tab && driving() && event.key >= "1" && event.key <= "3") {
+            pressed[`job${event.key}`] = performance.now();
+            return;
+        }
         if (event.key >= "1" && event.key <= "9") onSwitchCar(Number(event.key) - 1);
         if (event.key === "0") onSwitchCar(9);
     }, true);
@@ -108,6 +123,11 @@ export function createInput({
         if (key === "r") cancelHold();
     });
 
+    // A finger anywhere (menus included) switches the prompts to touch.
+    window.addEventListener("pointerdown", (event) => {
+        if (event.pointerType === "touch") setInputDevice("touch");
+    }, true);
+
     window.addEventListener("blur", () => {
         for (const key of Object.keys(keys)) keys[key] = false;
         cancelHold();
@@ -117,6 +137,7 @@ export function createInput({
         const key = control.dataset.key;
         const press = (event) => {
             event.preventDefault();
+            setInputDevice("touch");
             keys[key] = true;
             pressed[key] = performance.now();
             onUserGesture?.();
@@ -161,6 +182,7 @@ export function createInput({
         stick.addEventListener("pointerdown", (event) => {
             event.preventDefault();
             activePointer = event.pointerId;
+            setInputDevice("touch");
             stick.setPointerCapture(event.pointerId);
             onUserGesture?.();
             move(event);
@@ -170,6 +192,8 @@ export function createInput({
         });
         stick.addEventListener("pointerup", release);
         stick.addEventListener("pointercancel", release);
+        // A hidden stick (pause, results) may never get the pointerup.
+        stick.addEventListener("lostpointercapture", release);
     }
 
     window.addEventListener("gamepadconnected", (event) => {
@@ -202,10 +226,15 @@ export function createInput({
             const inMenu = menuActive();
             padSteer = read.steer;
             padAxis = triggersToAxis(read.throttle, read.brake);
+            // A connected pad that lies still does not take over the prompts.
+            if (padSteer !== 0 || padAxis !== 0) setInputDevice("pad");
             const prev = padState.buttons;
             for (const [name, down] of Object.entries(read.buttons)) {
                 const was = Boolean(prev[name]);
-                if (down && !was) onUserGesture?.();
+                if (down && !was) {
+                    setInputDevice("pad");
+                    onUserGesture?.();
+                }
                 if (inMenu) {
                     // Menus: D-pad / stick move the focus, A confirms, B goes back.
                     if (down && !was) {
@@ -215,11 +244,16 @@ export function createInput({
                         else if (name === "right") onMenuMove("right");
                         else if (name === "a") onMenuConfirm();
                         else if (name === "b") onMenuBack();
+                        else if (name === "lb") onMenuTab(-1);
+                        else if (name === "rb") onMenuTab(1);
                     }
                     const logical = PAD_TO_LOGICAL[name];
                     if (logical === "p" && down && !was) press("p");
                     if (logical === "p" && !down) keys.p = false;
+                    // A held phone button must not stay down across a menu.
+                    if (logical === "tab" && !down && was) keys.tab = false;
                 } else {
+                    if (PHONE_PICKS[name] && keys.tab && down && !was) pressed[PHONE_PICKS[name]] = performance.now();
                     const logical = PAD_TO_LOGICAL[name];
                     if (logical) {
                         if (down && !was) press(logical);
@@ -227,6 +261,8 @@ export function createInput({
                     }
                 }
             }
+            api.lookX = inMenu ? read.look : 0;
+            if (api.lookX !== 0) setInputDevice("pad");
             // Left stick Y also navigates menus (edge-triggered at 0.6).
             if (inMenu) {
                 const direction = read.navY < -0.6 ? "up" : read.navY > 0.6 ? "down" : null;
@@ -240,6 +276,7 @@ export function createInput({
         } else if (padState.connected) {
             padState.connected = false;
             padState.buttons = {};
+            api.lookX = 0;
         }
         return { steer: padSteer, axis: padAxis };
     }
@@ -279,6 +316,7 @@ export function createInput({
 
     api.setBindings = (next) => {
         bindings = { ...next };
+        setPromptBindings(bindings);
         for (const key of Object.keys(keys)) keys[key] = false;
     };
 

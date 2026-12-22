@@ -58,14 +58,14 @@ export function createAudioDirector() {
     // ------------------------------------------------------------------ setup
     function unlock() {
         if (unlocked) {
-            if (!hidden && !muted && context?.state === "suspended") context.resume();
+            wake();
             return;
         }
         const AudioContextClass = window.AudioContext || window.webkitAudioContext;
         if (!AudioContextClass) return;
         context = new AudioContextClass();
         if (hidden || muted) context.suspend();
-        else if (context.state === "suspended") context.resume();
+        else wake();
 
         master = context.createGain();
         master.gain.value = masterLevel();
@@ -97,6 +97,12 @@ export function createAudioDirector() {
         buildRotor();
         buildMusic();
         unlocked = true;
+    }
+
+    /** Resumes from "suspended" and from Safari's "interrupted" (AUD-18); a refusal is not an error. */
+    function wake() {
+        if (hidden || muted || !context || context.state === "running") return;
+        context.resume()?.catch?.(() => {});
     }
 
     /**
@@ -680,6 +686,10 @@ export function createAudioDirector() {
 
     return {
         unlock,
+        /** The context state ("none" before the first unlock): the menu shows a hint while it is not "running". */
+        get state() {
+            return context?.state ?? "none";
+        },
         update,
         toggleMute,
         setMuted,

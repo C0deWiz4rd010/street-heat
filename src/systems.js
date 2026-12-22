@@ -26,6 +26,7 @@ import { createHazards } from "./game/hazards.js";
 import { createHelicopter } from "./game/helicopter.js";
 import { createMeshes } from "./game/meshes.js";
 import { createPerfStats } from "./game/perfStats.js";
+import { createPhone } from "./game/phone.js";
 import { createPickups } from "./game/pickups.js";
 import { createPois } from "./game/pois.js";
 import { RIDE_HEIGHT, createPresentation } from "./game/presentation.js";
@@ -43,7 +44,7 @@ import { createVehicleVisuals } from "./game/vehicleVisuals.js";
 import { createWanted } from "./game/wanted.js";
 import { createEventBus } from "./core/eventBus.js";
 import { createModeHost } from "./core/modes.js";
-import { createNotifier, syncStatus } from "./core/notify.js";
+import { createNotifier } from "./core/notify.js";
 import { createScreenFocus, createScreens, syncScreenDom } from "./core/screens.js";
 import { createFixedLoop, createFrameTrace } from "./core/loop.js";
 import { createEffects } from "./effects.js";
@@ -82,14 +83,15 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     bus.on("screen", (change) => {
         syncScreenDom(ui, change.to);
         followFocus(change);
+        // Messages of the run or the garage have no place on the main menu.
+        if (change.to === "menu") notifier.clear();
     });
     const notifier = createNotifier();
     const modes = createModeHost();
 
-    /** A toast (core/notify.js); the most important one shows in the status line. */
+    /** A toast (core/notify.js), shown in the HUD's toast stack. */
     function notify(text, options) {
         notifier.notify(text, options);
-        syncStatus(state, notifier.top());
     }
 
     Object.assign(ctx, { effects, splats, roadGraph, view, occlusion, playerCar, renderPose, bus, screens, notifier, modes, notify });
@@ -113,12 +115,23 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     systems.garage = createGarage(ctx);
     systems.profile = createProfile(ctx);
     systems.screenControl = createScreenControl(ctx);
+    systems.phone = createPhone(ctx);
     systems.perfStats = createPerfStats(Object.assign(ctx, { frameTrace: createFrameTrace(120) }));
     systems.simStep = createSimStep(ctx);
     // Fixed 60 Hz steps with render interpolation (src/core/loop.js).
     ctx.loop = createFixedLoop({ step: systems.simStep.stepPhysics, savePrev: systems.simStep.savePrevPoses });
     // What the HUD draws on the minimap (stable array references, built once).
-    ctx.hudView = { world, traffic, police, roadblocks, eventPickups, hazards, helicopter: systems.helicopter.mesh };
+    ctx.hudView = { world, traffic, police, roadblocks, eventPickups, hazards, helicopter: systems.helicopter.mesh, toasts: notifier.list, inCover, race: modes.hud,
+        // The heading-up minimap turns with the camera; the police system knows how wide its search fan is.
+        get cameraYaw() {
+            return systems.camera.yaw;
+        },
+        searchRadius: () => systems.police.searchRadius(),
+        // The garage shows a refused purchase in its card.
+        get shopRefusal() {
+            return systems.garage.refusal;
+        },
+    };
     systems.vehicleVisuals = createVehicleVisuals(ctx);
     systems.presentation = createPresentation(ctx);
     systems.frameLoop = createFrameLoop(ctx);
@@ -159,8 +172,14 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         update: (dt) => systems.race.update(dt),
         exit: () => systems.race.end(true),
         isActive: () => Boolean(state.race?.active),
-        // Not drawn yet: the race chip of the Phase 7 HUD reads it.
-        hud: () => (state.race ? { timer: state.race.timer, checkpoint: state.race.player.index, total: state.race.checkpoints.length } : null),
+        // The race chip of the HUD (ui/jobPanel.js).
+        hud: () => (state.race ? {
+            timer: state.race.timer,
+            checkpoint: state.race.player.index,
+            total: state.race.checkpoints.length,
+            place: systems.race.place(),
+            field: state.race.racers.length + 1,
+        } : null),
     });
     systems.traffic = createTrafficSystem({
         traffic, police, state, world, camera, view, scene, sharedMaterials, isSpotBlocked: isTrafficSpotBlocked,
@@ -179,6 +198,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         view, isSpotBlocked: isTrafficSpotBlocked, reportRam, isHiding: systems.pois.isHiding,
         stylePass: systems.style.pass,
     });
+
+    /** For the HUD's "IN DECKUNG": the car is in escape cover or hiding at the safehouse. */
+    function inCover() {
+        return systems.cover.isInEscapeCover(state.player.x, state.player.z) || systems.pois.isHiding();
+    }
 
     /** Roadblocks, hazards and the convoy, race and boss vehicles: recycled traffic never lands on them. */
     function isTrafficSpotBlocked(x, z, radius) {
@@ -222,6 +246,9 @@ function createRuntimeApi(ctx) {
         selectJob: (id) => systems.missions.select(id),
         /** District new runs start in (null = lowest reputation). */
         setStartDistrict: (id) => systems.missions.setStartDistrict(id),
+        /** The job phone: its offers, taking one (0..2) and the touch toggle. */
+        jobOffers: () => systems.missions.offers(),
+        phone: systems.phone,
         // Measurement and bench hooks (also used by the headless test runtime).
         simulate: systems.frameLoop.simulate,
         placePlayer: systems.presentation.placePlayer,

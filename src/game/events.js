@@ -7,6 +7,7 @@ import { clamp, distanceSq, axisYaw } from "../util/math.js";
 import { createCar, createMaterial } from "../vehicles.js";
 import { random } from "../core/rng.js";
 import { TAKEDOWN, stepTakedown } from "./takedown.js";
+import { promptKey, promptText } from "../inputGlyphs.js";
 
 /** World events (stash, cash drop, convoys, road closure, street race): spawn, movement, reward, removal. */
 export function createEvents(ctx) {
@@ -61,7 +62,7 @@ export function createEvents(ctx) {
         }
     }
 
-    const RACE_PROMPT = `E Rennen starten (Startgeld $${RACE.entryFee} von der Bank)`;
+    const racePrompt = promptText(() => `${promptKey("interact")} Rennen starten (Startgeld $${RACE.entryFee} von der Bank)`);
     // Rebuilt only when the bank changes: the prompt is set every step while the player waits at the marker.
     let brokeCash = -1;
     let brokeText = "";
@@ -89,7 +90,7 @@ export function createEvents(ctx) {
             state.actionPrompt = "Zum Rennstart anhalten";
             return;
         }
-        state.actionPrompt = state.cash < RACE.entryFee ? brokePrompt(state.cash) : RACE_PROMPT;
+        state.actionPrompt = state.cash < RACE.entryFee ? brokePrompt(state.cash) : racePrompt();
         if (!input.consume("e")) return;
         if (!systems.economy.spendCash(RACE.entryFee)) {
             notify(`Rennen abgelehnt: Das Startgeld von $${RACE.entryFee} kommt von der Bank, dort liegen nur $${state.cash}. Sichere erst Beute im Safehouse.`, { priority: "critical", duration: 3, key: "race" });
@@ -127,7 +128,7 @@ export function createEvents(ctx) {
         state.worldEvent.x = eventState.x;
         state.worldEvent.z = eventState.z;
         const hint = event.kind === "closure" ? " Fahr durch die Lücke." : event.kind === "convoy" ? " Ramm ihn dreimal."
-            : event.kind === "race" ? ` Am Marker anhalten und E drücken (Startgeld $${RACE.entryFee}).` : "";
+            : event.kind === "race" ? ` Am Marker anhalten und ${promptKey("interact")} drücken (Startgeld $${RACE.entryFee}).` : "";
         notify(`Event entdeckt: ${event.label}.${hint}`, { duration: 2, key: "event" });
     }
 

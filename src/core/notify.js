@@ -2,7 +2,7 @@
  * Toasts with priorities (UX-STATUS-1): at most MAX_TOASTS wait at once, the most important one is shown, and
  * among equals the newest. A message with the key of a waiting one replaces it instead of stacking (but
  * flavor never replaces a critical one).
- * Until the toast stack of Phase 7, syncStatus renders the top toast into the single status line.
+ * The HUD shows the waiting ones as a stack (ui/toasts.js).
  */
 export const MAX_TOASTS = 3;
 export const PRIORITIES = Object.freeze({ flavor: 0, info: 1, critical: 2 });
@@ -56,10 +56,4 @@ export function createNotifier({ max = MAX_TOASTS } = {}) {
     }
 
     return { notify, tick, top, clear, list: toasts };
-}
-
-/** Adapter to the status line: state.statusMessage holds the top toast, state.statusTimer 0 hides the line. */
-export function syncStatus(state, toast) {
-    if (toast) state.statusMessage = toast.text;
-    state.statusTimer = toast ? toast.timer : 0;
 }

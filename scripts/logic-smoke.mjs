@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { createStubElement, domWrites, fireEvent, installDomStub, resetDomWrites, totalDomWrites } from "./lib/domStub.mjs";
+import { createFocusTree, createStubElement, domWrites, fireEvent, installDomStub, resetDomWrites, totalDomWrites } from "./lib/domStub.mjs";
 import { createAudioParam, installAudioMock } from "./lib/audioMock.mjs";
 import { allocInFreshProcess, createHeadlessRuntime, hashInFreshProcess, weaveInFreshProcess } from "./lib/headlessRuntime.mjs";
 
@@ -56,9 +56,19 @@ const { createFakeInput } = await import("../src/core/fakeInput.js");
 const { RECYCLE_DISTANCE, RECYCLE_JAM_SECONDS, RECYCLE_RING, RECYCLE_STAND_SECONDS } = await import("../src/systems/traffic.js");
 const { LANE_OFFSETS, buildLaneGraph, chooseNextEdge, turnControl } = await import("../src/world/lanes.js");
 const { frustumPlanes, sphereInFrustum } = await import("../src/util/frustum.js");
-const { minimapArrowAngle, worldToMinimap } = await import("../src/util/minimap.js");
+const { minimapArrowAngle, minimapCopStyle, minimapEdgeArrow, minimapHeadingUp, minimapRotation, worldToMinimap } = await import("../src/util/minimap.js");
+const { renderMinimap } = await import("../src/ui/minimap.js");
 const { createDomCounter, domCounter, setClass, setHTML, setNumber, setOpacity, setScaleX, setText } = await import("../src/ui/dom.js");
-const { HUD_HZ } = await import("../src/ui.js");
+const { HUD_HZ, isCounting, skipCount } = await import("../src/ui.js");
+const { promptKey, promptText, setInputDevice, setPromptBindings, TOUCH_LABELS } = await import("../src/inputGlyphs.js");
+const { DRIVING_MARKUP } = await import("../src/ui/mount.js");
+const { controlRows } = await import("../src/ui/controls.js");
+const { analyzeLayout } = await import("../src/core/layoutCheck.js");
+const { countValue } = await import("../src/ui/countUp.js");
+const garageUi = await import("../src/ui/garage.js");
+const { createGaragePreview } = await import("../src/garagePreview.js");
+const { confirmFocus, moveFocus } = await import("../src/menuNav.js");
+const { offerText } = await import("../src/ui/phone.js");
 const { PARAM_EPSILON, jumpParam, setParam } = await import("../src/audio/params.js");
 const { createEventBus } = await import("../src/core/eventBus.js");
 const { createModeHost } = await import("../src/core/modes.js");
@@ -110,6 +120,9 @@ function describe(name, body) {
     nodeDescribe(name, () => {
         if (!nested) before(async () => {
             rngSeed = 11;
+            // Prompts start in keyboard terms with the default keys, whatever an earlier suite pressed.
+            setInputDevice("keyboard");
+            setPromptBindings(DEFAULT_BINDINGS);
             (await import("../src/vehicles.js")).setNpcShadowsEnabled(true);
         });
         suiteDepth += 1;
@@ -1867,15 +1880,15 @@ describe("jobs on the runtime (Phase 6c: GP-DEAD-MISSIONS, GP-FAIL-1, GP-HOTDROP
                 return runtime.notifier.list.map((entry) => entry.text).join(" | ");
             };
             const chain = () => [toast(), toast(), toast()];
-            assert.ok(chain()[2].includes("Chain +$"));
+            assert.ok(chain()[2].includes("Kette +$"));
             mission.timer = 0.001;
             game.step(1, idle());
             game.step(1, idle().press("e"));
             assert.equal(mission.failed, false);
-            assert.ok(!chain()[2].includes("Chain +$"), "a chain with a failure pays no bonus");
+            assert.ok(!chain()[2].includes("Kette +$"), "a chain with a failure pays no bonus");
             toast();
             assert.ok(!mission.isBoss);
-            assert.ok(chain()[2].includes("Chain +$"), "the next chain pays again");
+            assert.ok(chain()[2].includes("Kette +$"), "the next chain pays again");
         }));
 
     it("a convoy job takes three hits, each raising the heat", () =>
@@ -2212,9 +2225,11 @@ describe("races, economy and contracts (Phase 6c: GP-OVERLAP-RACE, BAL-RACE-LAST
                 const last = race.checkpoints[race.player.index];
                 state.run.loot = 0;
                 const events = state.stats.events;
+                assert.deepEqual([state.popups[0].text, state.popups[0].type], ["RENNEN!", "race"]);
                 parkAt(game, last.x, last.z);
                 game.step(1, idle());
                 assert.equal(state.race, null);
+                if (place <= 2) assert.deepEqual([state.popups[0].text, state.popups[0].type], [`PLATZ ${place}!`, "race"]);
                 return [state.run.loot > 0, state.stats.events - events];
             };
             assert.deepEqual([finish(1), finish(2), finish(3)], [[true, 1], [true, 0], [false, 0]]);
@@ -2283,7 +2298,7 @@ describe("races, economy and contracts (Phase 6c: GP-OVERLAP-RACE, BAL-RACE-LAST
             own.at(-1).collected = true;
             runtime.reset();
             assert.notEqual(state.contract.id, "tagsDowntown");
-            assert.match(runtime.notifier.list.map((toast) => toast.text).join(" "), /Contract verfallen: Neon-Writer/);
+            assert.match(runtime.notifier.list.map((toast) => toast.text).join(" "), /Tagesziel verfallen: Neon-Writer/);
         }));
 });
 
@@ -2602,7 +2617,7 @@ describe("exploits, heat and reset (Phase 6b)", () => {
             const after = drive(20, 3);
             assert.ok(after >= 1.4 && after <= 2, `after 1.5 s: ${after}`);
             assert.equal(state.wanted.level, 1);
-            assert.match(state.statusMessage, /beim Rasen gesehen/);
+            assert.match(runtime.notifier.list.map((toast) => toast.text).join(" | "), /beim Rasen gesehen/);
         }));
 
     it("a witnessed traffic crash raises the heat up to 2 and never further", async () => {
@@ -2656,7 +2671,7 @@ describe("exploits, heat and reset (Phase 6b)", () => {
         // Profile, session and fields other systems own (missions.start, modes.stop, the save).
         const kept = new Set(["profile", "cash", "bestScore", "playerModelIndex", "unlockedCars", "carUpgrades", "carLooks", "upgrades", "look",
             "unlocks", "reputation", "districtUnlocks", "medals", "tags", "achievements", "lifetime", "contract", "mission", "modifiers", "debug",
-            "renderPose", "resolvedLook", "lookCache", "upgradeVersion", "spawnsFrozen", "screen", "statusMessage", "statusTimer", "restartHold", "race", "startDistrict"]);
+            "renderPose", "resolvedLook", "lookCache", "upgradeVersion", "spawnsFrozen", "screen", "restartHold", "race", "startDistrict"]);
         const dirty = (target, key) => {
             const value = target[key];
             if (typeof value === "number") target[key] = 7777;
@@ -2838,7 +2853,7 @@ describe("run loop (Phase 6b: GP-STAKES-1, INPUT-HOTKEYS)", () => {
             assert.equal(ui.bustBar.classList.contains("show"), false);
             runtime.setHeat(2);
             game.step(4, idle());
-            assert.match(ui.wantedText.textContent, / · SUCHE$/);
+            assert.equal(ui.sightText.textContent, "SUCHE");
             state.run.bust = 1.5;
             game.step(2, idle());
             assert.equal(ui.bustBar.classList.contains("show"), true);
@@ -3353,6 +3368,136 @@ describe("minimap arrow (BUG-MINIMAP-ARROW)", () => {
             const ahead = worldToMinimap(5, -3, r, 5 + Math.sin(r) * 10, -3 + Math.cos(r) * 10, out);
             assert.equal(ahead, out, "writes into the scratch object");
             assert.ok(Math.abs(ahead.x - Math.sin(r) * 10) < 1e-9 && Math.abs(ahead.y - Math.cos(r) * 10) < 1e-9, `map point at r=${r}`);
+        }
+    });
+});
+
+describe("minimap (Phase 7: UX-MINIMAP-READ, UX-1, POL-9)", () => {
+    const close = (a, b, message) => assert.ok(Math.abs(a - b) < 1e-9, `${message}: ${a} vs ${b}`);
+
+    /** A 2D context that records every call with the styles set at that moment. */
+    function recorder() {
+        const calls = [];
+        const state = {};
+        const ctx = new Proxy(state, {
+            get: (target, name) => (name in target ? target[name] : (...args) => calls.push({ name, args, fill: target.fillStyle, stroke: target.strokeStyle })),
+        });
+        return { ctx, calls };
+    }
+
+    function draw({ settings = {}, police = [], traffic = [], hazards = [], mission = {}, wanted = {}, player = {}, cameraYaw = 0, helicopter = null } = {}) {
+        const { ctx, calls } = recorder();
+        const ui = { minimap: createStubElement("canvas"), mapContext: ctx };
+        Object.assign(ui.minimap, { width: 220, height: 184 });
+        const world = { city: { half: 320, edge: 40, blocks: [], water: [], lakes: [], buildings: [], roads: [] }, districts: [], pointsOfInterest: [], tags: [] };
+        const state = {
+            settings, mission, weather: { mode: "clear" }, time: { phase: "night" }, race: null,
+            player: { x: 0, z: 0, rotation: 0, ...player },
+            wanted: { level: 0, status: "CLEAR", intel: 0, lastSeen: { x: 0, z: 0, t: -1 }, ...wanted },
+            helicopter: { x: 20, z: 20 },
+        };
+        renderMinimap(ui, state, { world, traffic, police, roadblocks: [], eventPickups: [], hazards, helicopter, cameraYaw, searchRadius: () => 30 });
+        return calls;
+    }
+
+    it("chase mode turns the camera yaw up: at r = 0 the driving direction points up, and the right stays right", () => {
+        const out = { x: 0, y: 0 };
+        for (const r of [0, Math.PI / 2, Math.PI, -Math.PI / 2, 0.7]) {
+            worldToMinimap(5, -3, r, 5 + Math.sin(r) * 10, -3 + Math.cos(r) * 10, out, true);
+            close(out.x, 0, `ahead x at r=${r}`);
+            close(out.y, -10, `ahead y at r=${r}`);
+            // The chase camera's screen right is (-cos r, sin r) in the world.
+            worldToMinimap(5, -3, r, 5 - Math.cos(r) * 10, -3 + Math.sin(r) * 10, out, true);
+            close(out.x, 10, `right x at r=${r}`);
+            close(out.y, 0, `right y at r=${r}`);
+            // The player arrow, turned with the map, points up.
+            close(Math.sin(minimapArrowAngle(r) + minimapRotation(r, true)), 0, `arrow at r=${r}`);
+            close(Math.cos(minimapArrowAngle(r) + minimapRotation(r, true)), 1, `arrow at r=${r}`);
+        }
+        // North up is what the fixed north camera (yaw = PI) sees.
+        close(minimapRotation(Math.PI, true), 0, "north camera");
+        assert.equal(minimapRotation(1.3, false), 0);
+    });
+
+    it("the orientation follows the camera setting unless north is forced, and is a stored setting", () => {
+        assert.equal(minimapHeadingUp("auto", "chase"), true);
+        assert.equal(minimapHeadingUp(undefined, undefined), true);
+        assert.equal(minimapHeadingUp("auto", "north"), false);
+        assert.equal(minimapHeadingUp("north", "chase"), false);
+        assert.equal(SETTINGS_DEFAULTS.minimap, "auto");
+        assert.equal(normalizeSettings({ minimap: "north" }).minimap, "north");
+        assert.equal(normalizeSettings({ minimap: "sideways" }).minimap, "auto");
+    });
+
+    it("the job target off the map becomes an arrow on the edge that points at it", () => {
+        const out = { x: 0, y: 0, angle: 0 };
+        assert.equal(minimapEdgeArrow(100, 80, 220, 184, 11, out), false, "on the map: no arrow");
+        assert.equal(minimapEdgeArrow(900, 92, 220, 184, 11, out), true);
+        assert.deepEqual([out.x, out.y], [209, 92]);
+        close(out.angle, Math.PI / 2, "points right");
+        minimapEdgeArrow(110, -500, 220, 184, 11, out);
+        assert.deepEqual([out.x, out.y], [110, 11]);
+        close(out.angle, 0, "points up");
+        minimapEdgeArrow(-400, 800, 220, 184, 11, out);
+        assert.ok(out.x >= 11 && out.y <= 173 + 1e-9, "stays inside on a diagonal");
+
+        // 500 m ahead: heading-up that is the top edge, whatever the heading.
+        const calls = draw({ mission: { from: null, to: { x: 500, z: 0 } }, player: { rotation: Math.PI / 2 }, cameraYaw: Math.PI / 2 });
+        const at = calls.filter((call) => call.name === "translate").map((call) => call.args);
+        assert.ok(at.some(([x, y]) => Math.abs(x - 110) < 1e-6 && Math.abs(y - 11) < 1e-6), JSON.stringify(at));
+    });
+
+    it("an unrevealed unmarked car is drawn exactly like traffic; scanner intel shows it", () => {
+        const hidden = { x: 12, z: 8, rotation: 0, revealed: false, leaving: false, state: "chase" };
+        assert.equal(minimapCopStyle(hidden, false), "hidden");
+        assert.equal(minimapCopStyle(hidden, true), "chase");
+        assert.equal(minimapCopStyle({ ...hidden, leaving: true }, false), "hidden");
+        // Every path point with the fill it gets (empty paths of the cop layers draw nothing).
+        const shapes = (calls) => calls.filter((call) => ["arc", "moveTo", "lineTo"].includes(call.name)).map((call) => [call.name, call.fill, ...call.args]);
+        const asTraffic = shapes(draw({ traffic: [{ x: 12, z: 8 }] }));
+        assert.deepEqual(shapes(draw({ police: [hidden] })), asTraffic, "not one point differs");
+        assert.notDeepEqual(shapes(draw({ police: [hidden], wanted: { intel: 5 } })), asTraffic);
+    });
+
+    it("cops show their state and the search ring lies around the last sighting while searched", () => {
+        assert.equal(minimapCopStyle({ state: "chase" }, false), "chase");
+        assert.equal(minimapCopStyle({ state: "search" }, false), "search");
+        assert.equal(minimapCopStyle({ state: "leave", leaving: true }, false), "leaving");
+        assert.equal(minimapCopStyle({ state: "patrol" }, false), "patrol");
+        const lastSeen = { x: 0, z: 20, t: 3 };
+        const searched = draw({ wanted: { level: 2, status: "SEARCH", lastSeen } });
+        assert.equal(searched.filter((call) => call.name === "setLineDash").length, 2, "dashed and reset");
+        assert.equal(draw({ wanted: { level: 2, status: "CHASE", lastSeen } }).some((call) => call.name === "setLineDash"), false);
+    });
+
+    it("the turned city layer is one blit that reaches every canvas corner", () => {
+        for (const yaw of [0, 0.4, Math.PI / 4, 2.2, -1.9]) {
+            const calls = draw({ cameraYaw: yaw });
+            assert.equal(calls.filter((call) => call.name === "drawImage").length, 1);
+            const [cx, cy] = calls.find((call) => call.name === "translate").args;
+            const angle = calls.find((call) => call.name === "rotate").args[0];
+            const zoom = calls.find((call) => call.name === "scale").args[0];
+            const [, , , , , dx, dy, width, height] = calls.find((call) => call.name === "drawImage").args;
+            for (const [px, py] of [[0, 0], [220, 0], [0, 184], [220, 184]]) {
+                const x = ((px - cx) * Math.cos(angle) + (py - cy) * Math.sin(angle)) / zoom;
+                const y = (-(px - cx) * Math.sin(angle) + (py - cy) * Math.cos(angle)) / zoom;
+                assert.ok(x >= dx - 1e-6 && x <= dx + width + 1e-6 && y >= dy - 1e-6 && y <= dy + height + 1e-6, `corner ${px},${py} at yaw ${yaw}`);
+            }
+        }
+    });
+
+    it("reduced motion stops the warning blink and the target pulse", () => {
+        const realNow = performance.now;
+        const at = (time, settings) => {
+            Object.defineProperty(performance, "now", { value: () => time, configurable: true, writable: true });
+            const calls = draw({ settings, hazards: [{ x: 5, z: 5, warn: 1 }], mission: { to: { x: 10, z: 10 } } });
+            return JSON.stringify(calls.map((call) => [call.name, call.fill, ...call.args.filter((arg) => typeof arg === "number")]));
+        };
+        try {
+            assert.notEqual(at(0, {}), at(230, {}));
+            assert.equal(at(0, { reducedMotion: true }), at(230, { reducedMotion: true }));
+        } finally {
+            Object.defineProperty(performance, "now", { value: realNow, configurable: true, writable: true });
         }
     });
 });
@@ -5118,6 +5263,9 @@ function spyHtml(element) {
     return spy;
 }
 
+/** ui.js and every module under src/ui/ but the write helpers themselves. */
+const uiModules = ["ui.js", ...readdirSync(new URL("../src/ui/", import.meta.url)).filter((name) => name !== "dom.js").map((name) => `ui/${name}`)];
+
 describe("HUD writes (Phase 3: PERF-R2, PERF-R3, PERF-R7, GPU-M2, PERF-HUD-DOM, PERF-UI1)", () => {
     it("dom.js writes only on a real change and counts every real write", () => {
         domCounter.reset();
@@ -5260,13 +5408,13 @@ describe("HUD writes (Phase 3: PERF-R2, PERF-R3, PERF-R7, GPU-M2, PERF-HUD-DOM, 
     });
 
     it("dead HUD parts are gone; one NumberFormat; blur only behind menus with body.hud-blur", () => {
-        const uiSource = readFileSync(new URL("../src/ui.js", import.meta.url), "utf8");
+        const uiSource = uiModules.map((path) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8")).join("\n");
         for (const gone of ["renderUpgradeHud", "upgradeStatus", "speedLines", "garageHint", "toLocaleString", "JSON.stringify"]) {
             assert.equal(uiSource.includes(gone), false, `${gone} is gone from ui.js`);
         }
         assert.equal(/shadowBlur\s*=/.test(uiSource), false, "the tacho glow sets no shadowBlur");
         assert.equal(uiSource.match(/new Intl\.NumberFormat/g)?.length, 1, "Intl.NumberFormat is created once");
-        assert.equal(/\.(textContent|innerHTML)\s*=/.test(uiSource.replace(/root\.innerHTML = `[\s\S]*?`;/, "")), false, "every HUD write goes through src/ui/dom.js");
+        assert.equal(/\.(textContent|innerHTML)\s*=/.test(uiSource.replace(/root\.innerHTML = UI_MARKUP;/, "")), false, "every HUD write goes through src/ui/dom.js");
 
         const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
         for (const gone of ["#speedLines", "#garageHint", ".upgrade-grid"]) assert.equal(css.includes(gone), false, `${gone} is gone from the CSS`);
@@ -5277,9 +5425,10 @@ describe("HUD writes (Phase 3: PERF-R2, PERF-R3, PERF-R7, GPU-M2, PERF-HUD-DOM, 
                 assert.match(part.trim(), /^body\.hud-blur (\.menu-panel|\.side-drawer|\.modal-card|#gameOver|#pauseOverlay)$/, `blur only behind menus with body.hud-blur: ${part.trim()}`);
             }
         }
-        for (const selector of [".panel", ".chip", "#status", ".mute-btn", ".tacho-chip", "#touchControls button"]) {
-            const rule = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(([, sel]) => sel.trim() === selector);
-            assert.ok(rule && /0\.88\)/.test(rule[2]), `${selector} has an alpha 0.88 background`);
+        assert.match(css, /--surface: rgba\(7, 10, 15, 0\.88\);/, "the HUD surface token has alpha 0.88");
+        for (const selector of [".hud-box", ".toast", ".mute-btn", "#touchControls button", "#actionPrompt", "#tip"]) {
+            const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel]) => sel.trim() === selector);
+            assert.ok(rules.some(([, , body]) => body.includes("background: var(--surface);")), `${selector} has the alpha 0.88 surface`);
         }
     });
 });
@@ -7843,6 +7992,20 @@ describe("Phase 5 draw budget: bench poses with the cops near the player", () =>
         }
     });
 
+    it("a stored camera choice changes neither the measured view nor the player's settings", async () => {
+        const bench = await import("../src/core/bench.js");
+        const measure = (settings) => withGame((game) => {
+            const { renderer, post } = stubPipeline(game);
+            game.state.settings = settings;
+            const context = { ...game, renderer, post, countDrawables: () => renderModule.countDrawables(game.scene, game.camera) };
+            return bench.runPoseBench(context, { scene: "core", seed: DEFAULT_SEED }).poses.map((pose) => pose.drawables);
+        });
+        const stored = { cameraMode: "far", camera: "north", shake: 0.5, reducedMotion: true };
+        const far = await measure(stored);
+        assert.deepEqual(far, await measure({ cameraMode: "normal", camera: "chase", shake: 1, reducedMotion: false }));
+        assert.deepEqual(stored, { cameraMode: "far", camera: "north", shake: 0.5, reducedMotion: true });
+    });
+
     it("core and docks poses stay within the plan's draw budget (plan target)", { todo: "mobile exceeds it (131 to 134 draws on the core poses)" }, () => {
         for (const [name, peak] of Object.entries(peaks)) {
             const limit = PLAN[name.split(" ")[1]];
@@ -7998,12 +8161,15 @@ describe("getaway against the real police (Phase 6c: GP-ESCAPE-MISSION)", () => 
 // Re-recorded with Phase 6b (run loop, then exploits, witnesses and balancing; first: b42a4fb, before the 6a
 // split). Re-recorded with Phase 6c (jobs replace the old missions, convoys need three hits;
 // then races on E with an entry fee, job pay, start district and prices; then the style system and the removal of
-// scanner zones, last chance and the in-run garage key; upgrade prices back to the pre-6c values). A refactoring must
+// scanner zones, last chance and the in-run garage key; upgrade prices back to the pre-6c values; Phase 7: the
+// garage opened from the results returns to the results, and the menu's rooftop camera changes what counts as
+// on screen during the fly-in of a run started from the menu; both move the last checkpoints only; then the popup types
+// and German texts that are part of the state: race popups, KNAPP!, PROVOZIERT, the tier unlock names, Ketten-Prämie). A refactoring must
 // reproduce them; only a phase that changes the game on purpose may record new ones.
 const GOLDEN_HASHES = {
-    1337: { final: "550c6ba6", checkpoints: "232178bb ef70732d c335cbdf ab4c9256 759f8fe7 558eca3f 524fdbdc f6d5e97e 43f7550b 32d7cc61 01e3ffca f7bf9fc9 da25974f ab73685e 7ac9268c e21765d2 fac63427 b825f328 3cff2f33 9535e5dc 4e3f6b3d 91796b4c 8a322483 11170ed0 43b97555 eb34dbcf b7e0b848 6c8ac547 b9e1499c" },
-    42: { final: "4bbfc25c", checkpoints: "38bfe22f d083ac84 90886b3a e3ac65d1 d663caa5 3ee09ac5 012a1efe 40f068bc 095892df e50ea2d0 39160785 d82156b4 03eb5d2c 6b32481c d5d75b9c c4cd7d3d 6d5c1c8c 9d7b0848 0e3974f3 625bc9d2 eb89fcc7 5855a3eb 00d7cc6c b011945f d33409e8 596957db 6230e9d7 dcf6273f 920a433e 014e223b 72481def fdeab14b 0d5e837d" },
-    7: { final: "53b532e2", checkpoints: "67e3233e 2ff620c2 0880b236 a1dbd24d 685d0c5f a1b941b7 a518b4de 6d9c766e abeaa3d9 613acfc9 cdaf4656 ef0af1e8 589608c2 cf8afdc3 4d35e675 4f74374c 40874ff9 9fecc55a 68ee1293 24d629ad 132e3ea5 e6ed52ef c8393aa2 48043188 686a5f9f 62d99784 c02349e6 6a0e2d40 aa739c68" },
+    1337: { final: "84ff4372", checkpoints: "6f9cab65 69a32f95 cb368dc7 7f7cce74 0f4b947d 558eca3f b422f1e4 314f4bfa 39b6dec7 32d7cc61 01e3ffca f7bf9fc9 da25974f 0a7ff736 ce5035e2 dd4c4b80 7f794955 520af45a 598bba3d 8536f506 921e5293 05b01a52 4538b82d 119b7130 c778c25d 1e8a8011 45fabe4b 65fad386 d9abb9a4" },
+    42: { final: "22d95ae6", checkpoints: "257c04e5 fbbf6e3a a478c1b2 172d551d d774dddb 3ee09ac5 012a1efe 40f068bc 095892df e50ea2d0 39160785 d82156b4 03eb5d2c 6b32481c c94c9b50 67273603 f3f30470 3daa5040 b5d4d96b 61b83d1e b171e77f 5b58eba3 ad5b36c4 5784f76d e8add2de d59894bd 6230e9d7 dcf6273f beedf2d0 45e5f773 468260ab e55fa00c aa9c9dc5" },
+    7: { final: "2038637a", checkpoints: "73531c6c 00536b24 c84f2908 be551f41 b2b76d1b a1b941b7 a518b4de 6d9c766e abeaa3d9 613acfc9 cdaf4656 0b06214c 4b3b69de 58daab8f 42524701 14d3a5d4 76f1dd95 4815e83e a3888b93 90a6c935 660c17b1 8d3054b7 e0257eee 1611a6f8 302fe597 35f56bb8 4e94c7cf a02c071c 05ca94f2" },
 };
 const GOLDEN_PATHS = ["pickup", "tag", "garageOpen", "repair", "turnIn", "fail", "retry", "roadblock", "spike", "helicopter", "emp", "safehouse", "slipstream", "driftNitro",
     "destroy:crate", "destroy:lamp", "hazard", "closure", "raceStart", "race", "pause", "gameOver", "restart", "bank", "bust"];
@@ -8058,8 +8224,8 @@ describe("screens (Phase 6a: FLOW-P, BUG-R4, BUG-UI1)", () => {
         assert.throws(() => screens.set("gameover"), /unknown screen/);
     });
 
-    it("the garage returns to the run it was opened from, else to the menu", () => {
-        for (const [from, back] of [["playing", "playing"], ["paused", "playing"], ["menu", "menu"], ["results", "menu"]]) {
+    it("the garage returns to the run it was opened from or to the results, else to the menu", () => {
+        for (const [from, back] of [["playing", "playing"], ["paused", "playing"], ["menu", "menu"], ["results", "results"]]) {
             const { state, screens } = fresh(from);
             screens.openGarage();
             screens.openGarage();
@@ -8160,20 +8326,161 @@ describe("toasts (Phase 6a: UX-STATUS-1)", () => {
         assert.equal(notifier.list.length, MAX_TOASTS);
     });
 
-    it("the status line shows the top toast and hides when nothing waits", () =>
+    it("the toast stack shows up to three, the most important first, and empties when nothing waits", () =>
         withGame((game) => {
+            const { ui, runtime } = game;
+            const shown = () => ui.toastItems.map((item) => [item.textContent, item.className]);
             game.step(1, idle());
-            game.runtime.notifier.clear();
-            game.runtime.notify("LETZTER AUSWEG", { priority: "critical", duration: 0.5 });
-            game.runtime.notify("Schild umgerissen.", { priority: "flavor", duration: 1.4 });
+            runtime.notifier.clear();
+            runtime.notify("Schild umgerissen.", { priority: "flavor", duration: 1.4 });
+            runtime.notify("LETZTER AUSWEG", { priority: "critical", duration: 0.5 });
+            runtime.notify("Paket geladen.", { duration: 1.4 });
             game.step(4, idle());
-            assert.equal(game.ui.status.textContent, "LETZTER AUSWEG");
-            assert.equal(game.ui.status.style.opacity, "1");
-            game.runtime.notifier.clear();
+            assert.deepEqual(shown(), [["LETZTER AUSWEG", "toast show critical"], ["Paket geladen.", "toast show info"], ["Schild umgerissen.", "toast show flavor"]]);
+            game.step(40, idle());
+            assert.deepEqual(shown().map(([text]) => text), ["Paket geladen.", "Schild umgerissen.", ""], "the expired one leaves, the others move up");
+            runtime.notifier.clear();
             game.step(4, idle());
-            assert.equal(game.state.statusTimer, 0);
-            assert.equal(game.ui.status.style.opacity, "0");
+            assert.deepEqual(shown(), [["", "toast"], ["", "toast"], ["", "toast"]]);
         }));
+
+    it("the toast stack is an aria-live region and the single status line is gone", () => {
+        const read = (path) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
+        assert.match(read("ui/toasts.js"), /id="toasts" role="status" aria-live="polite"/);
+        for (const path of [...uiModules, "state.js", "systems.js", "core/notify.js", "game/frameLoop.js", "styles.css"]) {
+            assert.doesNotMatch(read(path), /statusMessage|statusTimer|syncStatus|#status\b/, path);
+        }
+    });
+});
+
+/** data-point values of the driving HUD's markup: what a player can read while driving. */
+const drivingPoints = () => [...DRIVING_MARKUP.matchAll(/data-point="([^"]+)"/g)].flatMap((match) => match[1].split(" "));
+
+describe("driving HUD and input glyphs (Phase 7: HUD-OVERLOAD-1, UX-ESCAPE-1, INPUT-RETRY-X)", () => {
+    it("at most 15 data points while playing, and the dropped ones are gone", () => {
+        const points = drivingPoints();
+        assert.equal(new Set(points).size, points.length, "each value is shown once");
+        assert.ok(points.length <= 15, `${points.length} data points: ${points.join(", ")}`);
+        for (const needed of ["speed", "nitro", "health", "heat", "escape", "bust", "loot", "combo", "drift", "minimap"]) {
+            assert.ok(points.includes(needed), needed);
+        }
+        for (const gone of ["score", "bestScore", "carName", "nearestPoi", "contractLabel", "contractProgress", "districtName", "weatherName", "eventLabel", "cash"]) {
+            assert.equal(DRIVING_MARKUP.includes(`id="${gone}"`), false, `${gone} is not on the driving HUD`);
+        }
+    });
+
+    it("every HUD value written while driving belongs to the driving markup or a transient message", () =>
+        withGame((game) => {
+            const { ui, runtime, state } = game;
+            runtime.setHeat(3);
+            state.run.loot = 100;
+            game.step(120);
+            const written = Object.keys(ui).filter((key) => !key.startsWith("_") && ui[key]?.textContent);
+            const transient = ["popup", "popupPrev", "actionPrompt", "tip", "restartHint", "muteBtn"];
+            for (const key of written) assert.ok(DRIVING_MARKUP.includes(`id="${key}"`) || transient.includes(key), `${key} is written while driving`);
+        }));
+
+    it("the escape state reads GESEHEN, SUCHE or IN DECKUNG, with the bar at decay / heatDecayDelay", () =>
+        withGame((game) => {
+            const { state, ui, runtime, world } = game;
+            runtime.setSpawnsFrozen(true);
+            runtime.entities.police.length = 0;
+            const show = () => {
+                state.screen = "paused";
+                for (let i = 0; i < 4; i += 1) game.step(1, idle());
+            };
+            Object.assign(state.wanted, { level: 2, status: "SEARCH", decay: heatDecayDelay(CONFIG.police.decayDelay, 2) / 2 });
+            show();
+            assert.equal(ui.sightText.textContent, "SUCHE");
+            assert.equal(ui.escapeFill.style.transform, "scaleX(0.5)");
+            assert.equal(ui.escapeBar.classList.contains("show"), true);
+            const bay = world.anchors.pois.find((entry) => entry.id === "safehouse");
+            runtime.placePlayer(bay.x, bay.z, 0);
+            show();
+            assert.equal(ui.sightText.textContent, "IN DECKUNG");
+            state.wanted.status = "CHASE";
+            show();
+            assert.deepEqual([ui.sightText.textContent, ui.escapeBar.classList.contains("show")], ["GESEHEN", false]);
+        }));
+
+    it("promptKey names the control of the keyboard (with custom keys), the pad and touch", () => {
+        assert.deepEqual(["interact", "push", "handbrake", "nitro", "pause", "restart"].map((action) => promptKey(action, "keyboard")), ["E", "F", "Leertaste", "Shift", "P", "R"]);
+        assert.deepEqual(["interact", "push", "handbrake", "nitro", "throttle", "pause"].map((action) => promptKey(action, "pad")), ["X", "R3", "B", "A", "RT", "Start"]);
+        assert.deepEqual(["interact", "push", "handbrake", "nitro"].map((action) => promptKey(action, "touch")), [TOUCH_LABELS.interact, "WEITER", "DRIFT", "N2O"]);
+        const text = promptText((cost) => `${promptKey("interact")} für $${cost}`);
+        assert.equal(text(5), "E für $5");
+        setPromptBindings(rebind(DEFAULT_BINDINGS, "interact", "x"));
+        assert.equal(text(5), "X für $5", "a rebind rebuilds the cached prompt");
+        assert.ok(controlRows("keyboard").some(([key, label]) => key === "X" && label === "Interagieren"));
+        setPromptBindings(DEFAULT_BINDINGS);
+        setInputDevice("touch");
+        assert.equal(text(5), "AKTION für $5");
+        assert.equal(ONBOARDING_STEPS.at(-1).text.includes("AKTION"), true, "the tour follows the device");
+        assert.equal(controlRows("pad").some(([key]) => key === "X"), true);
+    });
+
+    it("the device used last drives the prompts in the game", () =>
+        withGame((game) => {
+            const { state, runtime, world } = game;
+            const input = createInput({ onRestart() {}, onSwitchCar() {} });
+            setInputDevice("keyboard");
+            const garage = world.anchors.pois.find((entry) => entry.id === "garage");
+            runtime.entities.pickups.length = 0;
+            runtime.placePlayer(garage.x, garage.z, 0);
+            game.step(1, idle());
+            assert.equal(state.actionPrompt, "E Garage öffnen");
+            const buttons = Array.from({ length: 16 }, (_, i) => ({ pressed: i === PAD.y }));
+            const getGamepads = navigator.getGamepads;
+            navigator.getGamepads = () => [{ connected: true, axes: [0, 0], buttons }];
+            try {
+                input.update(1 / 60);
+            } finally {
+                navigator.getGamepads = getGamepads;
+            }
+            game.step(1, idle());
+            assert.equal(state.actionPrompt, "X Garage öffnen");
+            fireEvent(window, "keydown", { key: "w", target: null });
+            game.step(1, idle());
+            assert.equal(state.actionPrompt, "E Garage öffnen");
+            fireEvent(window, "keyup", { key: "w", target: null });
+        }));
+
+    it("no prompt or tip text writes a key name itself", () => {
+        for (const path of ["game/pois.js", "game/events.js", "systems/missions.js", "onboarding.js", ...uiModules]) {
+            const source = readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
+            assert.doesNotMatch(source, /[`"'](E|F) [A-ZÄÖÜ]|drück(en)? (E|F)\b|Leertaste halten|WASD/, path);
+        }
+    });
+
+    it("stylesheet: token colours only, type at least 11 px, motion on opacity and transform, off when reduced", () => {
+        const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+        const rules = css.replace(/:root\s*\{[^}]*\}/, "");
+        assert.doesNotMatch(rules, /#[0-9a-fA-F]{3,8}\b(?![\w-]*\s*\{)|rgba?\(|hsla?\(/, "colours come from :root tokens");
+        for (const [, size] of css.matchAll(/font(?:-size)?:[^;]*?(\d+(?:\.\d+)?)px/g)) assert.ok(Number(size) >= 11, `${size}px text`);
+        assert.match(css, /--t-fast: 120ms;[\s\S]*--t-screen: 240ms;/);
+        for (const [, value] of css.matchAll(/transition:\s*([^;]+);/g)) {
+            assert.match(value, /^(none !important|(opacity|transform) var\(--t-(fast|screen)\)[^,]*)$/, `transition: ${value}`);
+        }
+        assert.match(css, /prefers-reduced-motion: reduce/);
+        assert.match(css, /body\.reduced-motion \*/);
+        assert.match(css, /font-variant-numeric: tabular-nums/);
+    });
+
+    it("the layout check reports overlaps, the car, off-screen, small and clipped text and small targets", () => {
+        const box = (name, left, top, width, height, more = {}) => ({ name, rect: { left, top, right: left + width, bottom: top + height, width, height }, ...more });
+        const report = analyzeLayout({
+            viewport: { width: 400, height: 300 },
+            blocks: [box("job", 0, 0, 100, 50), box("popups", 50, 40, 200, 100), box("drive", 300, 200, 90, 90)],
+            texts: [box("#a", 0, 60, 50, 10, { fontSize: 9, clipped: false }), box("#b", 380, 60, 50, 12, { fontSize: 12, clipped: true })],
+            targets: [box("#btn", 10, 200, 30, 44)],
+            car: { left: 180, top: 100, right: 220, bottom: 180 },
+        });
+        assert.deepEqual(report.overlaps.map((entry) => `${entry.a}+${entry.b}`), ["job+popups", "popups+car"]);
+        assert.deepEqual(report.outside, ["#b"]);
+        assert.deepEqual(report.smallText, ["#a 9px"]);
+        assert.deepEqual(report.clipped, ["#b"]);
+        assert.deepEqual(report.smallTargets, ["#btn 30x44"]);
+    });
 });
 
 describe("event bus and modes (Phase 6a)", () => {
@@ -8268,8 +8575,8 @@ describe("architecture (Phase 6a: HEALTH-1)", () => {
     });
 
     it("one upgrade price formula, used by the shop and the HUD", () => {
-        for (const path of ["systems.js", "ui.js", ...gameFiles]) assert.doesNotMatch(read(path), /level \* level \* 0\.18|baseCost \*/, path);
-        for (const path of ["ui.js", "game/garage.js"]) assert.match(read(path), /upgradeCost\(id, level\)/, path);
+        for (const path of ["systems.js", ...uiModules, ...gameFiles]) assert.doesNotMatch(read(path), /level \* level \* 0\.18|baseCost \*/, path);
+        for (const path of ["ui/garage.js", "game/garage.js"]) assert.match(read(path), /upgradeCost\(id, level\)/, path);
     });
 
     it("game modules import neither systems.js nor each other's factories", () => {
@@ -8427,6 +8734,356 @@ describe("style system (Phase 6c: nitro from drift, passes, slipstream and chain
         }));
 });
 
+describe("job phone, job panel, race chip and results (Phase 7: UX-MISSION-PANEL, UX-R3, UI-2, GAMEPLAY-RACE-HUD)", () => {
+    /** Redraws the HUD at once, without advancing the game. */
+    const redraw = (game) => {
+        const screen = game.state.screen;
+        game.state.screen = "paused";
+        game.step(1, idle());
+        game.state.screen = screen;
+        for (let i = 0; i < 2; i += 1) game.step(1, idle());
+    };
+
+    it("the phone offers 3 valid jobs over many stages; pay shown is pay received; bosses only when due", () =>
+        withGame((game) => {
+            const { runtime, state } = game;
+            const mission = state.mission;
+            runtime.missions.start();
+            let dueStages = 0;
+            for (let stage = 1; stage <= 60; stage += 1) {
+                const slot = jobSlot(mission.chainIndex, mission.bossCounter, mission.startDistrict);
+                const offers = runtime.jobOffers();
+                assert.equal(offers.length, 3);
+                assert.equal(new Set(offers.map((offer) => offer.id)).size, 3, `three different jobs at stage ${stage}`);
+                assert.equal(offers[0].id, slot.jobId, "the scheduled job is always offered");
+                assert.deepEqual(offers.filter((offer) => offer.boss).map((offer) => offer.id), slot.boss ? [slot.jobId] : []);
+                assert.equal(offers.filter((offer) => offer.current).length, 1);
+                for (const offer of offers) {
+                    const job = jobs.findJob(offer.id);
+                    assert.equal(offer.pay, Math.floor(jobs.jobPay(stage, job) * jobs.JOB_CASH_FACTOR));
+                    assert.equal(offer.minimumHeat, jobs.jobMinimumHeat(job, stage, state.modifiers.id && !job.boss ? state.modifiers.id : null));
+                    assert.ok(DISTRICTS.some((district) => district.name === offer.districtName));
+                }
+                assert.deepEqual(runtime.jobOffers(), offers, "fixed for the stage");
+                if (slot.boss) dueStages += 1;
+                // What the offer says is what picking it sets up and what finishing it pays.
+                const pick = offers[stage % 3];
+                assert.equal(runtime.selectJob(pick.id), true);
+                assert.deepEqual([mission.jobId, mission.districtName, mission.minimumHeat], [pick.id, pick.districtName, pick.minimumHeat]);
+                Object.assign(mission, { chainFailed: true, cashoutMultiplier: 1 });
+                mission.bonus = null;
+                state.modifiers.reward = 1;
+                state.district = null;
+                const loot = state.run.loot;
+                runtime.missions.complete();
+                assert.equal(state.run.loot - loot, pick.pay, `stage ${stage}: ${pick.id}`);
+            }
+            assert.ok(dueStages >= 3, `boss offers seen (${dueStages})`);
+        }));
+
+    it("offers draw from their own stream: the same seed offers the same jobs and nothing else moves", async () => {
+        const read = async (peek) => {
+            const game = await createHeadlessRuntime({ seed: DEFAULT_SEED });
+            try {
+                if (peek) for (let i = 0; i < 20; i += 1) game.runtime.jobOffers();
+                return { offers: game.runtime.jobOffers().map((offer) => offer.id), next: Math.random() };
+            } finally {
+                game.dispose();
+            }
+        };
+        const plain = await read(false);
+        const peeked = await read(true);
+        assert.deepEqual(peeked.offers, plain.offers);
+        // The world's object ids come from Math.random too, so only the draws of the offers are compared.
+        await withGame((game) => {
+            const draw = Math.random;
+            let used = 0;
+            Math.random = () => {
+                used += 1;
+                return draw();
+            };
+            try {
+                game.runtime.jobOffers();
+            } finally {
+                Math.random = draw;
+            }
+            assert.equal(used, 0, "no draw of the simulation stream");
+        });
+    });
+
+    it("swapping away and back gives no fresh timer, no new places and no clean slate", () =>
+        withGame((game) => {
+            const { runtime } = game;
+            const mission = quietJob(game, "courier");
+            game.step(5 * 60, idle());
+            mission.collisionCount = 2;
+            const before = { timer: mission.timer, full: mission.startTimer, from: mission.from.x, to: mission.to.z, target: mission.bonus.target };
+            assert.ok(before.timer < before.full - 4);
+            assert.equal(runtime.selectJob("order"), true);
+            assert.ok(mission.timer <= mission.startTimer - 4.9, "the time used carries over to the other job");
+            assert.equal(mission.collisionCount, 2);
+            assert.equal(runtime.selectJob("courier"), true);
+            assert.ok(Math.abs(mission.timer - before.timer) < 1e-6, `${mission.timer} != ${before.timer}`);
+            assert.deepEqual([mission.startTimer, mission.from.x, mission.to.z, mission.bonus.target, mission.collisionCount], [before.full, before.from, before.to, before.target, 2]);
+            // Almost out of time: a swap never hands out more than the grace.
+            mission.timer = 3;
+            runtime.missions.set(mission.stage);
+            game.step(1, idle());
+            mission.timer = 3;
+            assert.equal(runtime.selectJob("heist"), true);
+            assert.ok(mission.timer <= mission.startTimer);
+        }));
+
+    it("a job with cargo on board cannot be swapped, and the player is told why", () =>
+        withGame((game) => {
+            const { runtime, state } = game;
+            const mission = quietJob(game, "courier");
+            parkAt(game, mission.from.x, mission.from.z);
+            game.step(2, idle());
+            assert.equal(mission.cargo, true);
+            runtime.notifier.clear();
+            const input = createFakeInput();
+            input.keys.tab = true;
+            input.press("job2");
+            game.step(1, input);
+            assert.equal(state.mission.jobId, "courier");
+            assert.match(state.phone.note, /Fracht an Bord/);
+            assert.ok(runtime.notifier.list.some((toast) => /Fracht an Bord/.test(toast.text)));
+        }));
+
+    it("the phone is open while Tab is held, the car stays drivable and 1-3 pick an offer", () =>
+        withGame((game) => {
+            const { runtime, state, ui } = game;
+            quietJob(game, "courier");
+            const input = createFakeInput({ throttle: true });
+            input.keys.tab = true;
+            const start = { x: state.player.x, z: state.player.z };
+            game.step(60, input);
+            assert.equal(state.phone.open, true);
+            assert.ok(Math.hypot(state.player.x - start.x, state.player.z - start.z) > 2, "the car drives");
+            assert.equal(ui.phone.classList.contains("show"), true);
+            const offer = state.phone.offers[1];
+            assert.equal(ui.phoneOffer1.textContent, offerText(offer, 1));
+            assert.ok(ui.phoneOffer1.textContent.startsWith(`[2] ${offer.title}`));
+            input.press("job2");
+            game.step(1, input);
+            assert.equal(state.mission.jobId, offer.id);
+            input.keys.tab = false;
+            game.step(4, input);
+            assert.equal(state.phone.open, false);
+            assert.equal(ui.phone.classList.contains("show"), false);
+            // Touch: the button toggles, a tap picks and closes.
+            runtime.phone.toggle();
+            game.step(1, input);
+            assert.equal(state.phone.open, true);
+            assert.equal(runtime.phone.pick(0), true);
+            game.step(1, input);
+            assert.equal(state.phone.open, false);
+        }));
+
+    it("Tab, pad Select and the D-pad work the phone; the camera moved to D-pad down", () => {
+        const picked = [];
+        let driving = true;
+        const input = createInput({ onRestart() {}, onSwitchCar: (index) => picked.push(index), driving: () => driving });
+        const tab = fireEvent(window, "keydown", { key: "Tab", target: null });
+        assert.equal(tab.defaultPrevented, true, "no focus move during a run");
+        fireEvent(window, "keydown", { key: "2", target: null });
+        assert.equal(input.consume("job2"), true);
+        assert.deepEqual(picked, []);
+        fireEvent(window, "keyup", { key: "Tab", target: null });
+        fireEvent(window, "keyup", { key: "2", target: null });
+        driving = false;
+        assert.equal(fireEvent(window, "keydown", { key: "Tab", target: null }).defaultPrevented, false, "menus keep Tab");
+        fireEvent(window, "keyup", { key: "Tab", target: null });
+
+        const getGamepads = navigator.getGamepads;
+        const poll = (...down) => {
+            navigator.getGamepads = () => [{ connected: true, axes: [0, 0], buttons: Array.from({ length: 16 }, (_, i) => ({ pressed: down.includes(i) })) }];
+            input.update(1 / 60);
+        };
+        try {
+            poll(PAD.back);
+            assert.equal(input.keys.tab, true);
+            poll(PAD.back, PAD.right);
+            assert.equal(input.consume("job3"), true);
+            poll();
+            assert.equal(input.keys.tab, false);
+            poll(PAD.down);
+            assert.equal(input.consume("c"), true, "camera");
+            poll();
+        } finally {
+            navigator.getGamepads = getGamepads;
+        }
+        assert.deepEqual(["camera", "phone", "job1"].map((action) => promptKey(action, "pad")), ["D-Pad ↓", "Select", "D-Pad ←"]);
+        assert.ok(controlRows("touch").some(([key]) => key === TOUCH_LABELS.phone));
+        assert.ok(controlRows("keyboard").some(([key]) => key === "Tab"));
+        setInputDevice("keyboard");
+    });
+
+    it("a failed job is its own state with retry prompt and countdown", () =>
+        withGame((game) => {
+            const { state, ui } = game;
+            const mission = quietJob(game, "courier");
+            mission.timer = 0.001;
+            game.step(1, idle());
+            assert.equal(mission.failed, true);
+            redraw(game);
+            assert.equal(ui.jobPanel.classList.contains("failed"), true);
+            assert.equal(ui.missionTitle.textContent, "GESCHEITERT");
+            assert.equal(ui.missionTimer.textContent, "8s");
+            assert.equal(ui.missionBonus.textContent, "E Erneut versuchen (gratis) · neu in 8s");
+            game.step(3 * 60, idle());
+            redraw(game);
+            assert.equal(ui.missionTimer.textContent, "5s");
+            assert.equal(ui.missionBonus.textContent, "E Erneut versuchen (gratis) · neu in 5s");
+            state.mission.failTimer = 0.001;
+            game.step(1, idle());
+            redraw(game);
+            assert.equal(ui.jobPanel.classList.contains("failed"), false);
+            assert.equal(ui.missionTitle.textContent.startsWith("Kurier"), true);
+        }));
+
+    it("the job panel shows two steps without made-up fill and marks the last seconds", () =>
+        withGame((game) => {
+            const { ui } = game;
+            const mission = quietJob(game, "courier");
+            redraw(game);
+            assert.deepEqual([ui.stepFirst.textContent, ui.stepLast.textContent], ["Abholen", "Abliefern"]);
+            assert.equal(ui.missionTrack.classList.contains("show"), false, "nothing is counted: no bar");
+            mission.timer = 9;
+            redraw(game);
+            assert.equal(ui.missionTimer.classList.contains("urgent"), true);
+            parkAt(game, mission.from.x, mission.from.z);
+            game.step(2, idle());
+            redraw(game);
+            assert.equal(ui.stepFirst.textContent, "✓ Abholen");
+            assert.equal(ui.stepLast.classList.contains("active"), true);
+        }));
+
+    it("while racing the chip shows position, checkpoint and time, the job panel is dimmed and paused, within 15 data points", () =>
+        withGame((game) => {
+            const { runtime, state, ui } = game;
+            const mission = quietJob(game, "courier");
+            runtime.modes.start("race", { x: state.player.x, z: state.player.z });
+            const clock = mission.timer;
+            game.step(30, idle());
+            redraw(game);
+            assert.equal(ui.raceChip.classList.contains("show"), true);
+            assert.match(ui.racePlace.textContent, /^P[1-3]\/3$/);
+            assert.equal(ui.raceCheckpoint.textContent, `CP 0/${state.race.checkpoints.length}`);
+            assert.equal(ui.raceTime.textContent, `${Math.ceil(state.race.timer)}s`);
+            assert.equal(ui.jobPanel.classList.contains("dimmed"), true);
+            assert.equal(ui.missionTimer.textContent, `Uhr steht · ${Math.ceil(clock)}s`);
+            // The three race values take the places of the job's goal, progress and bonus, which the style hides.
+            const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+            for (const hidden of ["#missionTarget", ".job-progress", "#missionBonus"]) assert.ok(css.includes(`.hud-job.dimmed ${hidden}`), hidden);
+            const race = [...DRIVING_MARKUP.matchAll(/data-race-point="/g)].length;
+            assert.ok(drivingPoints().length - 3 + race <= 15);
+            runtime.modes.stop();
+            redraw(game);
+            assert.equal(ui.raceChip.classList.contains("show"), false);
+        }));
+
+    it("a held Space or Enter never presses a results button; a press that only skips the count clicks nothing", () => {
+        let counting = false;
+        let screen = "results";
+        const press = createResultsPress({ screen: () => screen, skip: () => counting && !(counting = false) });
+        const send = (handler, init = {}) => {
+            const event = { defaultPrevented: false, stopped: false, preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...init };
+            press[handler](event);
+            return [event.defaultPrevented, event.stopped];
+        };
+        for (const key of [" ", "Enter"]) {
+            assert.deepEqual(send("keydown", { key, repeat: true }), [true, false], `repeated ${key}`);
+            assert.deepEqual(send("keydown", { key, repeat: false }), [false, false], `fresh ${key}`);
+        }
+        screen = "playing";
+        assert.deepEqual(send("keydown", { key: " ", repeat: true }), [false, false], "the run keeps its handbrake");
+        screen = "results";
+        counting = true;
+        send("pointerdown");
+        assert.deepEqual(send("click"), [true, true], "the click of the skipping press is swallowed");
+        assert.deepEqual(send("click"), [false, false]);
+        send("pointerdown");
+        assert.deepEqual(send("click"), [false, false], "after the count a click presses the button");
+    });
+
+    it("swapping back to a job never puts its car or barrier next to the player", () =>
+        withGame((game) => {
+            const { runtime, state } = game;
+            runtime.missions.start();
+            const mission = state.mission;
+            for (const id of ["convoy", "bossArmored", "bossBlockade"]) {
+                assert.equal(runtime.selectJob(id), true, id);
+                const spot = { ...(mission.from ?? mission.to) };
+                assert.equal(runtime.selectJob("courier"), true);
+                runtime.placePlayer(spot.x, spot.z, 0);
+                assert.equal(runtime.selectJob(id), true);
+                const next = mission.from ?? mission.to;
+                assert.ok(Math.hypot(next.x - state.player.x, next.z - state.player.z) >= 40, `${id} appears away from the player`);
+            }
+        }));
+
+    it("the count-up ends on the exact values, can be skipped and is instant with reduced motion", () => {
+        for (const target of [0, 1, 7, 999, 123457, -40]) {
+            assert.equal(countValue(target, 1), target);
+            assert.equal(countValue(target, 2), target);
+            assert.equal(countValue(target, 0), 0);
+            assert.ok(Math.abs(countValue(target, 0.5)) <= Math.abs(target));
+        }
+        return withGame((game) => {
+            const { runtime, state, ui } = game;
+            const format = new Intl.NumberFormat("de-DE");
+            const finish = () => {
+                runtime.startRun();
+                state.score = 12345.6;
+                state.run.loot = 2001;
+                state.reputation.docks = (state.reputation.docks ?? 0) + 55;
+                runtime.endRun("dawn");
+            };
+            const shown = () => [ui.resultLoot, ui.resultBank, ui.finalScore, ui.resultRep].map((element) => element.textContent);
+            const exact = () => [`$${format.format(state.run.banked)}`, `$${format.format(Math.round(state.cash))}`, format.format(Math.round(state.score)), "+55"];
+            state.settings = { reducedMotion: false };
+            finish();
+            assert.notDeepEqual(shown(), exact(), "it starts below");
+            game.step(30, idle());
+            assert.equal(isCounting(ui), true);
+            game.step(90, idle());
+            assert.equal(isCounting(ui), false);
+            assert.deepEqual(shown(), exact());
+            assert.match(ui.tierGoal.textContent, /noch 65 Ruf bis/);
+            assert.ok(ui.carGoal.textContent.length > 10);
+            finish();
+            state.reputation.docks = state.repStart.docks + 55;
+            skipCount(ui, state);
+            assert.deepEqual(shown(), exact());
+            state.settings = { reducedMotion: true };
+            finish();
+            state.reputation.docks = state.repStart.docks + 55;
+            game.step(1, idle());
+            assert.equal(isCounting(ui), false);
+            assert.deepEqual(shown(), exact());
+            runtime.openGarage();
+            runtime.closeGarage();
+            assert.equal(state.screen, "results", "the garage returns to the results");
+        });
+    });
+
+    it("the tutorial is skipped by holding the key, once", () => {
+        let done = 0;
+        const tour = createOnboarding({ onComplete: () => { done += 1; } });
+        assert.equal(tour.hold(0.5, true), false);
+        assert.equal(tour.hold(0.5, false), false, "letting go starts over");
+        assert.equal(tour.hold(0.5, true), false);
+        assert.equal(tour.hold(0.5, true), true);
+        assert.deepEqual([tour.active, done], [false, 1]);
+        tour.skip();
+        assert.equal(tour.hold(5, true), false);
+        assert.equal(done, 1);
+        assert.equal(ONBOARDING_STEPS[1].id, "mission", "the tour runs with the first job");
+    });
+});
+
 describe("removed with Phase 6c", () => {
     it("no last chance: the hit that empties the car ends the run", () =>
         withGame((game) => {
@@ -8442,5 +9099,500 @@ describe("removed with Phase 6c", () => {
             const profile = save.sanitizeProfile({ version: 5, cash: 120, lastChanceUsed: true, scannerCharge: 0.5, popup: {} }, CAR_MODELS, UPGRADES);
             assert.equal(profile.cash, 120);
             assert.equal("scannerCharge" in profile, false);
+        }));
+});
+
+const { MENU_VIEW } = await import("../src/systems/camera.js");
+const { createResultsPress } = await import("../src/ui/results.js");
+const { fullscreenSupported, placeSoundCorner, soundHintVisible, toggleFullscreen, watchTouchMode } = await import("../src/ui/shell.js");
+const { MENUS_MARKUP } = await import("../src/ui/menus.js");
+const { SETTINGS_MARKUP } = await import("../src/ui/settings.js");
+const { TOUCH_MARKUP } = await import("../src/ui/touch.js");
+
+describe("mobile, menus and settings (Phase 7: MOBILE-TOUCH-1, UX-R1, UX-MENU-FLOW, AUD-18, UX-SETTINGS)", () => {
+    const readFile = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+    const styles = () => readFile("src/styles.css").replace(/\r\n/g, "\n").replace(/\/\*[\s\S]*?\*\//g, "");
+    /** The body of the one `@media <query>` block. */
+    const mediaBlock = (css, query) => {
+        const parts = css.split(`@media ${query} {`);
+        assert.equal(parts.length, 2, `exactly one block for ${query}`);
+        return parts[1].slice(0, parts[1].indexOf("\n}\n"));
+    };
+
+    it("body.touch comes from the device or the first touch, not from the window width", () => {
+        const fake = () => {
+            const classes = new Set();
+            const target = createStubElement("div");
+            const seen = { calls: 0 };
+            return { classes, target, seen, args: { body: { classList: { add: (name) => classes.add(name) } }, target, onTouch: () => (seen.calls += 1) } };
+        };
+        const phone = fake();
+        watchTouchMode({ ...phone.args, touchDevice: true });
+        assert.deepEqual([...phone.classes], ["touch"]);
+
+        const laptop = fake();
+        watchTouchMode({ ...laptop.args, touchDevice: false });
+        fireEvent(laptop.target, "pointerdown", { pointerType: "mouse" });
+        assert.equal(laptop.classes.size, 0, "a mouse does not switch the layout");
+        fireEvent(laptop.target, "pointerdown", { pointerType: "touch" });
+        fireEvent(laptop.target, "pointerdown", { pointerType: "touch" });
+        assert.deepEqual([[...laptop.classes], laptop.seen.calls], [["touch"], 1]);
+    });
+
+    it("one small-screen block per axis, safe areas, landscape sizes, the combo stays", () => {
+        const css = styles();
+        assert.match(readFile("index.html"), /viewport-fit=cover/);
+        for (const side of ["top", "right", "bottom", "left"]) assert.ok(css.includes(`env(safe-area-inset-${side}, 0px)`), side);
+        assert.doesNotMatch(css, /max-width: (700|900)px/, "no second width block");
+        mediaBlock(css, "(max-width: 640px)");
+        const short = mediaBlock(css, "(max-height: 500px)");
+        assert.match(short, /body\.touch \.stick \{\s*height: 104px;\s*width: 104px;/);
+        assert.match(short, /body\.touch #touchControls button \{\s*height: 48px;/);
+        assert.match(css, /body\.touch #touchControls \{\s*display: flex;/);
+        for (const [, body] of css.matchAll(/@media[^{]+\{([\s\S]*?)\n\}\n/g)) assert.doesNotMatch(body, /style-chip|hud-drive[^{]*\{[^}]*display: none/);
+    });
+
+    it("pause and phone buttons are part of the touch layout, labelled readably", () => {
+        const actions = TOUCH_MARKUP.slice(TOUCH_MARKUP.indexOf('class="touch-actions"'));
+        assert.match(actions, /data-key="p" aria-label="Pause"/);
+        assert.match(actions, /id="phoneBtn"/);
+        assert.equal(TOUCH_LABELS.provoke, "REIZEN");
+    });
+
+    it("stick, drift and nitro work at the same time, each with its own finger", () => {
+        const { document } = dom;
+        const original = { all: document.querySelectorAll, byId: document.getElementById };
+        const stick = createStubElement("div");
+        stick.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 100 });
+        stick.setPointerCapture = () => {};
+        const knob = createStubElement("div");
+        const buttons = [" ", "shift"].map((key) => Object.assign(createStubElement("button"), { dataset: { key } }));
+        document.querySelectorAll = () => buttons;
+        document.getElementById = (id) => (id === "stick" ? stick : id === "stickKnob" ? knob : null);
+        try {
+            const input = createInput({ onRestart() {}, onSwitchCar() {} });
+            fireEvent(stick, "pointerdown", { pointerId: 1, clientX: 100, clientY: 50 });
+            fireEvent(buttons[0], "pointerdown", { pointerId: 2 });
+            fireEvent(buttons[1], "pointerdown", { pointerId: 3 });
+            input.update(1 / 60);
+            assert.deepEqual([input.analog.x, input.keys[" "], input.keys.shift], [1, true, true]);
+            fireEvent(buttons[0], "pointerup", { pointerId: 2 });
+            fireEvent(stick, "pointerup", { pointerId: 2 });
+            input.update(1 / 60);
+            assert.deepEqual([input.analog.x, input.keys[" "], input.keys.shift], [1, false, true], "lifting one finger leaves the others");
+            fireEvent(stick, "lostpointercapture", { pointerId: 1 });
+            input.update(1 / 60);
+            assert.equal(input.analog.x, 0);
+            setInputDevice("keyboard");
+        } finally {
+            document.querySelectorAll = original.all;
+            document.getElementById = original.byId;
+        }
+    });
+
+    it("mute lives in menu and pause only, with a hint while nothing can be heard", () => {
+        assert.doesNotMatch(DRIVING_MARKUP, /muteBtn/);
+        const moved = [];
+        const ui = { soundCorner: createStubElement("div"), mainMenu: createStubElement("div"), pauseOverlay: createStubElement("div") };
+        for (const [screen, host] of [["menu", "mainMenu"], ["paused", "pauseOverlay"]]) {
+            placeSoundCorner(ui, screen);
+            assert.equal(ui.soundCorner.hidden, false);
+            assert.ok(ui[host].children.includes(ui.soundCorner), host);
+            moved.push(host);
+        }
+        for (const screen of ["playing", "results", "garage"]) {
+            placeSoundCorner(ui, screen);
+            assert.equal(ui.soundCorner.hidden, true, screen);
+        }
+        assert.equal(soundHintVisible("menu", "none", false), true);
+        assert.equal(soundHintVisible("paused", "interrupted", false), true);
+        assert.equal(soundHintVisible("menu", "running", false), false);
+        assert.equal(soundHintVisible("menu", "suspended", true), false, "muted on purpose");
+        assert.equal(soundHintVisible("playing", "suspended", false), false);
+    });
+
+    it("unlock() also wakes an interrupted context (AUD-18)", () => {
+        const mock = installAudioMock();
+        try {
+            const audio = createAudioDirector();
+            assert.equal(audio.state, "none");
+            audio.unlock();
+            const context = mock.contexts[0];
+            context.state = "interrupted";
+            assert.equal(audio.state, "interrupted");
+            audio.unlock();
+            assert.equal(audio.state, "running");
+        } finally {
+            mock.restore();
+        }
+    });
+
+    it("every screen opens with its primary button focused; the menu gets back the one it was left from", () =>
+        withGame((game) => {
+            const { ui, runtime } = game;
+            const focused = [];
+            for (const id of ["startBtn", "pauseResumeBtn", "restartBtn"]) ui[id].focus = () => focused.push(id);
+            runtime.startRun();
+            game.step(1, idle().press("p"));
+            runtime.resume();
+            runtime.endRun("dawn");
+            runtime.openMenu();
+            assert.deepEqual(focused, ["pauseResumeBtn", "restartBtn", "startBtn"]);
+        }));
+
+    it("'Profil löschen' sits in the settings, not in the main menu", () => {
+        assert.doesNotMatch(MENUS_MARKUP, /wipeProfileBtn|Profil löschen/);
+        assert.match(SETTINGS_MARKUP, /id="wipeProfileBtn"[^>]*>Profil löschen</);
+        assert.match(readFile("src/main.js"), /ui\.wipeProfileBtn\.addEventListener\("click", \(\) => openModal\(ui\.confirmPanel\)\)/);
+    });
+
+    it("HUD size and reduced motion are new defaults only; stored values stay", () => {
+        assert.equal(SETTINGS_DEFAULTS.hudScale, 100);
+        assert.equal(normalizeSettings({ hudScale: 115 }).hudScale, 115);
+        assert.equal(normalizeSettings({ hudScale: "90" }).hudScale, 90);
+        assert.equal(normalizeSettings({ hudScale: 300 }).hudScale, 100);
+        const stored = { master: 0.3, quality: "low", minimap: "north", muted: true, settingsVersion: SETTINGS_VERSION };
+        const values = normalizeSettings(stored, true);
+        for (const [key, value] of Object.entries(stored)) assert.equal(values[key], value, key);
+        assert.deepEqual([values.hudScale, values.reducedMotion], [100, true]);
+        assert.match(SETTINGS_MARKUP, /id="setHudScale"[\s\S]*value="90"[\s\S]*value="100"[\s\S]*value="115"/);
+    });
+
+    it("fullscreen is only offered where the browser can", async () => {
+        assert.equal(fullscreenSupported({ documentElement: {} }), false, "iPhone");
+        const calls = [];
+        const doc = { fullscreenEnabled: true, fullscreenElement: null, documentElement: { requestFullscreen: async () => calls.push("enter") }, exitFullscreen: async () => calls.push("exit") };
+        assert.equal(fullscreenSupported(doc), true);
+        await toggleFullscreen(doc);
+        doc.fullscreenElement = doc.documentElement;
+        await toggleFullscreen(doc);
+        assert.deepEqual(calls, ["enter", "exit"]);
+        doc.fullscreenElement = null;
+        doc.documentElement.requestFullscreen = async () => { throw new Error("no gesture"); };
+        assert.equal(await toggleFullscreen(doc), false);
+    });
+
+    it("the menu looks over Neon Core from above the roofs and holds still with reduced motion", () => {
+        const city = cityGen.getCity(cityGen.CITY_SEED, POIS);
+        assert.equal(cityGen.districtIdAt(MENU_VIEW.x, MENU_VIEW.z), "core");
+        for (const building of city.buildings) {
+            const near = Math.hypot(building.x - MENU_VIEW.x, building.z - MENU_VIEW.z) < 30;
+            if (near) assert.ok(building.h < MENU_VIEW.y - 5, `roof ${building.h.toFixed(1)} m below the camera`);
+        }
+        const camera = new THREE_LIB.PerspectiveCamera(56, 16 / 9, 0.1, 500);
+        const state = createInitialState();
+        state.screen = "menu";
+        state.settings = { reducedMotion: true };
+        const system = createCameraSystem({ state, camera, post: {}, police: [] });
+        for (let i = 0; i < 600; i += 1) system.update(1 / 30);
+        assert.ok(camera.position.distanceTo(new THREE_LIB.Vector3(MENU_VIEW.x, MENU_VIEW.y, MENU_VIEW.z)) < 0.01);
+    });
+});
+
+describe("garage screen (Phase 7: UX-GARAGE, UX-R2, GPU-R11, PERF-R14, GPU-M3)", () => {
+    const idleInput = () => createFakeInput({});
+
+    /** The runtime with a garage that can hold the focus, and a controller wired like main.js. */
+    async function withPadGarage(run) {
+        const { document } = dom;
+        const getGamepads = navigator.getGamepads;
+        const active = document.activeElement;
+        try {
+            await withGame(async (game) => {
+                const { ui, runtime, state } = game;
+                const tree = createFocusTree(document);
+                const panel = tree.element("div");
+                const close = tree.button(' id="closeGarageBtn"');
+                const tabs = tree.list(garageUi.GARAGE_TAB_MARKUP);
+                const lists = garageUi.GARAGE_TABS.map((tab) => tree.list());
+                lists.forEach((list, index) => {
+                    list.hidden = index > 0;
+                    ui[garageUi.GARAGE_TABS[index].panel] = list;
+                });
+                panel.append(close, tabs, ...lists);
+                Object.assign(ui, { garagePanel: panel, closeGarageBtn: close, garageTabs: tabs });
+                close.addEventListener("click", () => runtime.closeGarage());
+                const controls = garageUi.createGarageControls({ ui, runtime });
+                const input = createInput({
+                    onRestart() {},
+                    onSwitchCar() {},
+                    menuActive: () => state.screen === "garage",
+                    onMenuMove: (direction) => moveFocus(panel, direction),
+                    onMenuConfirm: () => confirmFocus(panel),
+                    onMenuBack: () => runtime.closeGarage(),
+                    onMenuTab: (delta) => controls.cycle(delta),
+                });
+                let buttons = [];
+                const axes = [0, 0, 0, 0];
+                navigator.getGamepads = () => [{ connected: true, axes, buttons }];
+                const poll = () => {
+                    input.update(1 / 60);
+                    game.step(3, idleInput());
+                };
+                const tap = (name) => {
+                    buttons = Array.from({ length: 16 }, (_, i) => ({ pressed: i === PAD[name] }));
+                    poll();
+                    buttons = [];
+                    poll();
+                };
+                const focused = () => document.activeElement?.dataset?.focusKey;
+                /** D-pad down until the entry with `key` has the focus. */
+                const walk = (key) => {
+                    for (let i = 0; i < 80 && focused() !== key; i += 1) tap("down");
+                    assert.equal(focused(), key, `the D-pad reaches ${key}`);
+                };
+                const attached = (key) => {
+                    assert.equal(focused(), key, "the focus stays on the entry");
+                    assert.ok(panel.contains(document.activeElement), `${key} is still on screen`);
+                };
+                await run({ game, ui, state, runtime, input, axes, controls, tap, walk, attached, focused, document });
+            });
+        } finally {
+            navigator.getGamepads = getGamepads;
+            document.activeElement = active;
+            setInputDevice("keyboard");
+        }
+    }
+
+    it("opening the garage focuses the selected car, not the close button", () =>
+        withPadGarage(async ({ game, runtime, focused }) => {
+            runtime.openGarage();
+            game.step(3, idleInput());
+            assert.equal(focused(), `car:${CAR_MODELS[0].id}`);
+        }));
+
+    it("pad: D-pad, A, LB/RB and B through the garage, the focus stays after every choice (UX-R2)", () =>
+        withPadGarage(async ({ state, runtime, tap, walk, attached, focused }) => {
+            state.cash = 100000;
+            state.reputation.docks = 0;
+            runtime.openMenu();
+            runtime.openGarage();
+            runtime.update(1 / 60, idleInput());
+
+            const car = CAR_MODELS.find((entry) => !entry.requires && !state.unlockedCars.includes(entry.id));
+            walk(`car:${car.id}`);
+            tap("a");
+            assert.equal(CAR_MODELS[state.playerModelIndex].id, car.id);
+            attached(`car:${car.id}`);
+
+            tap("rb");
+            assert.ok(focused().startsWith("look:"), "RB: the look tab, focus inside");
+            walk("look:paint:taxi");
+            tap("a");
+            assert.equal(state.look.paint, "taxi");
+            attached("look:paint:taxi");
+            walk("look:paint:chrome");
+            tap("a");
+            assert.equal(state.look.paint, "taxi", "locked paint stays locked");
+            attached("look:paint:chrome");
+
+            tap("rb");
+            walk("upgrade:engine");
+            tap("a");
+            assert.equal(state.upgrades.engine, 1);
+            attached("upgrade:engine");
+
+            tap("rb");
+            walk(`achievement:${ACHIEVEMENTS[1].id}`);
+            tap("lb");
+            assert.ok(focused().startsWith("upgrade:"), "LB goes back");
+            tap("b");
+            assert.equal(state.screen, "menu", "B returns to where the garage came from");
+        }));
+
+    it("refusals stand in the card with the missing amount", () =>
+        withPadGarage(async ({ ui, state, runtime, tap, walk, attached }) => {
+            state.cash = 100;
+            for (const id of Object.keys(state.reputation)) state.reputation[id] = 20;
+            runtime.openGarage();
+            runtime.update(1 / 60, idleInput());
+            const car = CAR_MODELS.find((entry) => !entry.requires && !state.unlockedCars.includes(entry.id));
+            walk(`car:${car.id}`);
+            tap("a");
+            assert.match(ui.carList.innerHTML, new RegExp(`class="refusal" role="alert">Fehlen \\$${(car.unlockCost - 100).toLocaleString("de-DE")}<`));
+            attached(`car:${car.id}`);
+
+            const gated = CAR_MODELS.find((entry) => entry.requires);
+            runtime.buyOrSelectCar(CAR_MODELS.indexOf(gated));
+            runtime.update(1 / 30, idleInput());
+            runtime.update(1 / 30, idleInput());
+            const need = REPUTATION_TIERS[gated.requires.tier].at - 20;
+            assert.match(ui.carList.innerHTML, new RegExp(`>Fehlen ${need} Ruf<`));
+
+            tap("rb");
+            walk("look:paint:pink");
+            tap("a");
+            assert.match(ui.lookList.innerHTML, /Neon-Pink: Lackfarbe Neon-Pink, fehlen 100 Ruf/);
+            tap("rb");
+            walk("upgrade:grip");
+            tap("a");
+            assert.match(ui.upgradeList.innerHTML, /Fehlen \$230</);
+            state.upgrades.grip = UPGRADES.grip.max;
+            runtime.buyUpgrade("grip");
+            runtime.update(1 / 30, idleInput());
+            runtime.update(1 / 30, idleInput());
+            assert.match(ui.upgradeList.innerHTML, /Schon voll ausgebaut/);
+            attached("upgrade:grip");
+        }));
+
+    it("Esc and B return to the menu, the run or the results; Q/E switch tabs, the right stick turns", () =>
+        withPadGarage(async ({ game, ui, state, runtime, input, axes, controls }) => {
+            for (const from of ["menu", "playing", "results"]) {
+                runtime.startRun();
+                if (from === "menu") runtime.openMenu();
+                if (from === "results") runtime.endRun("dawn");
+                runtime.openGarage();
+                game.step(1, idleInput().press("escape"));
+                assert.equal(state.screen, from);
+            }
+            runtime.openMenu();
+            runtime.openGarage();
+            const key = (value) => controls.handleKey({ key: value, repeat: false }, DEFAULT_BINDINGS);
+            assert.equal(key("e"), true);
+            assert.equal(garageUi.currentGarageTab(ui), "look");
+            assert.deepEqual([ui.carList.hidden, ui.lookList.hidden], [true, false]);
+            key("q");
+            key("q");
+            assert.equal(garageUi.currentGarageTab(ui), "achievements", "wraps round");
+            assert.equal(controls.handleKey({ key: "q", repeat: false }, { ...DEFAULT_BINDINGS, garage: "q" }), false, "the garage key keeps its job");
+            assert.equal(controls.handleKey({ key: "x", repeat: false }, DEFAULT_BINDINGS), false);
+
+            axes[2] = 1;
+            input.update(1 / 60);
+            assert.equal(input.lookX, 1);
+            axes[2] = 0;
+            input.update(1 / 60);
+            assert.equal(input.lookX, 0);
+        }));
+
+    it("ghost bars compare with the current car or the next level; 'Gewicht' grows with the mass", () => {
+        const weight = (car) => garageUi.carStats(car).find((stat) => stat.label === "Gewicht").value;
+        const byMass = [...CAR_MODELS].sort((a, b) => a.mass - b.mass);
+        for (let i = 1; i < byMass.length; i += 1) assert.ok(weight(byMass[i]) >= weight(byMass[i - 1]));
+        assert.ok(weight(byMass.at(-1)) > weight(byMass[0]));
+        for (const id of Object.keys(UPGRADES)) {
+            const stat = garageUi.upgradeStat(id, CAR_MODELS[0], 1);
+            assert.ok(stat.ghost > stat.value && stat.ghost <= 1, id);
+            const top = garageUi.upgradeStat(id, CAR_MODELS[0], UPGRADES[id].max);
+            assert.deepEqual([top.value, top.ghost], [1, 1], id);
+        }
+    });
+
+    /** A renderer that records what the preview asks of it. */
+    function previewRig() {
+        const calls = [];
+        let target = null;
+        const renderer = {
+            autoClear: true,
+            getPixelRatio: () => renderer.ratio,
+            ratio: 1,
+            getRenderTarget: () => target,
+            setRenderTarget: (next) => { target = next; },
+            getClearColor: (color) => color.set(0x000000),
+            getClearAlpha: () => 1,
+            setClearColor() {},
+            clear() {},
+            render: (scene) => calls.push(["render", target ? "layer" : "canvas", scene]),
+            compileAsync: async () => { calls.push(["compile", target ? "layer" : "canvas"]); },
+            setScissorTest: (on) => calls.push(["scissorTest", on]),
+            setScissor: (...box) => calls.push(["scissor", ...box]),
+            setViewport: (...box) => calls.push(["viewport", ...box]),
+        };
+        const element = createStubElement("div");
+        const box = { left: 100, top: 80, width: 480, height: 300 };
+        element.getBoundingClientRect = () => ({ ...box, bottom: box.top + box.height, right: box.left + box.width });
+        const sharedMaterials = { tire: new THREE_LIB.MeshStandardMaterial(), glass: new THREE_LIB.MeshStandardMaterial(), dark: makeMaterial("#10151c") };
+        const preview = createGaragePreview({ renderer, element, sharedMaterials });
+        const layers = () => calls.filter(([name, where]) => name === "render" && where === "layer").length;
+        const materials = () => {
+            const list = [];
+            preview.car.traverse((node) => { if (node.material) list.push(...[node.material].flat()); });
+            return list;
+        };
+        return { calls, renderer, element, box, sharedMaterials, preview, layers, materials };
+    }
+
+    it("the preview layer is redrawn only on change, idle turning at 20 fps", () => {
+        const { preview, layers, box, renderer } = previewRig();
+        const look = resolveLook(DEFAULT_LOOK, []);
+        const run = (seconds, options) => {
+            const before = layers();
+            for (let i = 0; i < Math.round(seconds * 60); i += 1) preview.update(1 / 60, CAR_MODELS[0], look, options);
+            return layers() - before;
+        };
+        assert.equal(run(1), 1, "drawn once, then nothing while nothing changes");
+        run(1);
+        assert.equal(run(1), 20, "idle turning");
+        assert.equal(run(1, { still: true }), 0, "reduced motion: no turning");
+        assert.equal(run(1, { spin: 1, still: true }), 60, "the stick turns at once");
+        preview.update(1 / 60, CAR_MODELS[1], look, { still: true });
+        preview.update(1 / 60, CAR_MODELS[1], resolveLook({ ...DEFAULT_LOOK, paint: "taxi" }, []), { still: true });
+        const changed = layers();
+        box.width = 320;
+        preview.update(1 / 60, CAR_MODELS[1], resolveLook({ ...DEFAULT_LOOK, paint: "taxi" }, []), { still: true });
+        renderer.ratio = 2;
+        assert.ok(layers() > changed, "a new size redraws");
+        const sized = layers();
+        preview.update(1 / 60, CAR_MODELS[1], look, { still: true });
+        assert.ok(layers() > sized, "so does a new pixel ratio");
+    });
+
+    it("composite copies the layer with a scissor at the element and restores the renderer", () => {
+        const { preview, calls, renderer } = previewRig();
+        preview.composite();
+        assert.equal(calls.length, 0, "nothing to copy yet");
+        preview.update(1 / 60, CAR_MODELS[0], resolveLook(DEFAULT_LOOK, []));
+        calls.length = 0;
+        preview.composite();
+        const boxAt = [100, globalThis.innerHeight - 380, 480, 300];
+        assert.deepEqual(calls.filter(([name]) => name === "scissor"), [["scissor", ...boxAt]]);
+        assert.deepEqual(calls.filter(([name]) => name === "viewport"), [["viewport", ...boxAt], ["viewport", 0, 0, globalThis.innerWidth, globalThis.innerHeight]]);
+        assert.deepEqual(calls.filter(([name]) => name === "scissorTest").map(([, on]) => on), [true, false]);
+        assert.equal(calls.filter(([name, where]) => name === "render" && where === "canvas").length, 1);
+        assert.equal(renderer.autoClear, true);
+        preview.release();
+        calls.length = 0;
+        preview.composite();
+        assert.equal(calls.length, 0, "released: nothing to copy");
+        const source = readFileSync(new URL("../src/garagePreview.js", import.meta.url), "utf8");
+        assert.doesNotMatch(source, /toDataURL|readRenderTargetPixels|readPixels|drawImage|putImageData|getContext/);
+    });
+
+    it("the preview car has its own materials, compiles before the first show and disposes its clones (GPU-M3)", async () => {
+        const { preview, calls, sharedMaterials, materials } = previewRig();
+        const before = Math.random;
+        assert.equal(await preview.prewarm(CAR_MODELS[0], resolveLook(DEFAULT_LOOK, [])), true);
+        assert.equal(Math.random, before);
+        assert.deepEqual(calls.filter(([name]) => name === "compile").map(([, where]) => where), ["layer", "canvas"]);
+        const own = materials();
+        assert.ok(own.length >= 4);
+        const world = createCar(CAR_MODELS[0], sharedMaterials, { player: true, headlightSpot: false });
+        const worldMaterials = new Set();
+        world.traverse((node) => { if (node.material) for (const material of [node.material].flat()) worldMaterials.add(material); });
+        assert.equal(own.some((material) => worldMaterials.has(material)), false, "no material is shared with the world");
+        preview.update(1 / 60, CAR_MODELS[0], resolveLook({ ...DEFAULT_LOOK, rims: "disc" }, []));
+        assert.equal(materials().some((material) => worldMaterials.has(material)), false, "nor after a look change");
+        const clones = materials().filter((material) => material.userData.previewClone);
+        let disposed = 0;
+        for (const clone of new Set(clones)) clone.addEventListener("dispose", () => { disposed += 1; });
+        preview.dispose();
+        assert.ok(clones.length > 0);
+        assert.equal(disposed, new Set(clones).size);
+    });
+
+    it("behind the garage the world is drawn at 30 fps as a backdrop", () =>
+        withGame((game) => {
+            const { runtime, post } = game;
+            const renders = () => post.counts.render ?? 0;
+            let before = renders();
+            game.step(60, idleInput());
+            assert.equal(renders() - before, 60);
+            runtime.openGarage();
+            before = renders();
+            game.step(60, idleInput());
+            assert.equal(renders() - before, 30);
+            assert.ok(post.counts.setBackdrop > 0);
+            const source = readFileSync(new URL("../src/render.js", import.meta.url), "utf8");
+            assert.match(source, /bloomPass\.enabled = !backdrop/);
         }));
 });

@@ -86,7 +86,7 @@ export function createSimStep(ctx) {
             if (escape.active) {
                 const cash = systems.economy.addCash(CASH_REWARDS.cleanEscape);
                 systems.economy.addScore(700, true, "escape");
-                systems.feedback.spawnPopup(`CLEAN ESCAPE +$${cash}`, "bounty");
+                systems.feedback.spawnPopup(`SAUBER ENTKOMMEN +$${cash}`, "bounty");
                 notify(`Saubere Flucht: Heat 4 -> 0 ohne Crash. +$${cash}.`, { duration: 2.6, key: "escape" });
             }
             escape.active = false;

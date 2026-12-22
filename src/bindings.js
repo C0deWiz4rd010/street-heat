@@ -22,7 +22,7 @@ export const ACTION_LABELS = {
     right: "Rechts lenken",
     handbrake: "Handbremse / Drift",
     nitro: "Nitro",
-    provoke: "Provoke",
+    provoke: "Provozieren",
     interact: "Interagieren",
     push: "Weiterziehen (Hot Drop)",
     garage: "Garage (Menü)",

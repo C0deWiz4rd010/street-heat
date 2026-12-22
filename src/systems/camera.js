@@ -44,6 +44,20 @@ export function cameraSpeedRatio(speed, maxSpeed) {
     return clamp(speed / Math.max(1, maxSpeed), 0, 1.3);
 }
 
+/** Main menu: a rooftop above Neon Core looking across the city; no extra geometry, only a slow pan. */
+export const MENU_VIEW = Object.freeze({ x: -68, y: 44, z: 78, lookX: 4, lookY: 8, lookZ: -6, pan: 0.14, panSpeed: 0.00012 });
+
+/** Camera position and look target of the menu at `phase` (rad; 0 = the middle of the pan). */
+export function menuCameraPose(phase, position, look) {
+    const dx = MENU_VIEW.lookX - MENU_VIEW.x;
+    const dz = MENU_VIEW.lookZ - MENU_VIEW.z;
+    const turn = Math.sin(phase) * MENU_VIEW.pan;
+    const cos = Math.cos(turn);
+    const sin = Math.sin(turn);
+    position.set(MENU_VIEW.x, MENU_VIEW.y, MENU_VIEW.z);
+    look.set(MENU_VIEW.x + dx * cos + dz * sin, MENU_VIEW.lookY, MENU_VIEW.z - dx * sin + dz * cos);
+}
+
 /**
  * Chase camera on the interpolated player pose (state.renderPose): smoothed yaw from the travel direction,
  * a smoothed look point with speed look-ahead, 62 deg pitch, heat zoom, FOV and shake (the shake never feeds
@@ -68,20 +82,24 @@ export function createCameraSystem({ state, camera, post, police }) {
     let cameraZoom = 0;
 
     function update(dt) {
-        // Slow orbit for menu / garage screens
+        // Menu: the rooftop view (still with reduced motion). Garage: a slow orbit round the city centre.
         if (state.screen === "menu" || state.screen === "garage") {
-            const t = performance.now() * 0.00025;
-            const orbitR = 58;
-            tempTarget.set(Math.cos(t) * orbitR, 42, Math.sin(t) * orbitR);
+            if (state.screen === "menu") {
+                const phase = state.settings?.reducedMotion ? 0 : performance.now() * MENU_VIEW.panSpeed;
+                menuCameraPose(phase, tempTarget, blendLookFrom);
+            } else {
+                const t = performance.now() * 0.00025;
+                tempTarget.set(Math.cos(t) * 58, 42, Math.sin(t) * 58);
+                blendLookFrom.set(0, 0, 0);
+            }
             camera.position.lerp(tempTarget, smoothFactor(1.2, dt));
-            camera.lookAt(0, 0, 0);
+            camera.lookAt(blendLookFrom);
             camera.fov += (cfg.fovBase - camera.fov) * smoothFactor(2, dt);
             camera.updateProjectionMatrix();
             // Back on the street the camera flies in from here.
             ready = false;
             blend = 0;
             blendFrom.copy(camera.position);
-            blendLookFrom.set(0, 0, 0);
             return;
         }
 

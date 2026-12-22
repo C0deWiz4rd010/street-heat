@@ -12,7 +12,9 @@ export const PAD_TO_LOGICAL = {
     lb: " ",
     x: "e",
     y: "q",
-    back: "c",
+    // Select holds the job phone open; the camera sits on D-pad down.
+    back: "tab",
+    down: "c",
     ls: "g",
     rs: "f",
     start: "p",
@@ -38,6 +40,8 @@ export function readGamepad(pad) {
     return {
         steer: deadzone(pad.axes?.[0] ?? 0),
         navY: deadzone(pad.axes?.[1] ?? 0),
+        // Right stick X turns the garage preview.
+        look: deadzone(pad.axes?.[2] ?? 0),
         throttle: deadzone(buttonValue(pad, PAD.rt), 0.05),
         brake: deadzone(buttonValue(pad, PAD.lt), 0.05),
         buttons,

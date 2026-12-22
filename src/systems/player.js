@@ -384,18 +384,18 @@ export function createPlayerSystem({
     function provoke() {
         if (!isSimulating(state)) return;
         if (state.provoke.cooldown > 0) {
-            notify(`Provoke wieder bereit in ${state.provoke.cooldown.toFixed(0)}s.`, { duration: 1.2, key: "provoke" });
+            notify(`Provozieren wieder bereit in ${state.provoke.cooldown.toFixed(0)}s.`, { duration: 1.2, key: "provoke" });
             return;
         }
         if (state.wanted.level >= 5) {
-            notify("Heat maximal — Provoke nicht möglich.", { duration: 1.2, key: "provoke" });
+            notify("Heat maximal — Provozieren nicht möglich.", { duration: 1.2, key: "provoke" });
             return;
         }
         updateWanted(state.wanted.level + 1);
         state.provoke.cooldown = 25;
         state.provoke.active = 20;
         state.provoke.fxTimer = 0.4;
-        spawnPopup("PROVOKE", "drift");
+        spawnPopup("PROVOZIERT", "drift");
         notify("Provoziert. Heat +1, Multiplikator +0.5 für 20s, Cash-Pickups x1.5.", { duration: 2.2, key: "provoke" });
     }
 
@@ -423,7 +423,7 @@ export function createPlayerSystem({
         addScore(earned, false, "nearMiss");
         spawnParticle(state.player.x, state.player.z, "#ffc64d", 6);
         style.pass(closeness);
-        spawnPopup(`CLOSE! +${earned}`, "nearMiss");
+        spawnPopup(`KNAPP! +${earned}`, "nearMiss");
         audio?.nearMiss?.();
         if (nearMiss.streak >= 3) {
             notify(`Near-Miss Streak x${nearMiss.streak}! Tempo behalten.`, { priority: "flavor", duration: 1.4, key: "near-miss" });

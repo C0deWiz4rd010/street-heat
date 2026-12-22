@@ -1,6 +1,7 @@
 import { CONFIG } from "../config.js";
 import { distanceSq } from "../util/math.js";
 import { distanceTo, getPoi } from "./queries.js";
+import { promptKey, promptText } from "../inputGlyphs.js";
 
 /** Effects of the points of interest: garage ring, safehouse contact and fuel station. */
 export function createPois(ctx) {
@@ -29,16 +30,9 @@ export function createPois(ctx) {
         return Boolean(target) && distanceSq(target.x, target.z, poi.x, poi.z) < 1;
     }
 
-    // Rebuilt only when the loot changes: the prompt is set every step while the player stands in the ring.
-    let promptLoot = -1;
-    let prompt = "";
-    function bankPrompt(loot) {
-        if (loot !== promptLoot) {
-            promptLoot = loot;
-            prompt = `E Beute sichern: $${loot}`;
-        }
-        return prompt;
-    }
+    // Rebuilt only when what they show changes: prompts are set every step while the player stands in a ring.
+    const garagePrompt = promptText(() => `${promptKey("interact")} Garage öffnen`);
+    const bankPrompt = promptText((loot) => `${promptKey("interact")} Beute sichern: $${loot}`);
 
     /** Unseen or not, standing in the safehouse ring (the police only decay heat while no cop is near). */
     function isHiding() {
@@ -46,16 +40,7 @@ export function createPois(ctx) {
         return state.player.speedMag < CONFIG.police.hideoutSpeed && distanceTo(state, safehouse.x, safehouse.z) < CONFIG.map.poiRadius;
     }
 
-    // Rebuilt only when the level changes, like the bank prompt.
-    let promptLevel = -1;
-    let bribeText = "";
-    function bribePrompt(level) {
-        if (level !== promptLevel) {
-            promptLevel = level;
-            bribeText = `E Kontakt bestechen: $${level * BRIBE_PER_LEVEL} (stillstehen: Fahndung klingt doppelt so schnell ab)`;
-        }
-        return bribeText;
-    }
+    const bribePrompt = promptText((level) => `${promptKey("interact")} Kontakt bestechen: $${level * BRIBE_PER_LEVEL} (stillstehen: Fahndung klingt doppelt so schnell ab)`);
 
     /** One repair tick: as much as fits the tick, the damage and the bank. */
     function repair() {
@@ -95,7 +80,7 @@ export function createPois(ctx) {
         const chased = state.wanted.status === "CHASE";
 
         if (nearGarage && !poiClaimedByMission(garage)) {
-            state.actionPrompt = "E Garage öffnen";
+            state.actionPrompt = garagePrompt();
             if (input.consume("e")) systems.garage.openGarage();
 
             // No service in the middle of a chase. Nitro is free, repairs are not.

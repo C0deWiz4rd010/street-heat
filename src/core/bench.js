@@ -1,3 +1,5 @@
+import { Vector3 } from "three";
+import { menuCameraPose } from "../systems/camera.js";
 import { createFakeInput, weaveInput } from "./fakeInput.js";
 import { mean, percentile, profiler } from "./profiler.js";
 import { installSeededRandom, mulberry32, withRandomSource } from "./rng.js";
@@ -45,6 +47,9 @@ export const BENCH_SCENE_SETUP = {
 };
 
 function prepareScene({ runtime, state }, setup, seed) {
+    // The stored camera choice would change what is in view, so results from two browsers could not be compared.
+    // A copy: the player's own settings stay as they are.
+    state.settings = { ...state.settings, cameraMode: "normal", camera: "chase", shake: 1, reducedMotion: false };
     installSeededRandom(seed);
     // A measurement must not end in an arrest.
     runtime.setBustEnabled(false);
@@ -60,9 +65,12 @@ function keepAlive(state) {
     if (state.player.health < 50) state.player.health = 100;
 }
 
+const menuLook = new Vector3();
+
+/** The main menu's camera (systems/camera.js); `orbit` is the phase of its slow pan. */
 export function placeMenuCamera(camera, orbit) {
-    camera.position.set(Math.cos(orbit) * 58, 42, Math.sin(orbit) * 58);
-    camera.lookAt(0, 0, 0);
+    menuCameraPose(orbit, camera.position, menuLook);
+    camera.lookAt(menuLook);
     camera.updateProjectionMatrix();
 }
 

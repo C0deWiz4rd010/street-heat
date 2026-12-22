@@ -671,7 +671,7 @@ Alle 9 Kombinationen, Konsole ohne Fehler.
 | docks high / low / mobile | 135 / 166 · 107 / 132 · 83 / 102 | 34 / 11 / 0 | 30 094 / 24 524 / 22 944 |
 | menu high / low / mobile | 194 / 201 · 162 / 170 · 135 / 143 | 35 / 8 / 0 | 42 036 / 38 928 / 38 564 |
 
-`core` mobile liegt weiter über 110 (6b: 126). Die Zeile `core` ist nach dem Zusammenlegen der Roadblock-Meshes (8 Draws je Sperre, jetzt 2) neu gemessen; die Maxima bleiben gleich, weil in diesen Posen keine Sperre im Bild steht. `docs` und `menu` stammen von davor. Headless liegt der Budgettest bei `core` low 154 (Plan 160) und `core` mobile 131 (Plan 110, TODO-Test); die Testgrenzen stehen wieder auf 160 (low) und 140 (mobile).
+`core` mobile liegt weiter über 110 (6b: 126). Die Zeile `core` ist nach dem Zusammenlegen der Roadblock-Meshes (8 Draws je Sperre, jetzt 2) neu gemessen; die Maxima bleiben gleich, vermutlich weil in diesen Posen keine Sperre im Bild steht. `docs` und `menu` stammen von davor. Headless liegt der Budgettest bei `core` low 154 (Plan 160) und `core` mobile 131 (Plan 110, TODO-Test); die Testgrenzen stehen wieder auf 160 (low) und 140 (mobile).
 
 ### Einkommen (`node scripts/economyTable.mjs`)
 
@@ -680,3 +680,48 @@ Modell einer Nacht: 5 Jobs, 2 Events, 1 Rennen, 3 Tags, 75 % der Beute gesichert
 ### Build (`npm run build`)
 
 `index-*.js` 439,34 kB (gzip 161,21; 6b: 440,41 / 160,41), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,31 kB (1,56), `index-*.css` 19,62 kB (4,87).
+
+## Phase 7 (HUD, Menüs, Mobile-UX)
+
+Gemessen am 2026-12-22 (Node 24.17), Vergleich mit Phase 6c (`7af6321`).
+
+### Allokationen (3600 Schritte, 0 GCs im Fenster)
+
+| Stand | Steady KB | mit Spawns KB |
+|---|---|---|
+| 6c | 213 512 | 271 750 |
+| 7 | 213 654 | 269 283 |
+
+Grenzen unverändert; die TODO-Ziele (64 KB, 256 KB) bleiben offen.
+
+### Bench-Posen im Browser-Pane (`?bench=…&mode=poses&seed=1337&dynres=0&audiotest&tier=…`, 1280×720)
+
+| Szene / Tier | Haupt-Calls Ø / max | Schatten max | Dreiecke max |
+|---|---|---|---|
+| core high / low / mobile | 181 / 212 · 151 / 175 · 121 / 144 | 54 / 9 / 0 | 52 730 / 43 184 / 40 190 |
+| docks high / low / mobile | 134 / 165 · 110 / 134 · 85 / 104 | 32 / 11 / 0 | 29 888 / 25 142 / 23 450 |
+| menu high / low / mobile | 168 / 173 · 152 / 157 · 129 / 135 | 35 / 8 / 0 | 38 752 / 35 648 / 35 284 |
+
+Zum Vergleich `7af6321` am selben Tag im selben Pane: core high 181 / 212, core mobile 121 / 144, also **gleich**. `menu` high sinkt durch die Dachkamera (6c: 216 / 226). Die Vorschau-Programme werden beim Laden mitkompiliert (Programme in `core` mobile 37–39 statt 29–32). Der headless Budgettest misst `core` mobile unverändert 131 (Plan 110, TODO-Test).
+
+**Verfehlte Budgets** (Plan: Haupt-Calls high ≤ 250, low ≤ 160, mobile ≤ 110; Schatten ≤ 100 / 40 / 0, alle Schatten-Werte erfüllt):
+
+| Szene / Tier | Haupt-Calls Ø / max | Budget |
+|---|---|---|
+| core low | 151 / 175 | 160 (nur die Spitze darüber) |
+| core mobile | 121 / 144 | 110 |
+
+Phase 8 misst ihren Zuschlag (+15 high, +5 mobile) gegen diese Zahlen.
+
+**Messfehler behoben:** Ein erster Lauf ergab 8 bis 15 Calls mehr als 6c (core high 195, core mobile 134). Ursache war die im Testbrowser gespeicherte Einstellung „Kamera: weit“, die der Bench übernommen hat. `core/bench.js` misst jetzt immer mit Normalkamera, Verfolgeransicht und vollem Wackeln, ohne die gespeicherten Einstellungen zu ändern (Test „a stored camera choice changes neither the measured view nor the player's settings“).
+
+### Abnahme im Pane
+
+- `__street.layout()` ohne Befund in Menü, Garage (alle vier Tabs), Fahrt bei Heat 3, Pause und Ergebnis bei 1920×1080, 1280×720, 1024×768, 390×844 und 844×390. Danach erneut bei denselben Größen und zusätzlich 375×667 (Handy mit Browserleisten): 16 Zustände von Menü bis Einstellungen, auch Heat 5 mit Meldungen, offenes Handy, gescheiterter Auftrag und Rennen, ohne Befund.
+- DOM beim Fahren: höchstens 4–7 Mutationen pro Frame (Grenze 12), 0 `innerHTML`.
+- Garage: Durchlauf mit Pad-Stub (D-Pad, A, RB) ohne Fokusverlust; Mobile mit direkter Ausgabe (ohne Composer); DPR 1 → 2 mit `resize` zeichnet die Vorschau neu.
+- Nicht auf echter Hardware geprüft: echtes Pad, echter Touch, Notch, FPS.
+
+### Build (`npm run build`)
+
+`index-*.js` 461,88 kB (gzip 170,71; 6c: 439,34 / 161,21), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,40 kB (1,60), `index-*.css` 29,43 kB (6,56).

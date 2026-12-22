@@ -8,6 +8,7 @@ import { replaceCarModel } from "../vehicles.js";
 import { getDistrictAt } from "./queries.js";
 import { newRun } from "./run.js";
 import { newPopups } from "./feedback.js";
+import { newPhone } from "./phone.js";
 import { createStyleState } from "../scoring.js";
 import { RIDE_HEIGHT } from "./presentation.js";
 
@@ -44,6 +45,7 @@ export function resetRunState(state, spawn) {
     state.player.skidZ = Infinity;
     state.lastTurnInput = 0;
     state.popups = newPopups();
+    state.phone = newPhone();
     state.style = createStyleState();
     state.nearMiss = { count: 0, timer: 0, streak: 0, streakTimer: 0 };
     state.nearestPoliceDistance = Infinity;
@@ -87,6 +89,7 @@ export function resetRunState(state, spawn) {
     state.stats.driftScore = 0;
     state.stats.cashEarned = 0;
     state.stats.newRecord = false;
+    state.repStart = { ...state.reputation };
     state.stats.unlocked = [];
     state.stats.breakdown = { drift: 0, nearMiss: 0, pickups: 0, props: 0, missions: 0, events: 0, escape: 0, other: 0 };
     state.stats.tagsRun = 0;
@@ -131,7 +134,7 @@ export function createRunReset(ctx) {
         // Toasts of the last run are gone; the greeting is the first one.
         notifier.clear();
         notify(options.showMenu ? "Wähle einen Run oder prüfe die Garage." : "Direkt im Spiel. Fahre los.", { duration: 2.8, key: "run" });
-        if (expired) notify(`Contract verfallen: ${expired}. Dafür sind nicht mehr genug Tags übrig.`, { priority: "critical", duration: 3, key: "contract" });
+        if (expired) notify(`Tagesziel verfallen: ${expired}. Dafür sind nicht mehr genug Tags übrig.`, { priority: "critical", duration: 3, key: "contract" });
         if (forfeited > 0) notify(`Neustart: $${forfeited} Beute verfallen.`, { priority: "critical", duration: 3, key: "forfeit" });
         systems.missions.clearBoss();
 

@@ -1,7 +1,7 @@
 import {
     BOSS_JOBS, BREACH_CHECKPOINT, BREACH_SPEED, GETAWAY_LOSE_SECONDS, GETAWAY_UNSPOTTED_SECONDS, HANDIN_SPEED, HEIST_CRACK_SECONDS,
     DISTRICT_JOB_TEXT, JOBS, JOB_CASH_FACTOR, JOB_CHAIN_LENGTH, JOB_DISTRICT_ORDER, JOB_MODIFIERS, QUICK_FINISH_SHARE, findJob, jobChainCash,
-    jobPay, jobReward, jobSlot, jobTimer, resolveJob, startDistrictFor,
+    jobCash, jobMinimumHeat, jobPay, jobReward, jobSlot, jobTimer, resolveJob, startDistrictFor,
 } from "../data/jobs.js";
 import { CAR_MODELS, CONFIG, DISTRICTS, REPUTATION_GAINS, districtById } from "../config.js";
 import { districtBounds } from "../world/cityGen.js";
@@ -12,6 +12,7 @@ import { savePose } from "../core/loop.js";
 import { currentSeed, mulberry32, random } from "../core/rng.js";
 import { routeLength } from "../game/jobPath.js";
 import { TAKEDOWN, stepTakedown } from "../game/takedown.js";
+import { promptKey, promptVersion } from "../inputGlyphs.js";
 
 // A job car or convoy starts on a road site of its district, at least this far (m) from the player.
 const VEHICLE_MIN_DISTANCE = 40;
@@ -24,6 +25,17 @@ const HACK_SECONDS = 4.5;
 const BLOCKER_RADIUS = 4.2;
 // Margin (m) around the barrier in which a fast car counts as breaking through, before the barrier itself hits.
 const BREACH_MARGIN = 0.8;
+/** Offers on the job phone. */
+export const OFFER_COUNT = 3;
+// Seconds a swapped-in job keeps at least, if the stage had that much left: a swap is never an instant failure.
+const SWAP_GRACE = 10;
+
+/** Why the running job cannot be swapped (shown on the phone and as a message). */
+const SWAP_BLOCKED = Object.freeze({
+    failed: "Auftrag gescheitert: erst neu versuchen oder den neuen abwarten.",
+    cargo: "Fracht an Bord: erst abliefern, dann gibt es einen neuen Auftrag.",
+    begun: "Der Auftrag läuft schon: erst zu Ende bringen.",
+});
 
 /**
  * Jobs: schedule and selection, their phases, the hand-in with hot drop, boss encounters and the fail/retry flow.
@@ -64,12 +76,22 @@ export function createMissionSystem({
     let blockade = null;
     // What the running job was rolled as, so a retry can play exactly the same again.
     let current = null;
-    let promptText = "";
+    // The current try of this stage: time used up, the rolled modifier and every job looked at, so that swapping
+    // away and back gives neither a fresh timer nor new places.
+    let attempt = newAttempt();
+    // The phone's offers have their own seed: drawing them never moves the game's or the job stream.
+    const offerSeed = currentSeed() === null ? Math.floor(random() * 0x100000000) : (currentSeed() ^ 0x70686f) >>> 0;
+    let shownPrompt = "";
     let promptKind = "";
     let promptFirst = null;
     let promptSecond = null;
+    let promptSeen = -1;
 
     const playerDistance = (point) => distanceTo(point.x, point.z);
+
+    function newAttempt() {
+        return { spent: 0, modifierId: null, jobs: new Map() };
+    }
 
     // ---- Schedule and selection -------------------------------------------------------------------------
 
@@ -101,50 +123,100 @@ export function createMissionSystem({
     /** Leaving a finished job moves the schedule on, then the next stage starts. */
     function advance() {
         const mission = state.mission;
-        if (mission.slotBoss) mission.bossCounter = (mission.bossCounter ?? 0) + 1;
-        else mission.chainIndex = (mission.chainIndex ?? 0) + 1;
+        // Another job played in the boss slot leaves the boss due.
+        if (mission.slotBoss && mission.isBoss) mission.bossCounter = (mission.bossCounter ?? 0) + 1;
+        else if (!mission.slotBoss) mission.chainIndex = (mission.chainIndex ?? 0) + 1;
         // A new chain (and the boss stage) starts without the failures of the last one.
         if (mission.slotBoss || mission.chainIndex % JOB_CHAIN_LENGTH === 0) mission.chainFailed = false;
         mission.retryUsed = false;
         set(mission.stage + 1);
     }
 
-    /** Every job the player can pick (the selection screen comes with Phase 7). */
+    /** Every job there is. */
     function listJobs() {
         return [...JOBS, ...BOSS_JOBS].map((job) => ({ id: job.id, title: job.title, description: job.description, boss: Boolean(job.boss) }));
+    }
+
+    /** The reason the running job cannot be swapped, or "" while it can. */
+    function swapBlocker() {
+        const mission = state.mission;
+        if (mission.failed) return SWAP_BLOCKED.failed;
+        if (mission.cargo || mission.turnInReady) return SWAP_BLOCKED.cargo;
+        return mission.progress > 0 ? SWAP_BLOCKED.begun : "";
     }
 
     /**
      * Plays the job `id` in the current slot of the schedule. Refused for an unknown id, while failed (that is
      * what the paid retry is for) and once the running job has begun (cargo on board, hits landed, ...), so
-     * nothing is given away for free. Picking the running job again changes nothing.
+     * nothing is given away for free. Picking the running job again changes nothing; a swap keeps the time used.
      */
     function select(id) {
+        if (!findJob(id)) return false;
+        const blocked = swapBlocker();
+        if (blocked) {
+            notify(blocked, { duration: 2.4, key: "mission-swap" });
+            return false;
+        }
         const mission = state.mission;
-        if (!findJob(id) || mission.failed) return false;
-        if (mission.cargo || mission.progress > 0 || mission.turnInReady) return false;
-        // A re-roll would hand out a fresh timer and clean collision and repair counts.
         if (current && id === mission.jobId) return true;
-        set(mission.stage, { jobId: id });
+        set(mission.stage, { jobId: id, swap: true });
         return true;
     }
 
     /**
-     * Sets up `stage`. `jobId` picks a job other than the scheduled one, `replay` repeats the running job with
-     * the same places and modifier (retry).
+     * The phone's job offers for this stage: the scheduled job (the boss, when one is due) and two other regular
+     * jobs, fixed per stage. `pay` is what complete() pays before any multiplier.
      */
-    function set(stage, { jobId = null, replay = false } = {}) {
+    function offers() {
+        const mission = state.mission;
+        const slot = jobSlot(mission.chainIndex ?? 0, mission.bossCounter ?? 0, mission.startDistrict);
+        const pick = mulberry32((offerSeed ^ Math.imul(mission.stage, 0x9e3779b1)) >>> 0);
+        const pool = JOBS.map((job) => job.id).filter((id) => id !== slot.jobId);
+        const ids = [slot.jobId];
+        while (ids.length < OFFER_COUNT) ids.push(pool.splice(Math.floor(pick() * pool.length), 1)[0]);
+        return ids.map((id) => {
+            const entry = findJob(id);
+            const districtId = entry.districtId ?? slot.districtId;
+            const modifierId = !entry.boss && slot.chainStage === JOB_CHAIN_LENGTH - 1 ? attempt.modifierId : null;
+            return {
+                id,
+                title: (DISTRICT_JOB_TEXT[districtId]?.[id] ?? entry).title,
+                boss: Boolean(entry.boss),
+                districtId,
+                districtName: (districtById(districtId) ?? DISTRICTS[0]).name,
+                pay: jobCash(mission.stage, entry),
+                minimumHeat: jobMinimumHeat(entry, mission.stage, modifierId),
+                current: id === mission.jobId,
+            };
+        });
+    }
+
+    /**
+     * Sets up `stage`. `jobId` picks a job other than the scheduled one, `replay` repeats the running job with
+     * the same places and modifier (retry), `swap` carries the running try of the stage over to the new job.
+     */
+    function set(stage, { jobId = null, replay = false, swap = false } = {}) {
         clearBoss();
         const mission = state.mission;
+        const left = mission.timer;
+        const dents = swap ? mission.collisionCount : 0;
+        const repairs = swap ? mission.repairCount : 0;
+        if (!swap) attempt = newAttempt();
         const slot = jobSlot(mission.chainIndex ?? 0, mission.bossCounter ?? 0, mission.startDistrict);
         const same = mission.stage === stage && current;
         const entry = findJob(jobId ?? (same ? current.job.id : slot.jobId));
         const districtId = entry.districtId ?? slot.districtId;
         const district = districtById(districtId) ?? DISTRICTS[0];
         const keep = replay && same;
-        const config = keep ? current.config : resolveJob(entry, stage, { place: (spec, avoid) => pickPlace(spec, district.id, avoid) });
+        const known = attempt.jobs.get(entry.id) ?? { config: null, full: 0, sites: null };
+        attempt.jobs.set(entry.id, known);
+        const config = keep ? current.config : known.config ?? resolveJob(entry, stage, { place: (spec, avoid) => pickPlace(spec, district.id, avoid) });
+        known.config = config;
         const chainStage = slot.chainStage;
-        const modifierId = keep ? current.modifierId : !entry.boss && chainStage === JOB_CHAIN_LENGTH - 1 ? JOB_MODIFIERS[Math.floor(roll() * JOB_MODIFIERS.length)].id : null;
+        let modifierId = null;
+        if (keep) modifierId = current.modifierId;
+        else if (!entry.boss && chainStage === JOB_CHAIN_LENGTH - 1) modifierId = attempt.modifierId ?? JOB_MODIFIERS[Math.floor(roll() * JOB_MODIFIERS.length)].id;
+        if (modifierId) attempt.modifierId = modifierId;
         current = { job: entry, config, modifierId };
         const modifier = applyModifier(modifierId);
 
@@ -173,25 +245,28 @@ export function createMissionSystem({
         mission.chainStep = finale ? 1 : chainStage + 1;
         mission.chainLength = finale ? 1 : JOB_CHAIN_LENGTH;
         mission.description = text.description;
-        mission.collisionCount = 0;
-        mission.repairCount = 0;
+        mission.collisionCount = dents;
+        mission.repairCount = repairs;
         mission.turnInReady = false;
         mission.cashoutMultiplier = 1;
         mission.riskLevel = 0;
         mission.maxRiskLevel = entry.maxRiskLevel ?? 2;
-        mission.minimumHeat = config.minimumHeat ?? 0;
-        if (modifierId === "forcedPursuit") mission.minimumHeat = Math.max(mission.minimumHeat, 3);
+        mission.minimumHeat = jobMinimumHeat(entry, stage, modifierId);
         mission.heatOn = entry.heatOn ?? "onStart";
         mission.heatReason = entry.heatReason ?? "Die Polizei ist alarmiert.";
 
-        startPhase(entry, config, district);
-        mission.timer = jobTimer(routeLength(roadGraph, legs(entry, config)), stage, { extra: entry.extraTime ?? 0, timeAttack: state.modifiers.timeAttack });
-        if (entry.type === "bossHeli") mission.timer = Math.max(mission.timer, entry.surviveTime + jobTimer(0, stage));
-        mission.startTimer = mission.timer;
+        startPhase(entry, config, district, known);
+        if (!known.full) {
+            known.full = jobTimer(routeLength(roadGraph, legs(entry, config)), stage, { extra: entry.extraTime ?? 0, timeAttack: state.modifiers.timeAttack });
+            if (entry.type === "bossHeli") known.full = Math.max(known.full, entry.surviveTime + jobTimer(0, stage));
+        }
+        // A swap goes on where the clock of this stage stands.
+        mission.timer = swap ? Math.max(known.full - attempt.spent, Math.min(left, SWAP_GRACE)) : known.full;
+        mission.startTimer = known.full;
         const bonus = entry.bonus;
         mission.bonus = {
             ...bonus,
-            target: bonus.id === "quickFinish" ? Math.ceil(mission.timer * QUICK_FINISH_SHARE) : bonus.target ?? 1,
+            target: bonus.id === "quickFinish" ? Math.ceil(known.full * QUICK_FINISH_SHARE) : bonus.target ?? 1,
             progress: 0,
             completed: false,
         };
@@ -239,7 +314,7 @@ export function createMissionSystem({
 
     // ---- Phases -----------------------------------------------------------------------------------------
 
-    function startPhase(entry, config, district) {
+    function startPhase(entry, config, district, known) {
         const mission = state.mission;
         const type = entry.type;
         mission.phase = "pickup";
@@ -252,7 +327,8 @@ export function createMissionSystem({
         } else if (type === "convoy") {
             mission.phase = "hit";
             mission.target = TAKEDOWN.hits;
-            spawnVehicle(district, { ...CAR_MODELS[2], name: "Konvoi-Wagen", color: "#7fd6ff", trim: "#102534", roof: "sport" }, "#7fd6ff", 6.2);
+            jobSites(known, () => [roadSite(district)]);
+            spawnVehicle(district, known.sites[0], { ...CAR_MODELS[2], name: "Konvoi-Wagen", color: "#7fd6ff", trim: "#102534", roof: "sport" }, "#7fd6ff", 6.2);
             notify("Konvoi gesichtet. Ramm ihn dreimal.", { duration: 2.4, key: "mission-step" });
         } else if (type === "order") {
             spawnParkedCar(config.from);
@@ -260,7 +336,8 @@ export function createMissionSystem({
             mission.phase = "hack";
             mission.target = 100;
             // Amber escort headlights through the shared NPC headlight material; LOD chosen per frame.
-            spawnVehicle(district, { ...CAR_MODELS[3], name: "APC Van", color: "#626b76", trim: "#171b21", width: 2.38, length: 5.3 }, "#ffc64d", 6.8);
+            jobSites(known, () => [roadSite(district)]);
+            spawnVehicle(district, known.sites[0], { ...CAR_MODELS[3], name: "APC Van", color: "#626b76", trim: "#171b21", width: 2.38, length: 5.3 }, "#ffc64d", 6.8);
             notify("Boss-Dispatch: Gepanzerter Transporter gesichtet.", { priority: "critical", duration: 2.4, key: "boss" });
         } else if (type === "bossHeli") {
             mission.phase = "survive";
@@ -269,10 +346,23 @@ export function createMissionSystem({
             notify("Boss-Dispatch: Helikopter setzt zur Volljagd an.", { priority: "critical", duration: 2.4, key: "boss" });
         } else if (type === "bossBlockade") {
             mission.phase = "breach";
-            spawnBlockade(district);
+            jobSites(known, () => {
+                const first = roadSite(district);
+                return [first, roadSite(district, first, 60, first.id)];
+            });
+            spawnBlockade(known.sites);
             mission.target = blockade.length;
             notify("Boss-Dispatch: Hafenblockade aktiv. Mit Schwung durchbrechen.", { priority: "critical", duration: 2.4, key: "boss" });
         }
+    }
+
+    /**
+     * The try's vehicle or barrier sites: the same after a swap back, unless the player stands near one of them
+     * by now; a car or barrier never appears on top of him.
+     */
+    function jobSites(known, pick) {
+        const tooClose = (site) => playerDistance(site) < VEHICLE_MIN_DISTANCE;
+        if (!known.sites || known.sites.some(tooClose)) known.sites = pick();
     }
 
     /** The places the timer has to cover, from the player on. */
@@ -457,8 +547,7 @@ export function createMissionSystem({
     }
 
     /** A car that patrols a straight road of the district (convoy, transporter). */
-    function spawnVehicle(district, model, headlightColor, speed) {
-        const site = roadSite(district);
+    function spawnVehicle(district, site, model, headlightColor, speed) {
         const direction = roll() < 0.5 ? -1 : 1;
         const { x, z, axis } = site;
         const rotation = axisYaw(axis, direction);
@@ -499,10 +588,8 @@ export function createMissionSystem({
     }
 
     /** Two barriers across straight roads of the district, one after the other. */
-    function spawnBlockade(district) {
-        const first = roadSite(district);
-        const second = roadSite(district, first, 60, first.id);
-        blockade = [first, second].map((site) => {
+    function spawnBlockade(sites) {
+        blockade = sites.map((site) => {
             const mesh = createRoadblockMesh(site.axis);
             mesh.position.set(site.x, 0.14, site.z);
             scene.add(mesh);
@@ -564,7 +651,10 @@ export function createMissionSystem({
         // Not set up yet (tests that drive the system by hand).
         if (!current) return;
         // A running race holds the job's clock (GP-OVERLAP-RACE).
-        if (!state.race?.active) mission.timer -= dt;
+        if (!state.race?.active) {
+            mission.timer -= dt;
+            attempt.spent += dt;
+        }
         updateBonus();
         if (state.modifiers.forcedPursuit && state.wanted.level < 2) {
             updateWanted(2);
@@ -585,7 +675,7 @@ export function createMissionSystem({
         mission.failTimer = FAIL_WINDOW;
         mission.failCost = mission.retryUsed ? Math.round(60 + mission.stage * 12) : 0;
         mission.chainFailed = true;
-        mission.description = "Gescheitert. Die Chain-Prämie ist verloren.";
+        mission.description = "Gescheitert. Die Ketten-Prämie ist verloren.";
         clearBoss();
         Object.assign(state.combo, { chain: 0, multiplier: 1, timer: 0, driftBank: 0 });
         if (state.wanted.level < 5) updateWanted(state.wanted.level + 1);
@@ -640,7 +730,7 @@ export function createMissionSystem({
         if (hotMultiplier > 1) parts.push(`Hot Drop x${hotMultiplier.toFixed(2)}`);
         if ((state.modifiers.reward ?? 1) > 1) parts.push(`${state.modifiers.label} x${state.modifiers.reward.toFixed(2)}`);
         if (bonusCash > 0) parts.push(`Bonus +$${bonusCash}`);
-        if (chainCash > 0) parts.push(`Chain +$${chainCash}`);
+        if (chainCash > 0) parts.push(`Kette +$${chainCash}`);
         notify(parts.join(" "), { duration: 3, key: "mission" });
         advance();
     }
@@ -688,21 +778,23 @@ export function createMissionSystem({
     // Prompts are set every physics step: the text is rebuilt only when what it shows changes, and the check
     // allocates nothing (no string keys or closures).
     function prompt(kind, first, second) {
-        if (kind !== promptKind || first !== promptFirst || second !== promptSecond) {
+        if (kind !== promptKind || first !== promptFirst || second !== promptSecond || promptSeen !== promptVersion()) {
+            promptSeen = promptVersion();
             promptKind = kind;
             promptFirst = first;
             promptSecond = second;
-            promptText = kind === "fail" ? failText(first, second) : handInText(first, second);
+            shownPrompt = kind === "fail" ? failText(first, second) : handInText(first, second);
         }
-        state.actionPrompt = promptText;
+        state.actionPrompt = shownPrompt;
     }
 
     function failText(cost, seconds) {
-        return `E Erneut versuchen (${cost ? `$${cost}` : "gratis"}) | neu gewürfelt in ${seconds}s`;
+        return `${promptKey("interact")} Erneut versuchen (${cost ? `$${cost}` : "gratis"}) | neu gewürfelt in ${seconds}s`;
     }
 
     function handInText(pushable, multiplier) {
-        return pushable ? `E Auftrag abgeben | F Weiterziehen x${(multiplier + 0.35).toFixed(2)} (Heat +1)` : "E Auftrag abgeben";
+        const handIn = `${promptKey("interact")} Auftrag abgeben`;
+        return pushable ? `${handIn} | ${promptKey("push")} Weiterziehen x${(multiplier + 0.35).toFixed(2)} (Heat +1)` : handIn;
     }
 
     function interact(input) {
@@ -736,7 +828,7 @@ export function createMissionSystem({
     }
 
     return {
-        start, setStartDistrict, set, update, complete, interact, clearBoss, mover, retry, select, listJobs, canPush, getNavigationTarget,
+        start, setStartDistrict, set, update, complete, interact, clearBoss, mover, retry, select, swapBlocker, offers, listJobs, canPush, getNavigationTarget,
         currentTurnInTarget: () => state.mission.to ?? null,
     };
 }

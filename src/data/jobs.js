@@ -166,6 +166,15 @@ export const DISTRICT_JOB_TEXT = {
     },
 };
 
+/** The heat a job asks for at `stage`; the forced-pursuit modifier raises it to at least 3. */
+export function jobMinimumHeat(entry, stage, modifierId = null) {
+    const heat = scaleValue(entry.minimumHeat, Math.floor((stage - 1) / 3)) ?? 0;
+    return modifierId === "forcedPursuit" ? Math.max(heat, 3) : heat;
+}
+
+/** Cash a finished job pays before the hot-drop, modifier and district multipliers. */
+export const jobCash = (stage, job) => Math.floor(jobPay(stage, job) * JOB_CASH_FACTOR);
+
 export const findJob = (id) => JOBS.find((job) => job.id === id) ?? BOSS_JOBS.find((job) => job.id === id) ?? null;
 
 export function scaleValue(value, stageScale) {

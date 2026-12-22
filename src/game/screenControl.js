@@ -12,7 +12,8 @@ export function createScreenControl(ctx) {
 
     function togglePause() {
         if (!screens.togglePause()) return;
-        notify(state.screen === "paused" ? "Pause." : "Zurück auf der Straße.", { duration: 1.4, key: "pause" });
+        // The pause card says itself that the game is paused.
+        if (state.screen !== "paused") notify("Zurück auf der Straße.", { duration: 1.4, key: "pause" });
     }
 
     /** The pause menu's "Weiter" button and the pad's back button. */
@@ -38,9 +39,7 @@ export function createScreenControl(ctx) {
         if (hidden) systems.profile.saveNow();
         // ?audiotest / ?bench: the Browser pane is often hidden; scripted checks need a live run and audio graph.
         if (keepRunningHidden) return;
-        if (hidden && screens.pause()) {
-            notify("Pause.", { duration: 1.4, key: "pause" });
-        }
+        if (hidden) screens.pause();
         audio?.setSuspended?.(hidden);
     }
 

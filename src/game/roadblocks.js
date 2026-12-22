@@ -66,7 +66,7 @@ export function createRoadblocks(ctx) {
                 state.stats.roadblocks += 1;
                 systems.feedback.crashFx(0.8, { x: block.x, z: block.z });
                 systems.feedback.spawnParticle(block.x, block.z, "#ff9c45", 26);
-                notify("Roadblock getroffen. Raus aus der Linie.", { duration: 1.8, key: "roadblock" });
+                notify("Straßensperre getroffen. Raus aus der Linie.", { duration: 1.8, key: "roadblock" });
             }
 
             if (block.life <= 0 || (state.wanted.level < 2 && !block.bossOwned)) {
@@ -113,7 +113,7 @@ export function createRoadblocks(ctx) {
             tactical: Boolean(options.tactical),
         });
         audio?.warning("roadblock");
-        notify(options.sourceAgent?.unitType === "van" ? "Police Van: Sperre auf deiner Linie." : "Dispatch: Roadblock voraus.", { duration: 1.7, key: "roadblock" });
+        notify(options.sourceAgent?.unitType === "van" ? "Police Van: Sperre auf deiner Linie." : "Straßensperre voraus.", { duration: 1.7, key: "roadblock" });
         return true;
     }
 

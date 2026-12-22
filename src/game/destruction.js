@@ -39,14 +39,14 @@ export function createDestruction(ctx) {
     }
 
     function getDestructionMessage(obstacle, reward) {
-        if (obstacle.type === "sign") return `Schild umgerissen. +${reward} Score.`;
-        if (obstacle.type === "crate") return `Kisten zerplatzt. +${reward} Score.`;
-        if (obstacle.type === "harborCrate") return `Hafenkisten aufgebrochen. +${reward} Score.`;
-        if (obstacle.type === "fence") return `Zaun durchbrochen. +${reward} Score.`;
-        if (obstacle.type === "lamp") return `Laterne umgefahren. +${reward} Score.`;
-        if (obstacle.type === "dumpster") return `Müllcontainer weggeschoben. +${reward} Score.`;
-        if (obstacle.type === "constructionBeacon") return `Baustellenbake zerlegt. +${reward} Score.`;
-        return `${obstacle.label ?? "Prop"} zerlegt. +${reward} Score.`;
+        if (obstacle.type === "sign") return `Schild umgerissen. +${reward} Punkte.`;
+        if (obstacle.type === "crate") return `Kisten zerplatzt. +${reward} Punkte.`;
+        if (obstacle.type === "harborCrate") return `Hafenkisten aufgebrochen. +${reward} Punkte.`;
+        if (obstacle.type === "fence") return `Zaun durchbrochen. +${reward} Punkte.`;
+        if (obstacle.type === "lamp") return `Laterne umgefahren. +${reward} Punkte.`;
+        if (obstacle.type === "dumpster") return `Müllcontainer weggeschoben. +${reward} Punkte.`;
+        if (obstacle.type === "constructionBeacon") return `Baustellenbake zerlegt. +${reward} Punkte.`;
+        return `${obstacle.label ?? "Prop"} zerlegt. +${reward} Punkte.`;
     }
 
     function triggerObstacleChainReaction(obstacle, impact, reaction) {

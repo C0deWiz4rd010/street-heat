@@ -140,7 +140,7 @@ export function createEconomy(ctx) {
             state.contract.completed = true;
             state.contract.claimed = true;
             addCash(contract.reward, { secured: true });
-            notify(`Contract abgeschlossen: ${contract.label}. +$${contract.reward}`, { priority: "critical", duration: 2.6, key: "contract" });
+            notify(`Tagesziel erreicht: ${contract.label}. +$${contract.reward}`, { priority: "critical", duration: 2.6, key: "contract" });
             audio?.mission();
         }
 

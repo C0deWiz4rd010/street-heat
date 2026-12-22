@@ -86,7 +86,7 @@ export function createPickups(ctx) {
         systems.feedback.spawnParticle(pickup.x, pickup.z, info.color, 16);
         const loot = cash > 0 ? `, +$${cash} Beute` : "";
         const reveal = info.reveal ? ` Polizei ${info.reveal} s auf der Karte.` : "";
-        notify(`${info.label} aufgenommen. +${Math.round(gained)} Score${loot}.${reveal}`, { priority: "flavor", duration: 1.5, key: "pickup" });
+        notify(`${info.label} aufgenommen. +${Math.round(gained)} Punkte${loot}.${reveal}`, { priority: "flavor", duration: 1.5, key: "pickup" });
         pickups.splice(index, 1);
     }
 

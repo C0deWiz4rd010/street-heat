@@ -234,3 +234,87 @@ export function installDomStub() {
     installed = { document, window: globalThis, storage, elements };
     return installed;
 }
+
+/** Matches the few selector shapes the menus use: "a, b" of tag, tag.class, .class, [attr] and [attr="value"]. */
+function matchesSelector(element, selector) {
+    return selector.split(",").some((part) => {
+        const [, tag, className, name, value] = part.trim().match(/^([a-z]+)?(?:\.([\w-]+))?(?:\[([\w-]+)(?:="([^"]*)")?\])?$/) ?? [null, "none"];
+        if (tag && element.tagName !== tag.toUpperCase()) return false;
+        if (className && !element.classList.contains(className)) return false;
+        if (name && (value === undefined ? !element.hasAttribute(name) : element.getAttribute(name) !== value)) return false;
+        return true;
+    });
+}
+
+/**
+ * Stub elements that can hold the focus, for menus written with innerHTML. A list turns the <button> tags of its
+ * markup into child buttons; rewriting it removes the old ones, and a focused one drops the focus to the body,
+ * as in a browser.
+ */
+export function createFocusTree(document) {
+    const walk = (node) => node.children.flatMap((child) => [child, ...walk(child)]);
+
+    function element(tagName = "div") {
+        const node = createStubElement(tagName);
+        node.parent = null;
+        node.focus = () => {
+            document.activeElement = node;
+        };
+        node.blur = () => {
+            if (document.activeElement === node) document.activeElement = document.body;
+        };
+        node.contains = (other) => other === node || walk(node).includes(other);
+        node.getClientRects = () => {
+            for (let at = node; at; at = at.parent) if (at.hidden) return [];
+            return [{}];
+        };
+        node.closest = (selector) => {
+            for (let at = node; at; at = at.parent) if (matchesSelector(at, selector)) return at;
+            return null;
+        };
+        node.querySelectorAll = (selector) => walk(node).filter((child) => matchesSelector(child, selector));
+        node.querySelector = (selector) => node.querySelectorAll(selector)[0] ?? null;
+        node.append = node.appendChild = (...added) => {
+            for (const child of added) {
+                child.parent = node;
+                node.children.push(child);
+            }
+        };
+        // A press bubbles to the ancestors with the button as target.
+        node.click = () => {
+            for (let at = node; at; at = at.parent) fireEvent(at, "click", { target: node });
+        };
+        return node;
+    }
+
+    function button(source) {
+        const node = element("button");
+        for (const [, name, value] of source.matchAll(/\s([\w-]+)(?:="([^"]*)")?/g)) {
+            node.setAttribute(name, value ?? "");
+            if (name === "class") for (const entry of value.split(/\s+/).filter(Boolean)) node.classList.add(entry);
+            if (name.startsWith("data-")) node.dataset[name.slice(5).replace(/-(\w)/g, (_, letter) => letter.toUpperCase())] = value;
+        }
+        return node;
+    }
+
+    /** An element whose innerHTML builds its buttons. */
+    function list(markup = "") {
+        const node = element("div");
+        let html = "";
+        Object.defineProperty(node, "innerHTML", {
+            get: () => html,
+            set(next) {
+                domWrites.html += 1;
+                html = next;
+                if (node.children.includes(document.activeElement)) document.activeElement = document.body;
+                node.children.length = 0;
+                node.append(...[...next.matchAll(/<button\b([^>]*)>/g)].map((match) => button(match[1])));
+            },
+            configurable: true,
+        });
+        node.innerHTML = markup;
+        return node;
+    }
+
+    return { element, list, button };
+}

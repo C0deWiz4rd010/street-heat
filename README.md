@@ -10,7 +10,7 @@ Street Heat ist ein Neon-Noir-Fluchtspiel im Browser, gebaut mit Three.js und Vi
 - **Jobs:** Kurier, Getaway, Heist, Konvoi-Überfall und Auto auf Bestellung (deklarativ in `src/data/jobs.js`), Boss-Aufträge, Modifier und ein echter Fail-State: der erste neue Versuch ist gratis (E).
 - **Stil:** Drift, knappes Vorbeifahren, Windschatten und Ketten füllen das Nitro. Von selbst lädt es sich nicht auf; Tankstelle und Garage helfen nach.
 - **Events und Sammelobjekte:** Welt-Events, illegale Straßenrennen gegen KI-Rivalen (Start mit E gegen Startgeld), 50 Graffiti-Tags (10 pro Bezirk).
-- **Progression:** Garage mit Autos, Upgrades pro Auto (Car Mastery, sichtbares Tuning) und Looks pro Auto (19 Lackierungen mit Finish und Livery, Felgen, Unterboden-Neon, Nitro-Flamme, Scheinwerferfarbe) mit drehbarer 3D-Vorschau in der Garage. Bezirksruf mit fünf Stufen und Freischaltungen, Contracts, Achievements, Run-Zusammenfassung mit Score-Aufschlüsselung.
+- **Progression:** Garage mit Autos, Upgrades pro Auto (Car Mastery, sichtbares Tuning) und Looks pro Auto (19 Lackierungen mit Finish und Livery, Felgen, Unterboden-Neon, Nitro-Flamme, Scheinwerferfarbe) mit drehbarer 3D-Vorschau in der Vollbild-Garage (Balkenvergleich zum aktuellen Auto, fehlender Betrag direkt in der Karte). Bezirksruf mit fünf Stufen und Freischaltungen, Contracts, Achievements, Run-Zusammenfassung mit Score-Aufschlüsselung.
 - **Audio:** Rein synthetisch: Motor mit Gängen und eigener Stimme pro Auto (V8, Turbo, Diesel, Elektro, Zweitakter), Sirenen (Wail, Hi-Lo, Yelp), Rotor, Effekte und eine prozedurale Synthwave-Musik, deren Ebenen mit dem Heat wachsen. Getrennte Regler für Gesamt, Musik und Effekte.
 - **Eingabe:** Tastatur (frei belegbar), Gamepad (analog, Rumble, Menünavigation), Touch (virtueller Stick).
 
@@ -26,8 +26,13 @@ Street Heat ist ein Neon-Noir-Fluchtspiel im Browser, gebaut mit Three.js und Vi
 | Interagieren (Garage, Abgabe, Rennen, neuer Versuch) | E | X | E |
 | Weiterziehen (Hot Drop) | F | R3 | Knopf |
 | Garage (nur im Menü; im Run mit E am Garagen-Ring) | G | L3 | – |
-| Kamera nah / normal / weit | C | Back | – |
+| Kamera nah / normal / weit | C | D-Pad ↓ | – |
+| Auftragsliste öffnen | Tab halten | Select halten | JOBS |
+| Auftrag wählen | 1 / 2 / 3 | D-Pad ← / ↑ / → | Angebot antippen |
 | Pause | P oder Esc | Start | – |
+| Garage: Tab wechseln (Autos, Look, Upgrades, Erfolge) | Q / E, ← → auf der Tabzeile | LB / RB | Tab antippen |
+| Garage: Vorschau drehen | ← → auf der Vorschau | Rechter Stick | Ziehen |
+| Garage schließen (zurück zu Menü, Run oder Ergebnis) | Esc oder G | B | X |
 | Auto wechseln (nur in der Garage) | 1 bis 9, 0 | – | – |
 | Neustart (im Run 0,8 s halten) | R | – | – |
 | Debug-Panel / Grafikstufe | F3 / F4 | – | – |
@@ -40,7 +45,7 @@ Im Controller-Menü bewegt das Steuerkreuz den Fokus, A bestätigt, B geht zurü
 
 ## Einstellungen
 
-Lautstärke (Gesamt, Musik, Effekte), Grafikqualität (Automatisch, Hoch, Niedrig, Mobil; `?tier=high|low|mobile` überschreibt sie nur für die Sitzung), Bildrate begrenzen (30 FPS, auf Touch-Geräten standardmäßig an), Kamera, Screen-Shake, reduzierte Bewegung (folgt `prefers-reduced-motion`), Ton aus, Tastenbelegung und Tutorial zurücksetzen. Sie liegen unter dem eigenen Storage-Key `street-heat-settings`.
+Lautstärke (Gesamt, Musik, Effekte), Grafikqualität (Automatisch, Hoch, Niedrig, Mobil; `?tier=high|low|mobile` überschreibt sie nur für die Sitzung), Bildrate begrenzen (30 FPS, auf Touch-Geräten standardmäßig an), Kamera, Minimap-Ausrichtung (automatisch wie die Kamera oder Norden oben), HUD-Größe (90/100/115 %; im Handy-Querformat höchstens 100 %), Kamerawackeln, reduzierte Bewegung (folgt `prefers-reduced-motion`), Ton aus, Tastenbelegung, Vollbild (nicht auf dem iPhone), Tutorial zurücksetzen und „Profil löschen“ (nur aus dem Hauptmenü). Der Ton-Knopf sitzt im Hauptmenü und in der Pause; solange der Browser noch keinen Ton freigibt, steht dort „Ton aktivieren“. Sie liegen unter dem eigenen Storage-Key `street-heat-settings`.
 
 ## Entwicklung
 

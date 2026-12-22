@@ -34,10 +34,10 @@ export function createCountingProxy(returns = {}) {
     });
 }
 
-const CANVAS_KEYS = new Set(["minimap", "tacho", "garagePreview"]);
+const CANVAS_KEYS = new Set(["minimap", "tacho"]);
 const CONTEXT_KEYS = new Set(["mapContext", "tachoCtx"]);
-// Handles that are element lists in mountHud (the five heat-star spans).
-const LIST_KEYS = { starIcons: 5 };
+// Handles that are element lists in mountHud (the five heat-star spans, the three toasts).
+const LIST_KEYS = { starIcons: 5, toastItems: 3 };
 
 /** HUD handles: any property is a stub element (canvases and 2D contexts where the HUD expects them). */
 export function createStubUi() {

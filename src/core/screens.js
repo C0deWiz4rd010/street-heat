@@ -60,9 +60,10 @@ export function createScreens({ state, bus }) {
         set("garage");
     }
 
-    /** Back into the run the garage was opened from (also a paused one), else to the menu. */
+    /** Back into the run the garage was opened from (also a paused one) or to the results, else to the menu. */
     function closeGarage() {
-        set(inRun(state.lastScreen) ? "playing" : "menu");
+        if (state.lastScreen === "results") set("results");
+        else set(inRun(state.lastScreen) ? "playing" : "menu");
     }
 
     return { set, togglePause, pause, resume, openGarage, closeGarage };
@@ -81,9 +82,13 @@ export function syncScreenDom(ui, screen) {
     }
 }
 
+/** The button that has the focus when a screen opens (UX-MENU-FLOW). */
+export const PRIMARY_BUTTONS = Object.freeze({ menu: "startBtn", paused: "pauseResumeBtn", results: "restartBtn", garage: "closeGarageBtn" });
+
 /**
  * Focus across transitions: entering the run drops the focus (Space must not press a button while driving),
- * a hidden overlay never keeps it, and the menu gets back the button it was left from.
+ * a hidden overlay never keeps it, every screen starts on its primary button and the menu gets back the button
+ * it was left from.
  */
 export function createScreenFocus({ ui, doc }) {
     let menuReturn = null;
@@ -94,6 +99,7 @@ export function createScreenFocus({ ui, doc }) {
         if (from === "menu" && holds(ui.mainMenu, active)) menuReturn = active;
         const root = SCREEN_ROOTS.find((entry) => entry[0] === from)?.[1];
         if (to === "playing" || (root && holds(ui[root], active))) active?.blur?.();
-        if (to === "menu") menuReturn?.focus?.();
+        if (to === "menu" && menuReturn) menuReturn.focus?.();
+        else ui[PRIMARY_BUTTONS[to]]?.focus?.();
     };
 }

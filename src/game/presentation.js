@@ -3,6 +3,9 @@ import { profiler } from "../core/profiler.js";
 import { renderHud } from "../ui.js";
 import { domCounter } from "../ui/dom.js";
 
+// Behind the garage the world is redrawn at 30 fps (PERF-R14).
+const BACKDROP_INTERVAL = 1 / 30;
+
 // Ride heights of the car meshes (the sim is 2D; syncVisuals puts the meshes at these heights).
 export const RIDE_HEIGHT = { player: 0.38, traffic: 0.35, police: 0.37, racer: 0.37, boss: 0.38 };
 
@@ -13,6 +16,8 @@ export function createPresentation(ctx) {
     const poseScratch = { x: 0, z: 0, rotation: 0 };
     // Scratch options for occlusion.update, so the per-frame call allocates nothing.
     const occlusionOptions = { active: false, instant: false };
+    // Time since the last world frame behind the garage; full = the next frame draws.
+    let backdropTime = BACKDROP_INTERVAL;
 
     /** The player was placed (reset, bench pose): no lerp from the old spot, no fake acceleration. */
     function snapPlayerPose() {
@@ -58,9 +63,24 @@ export function createPresentation(ctx) {
         renderHud(ui, state, hudView, realDt);
         profiler.end("hud");
         // The nitro grade reads the player; the shadow focus follows the drawn (interpolated) pose.
-        post.render(realDt, state.player, renderPose);
+        submit(realDt);
         profiler.frame();
         domCounter.frame();
+    }
+
+    function submit(realDt) {
+        const backdrop = state.screen === "garage";
+        post.setBackdrop?.(backdrop);
+        if (!backdrop) {
+            backdropTime = BACKDROP_INTERVAL;
+            post.render(realDt, state.player, renderPose);
+            return;
+        }
+        backdropTime += realDt;
+        if (backdropTime < BACKDROP_INTERVAL - 1e-4) return;
+        // The first frame after opening passes its own delta, later ones the time they cover.
+        post.render(Math.min(backdropTime, BACKDROP_INTERVAL + realDt), state.player, renderPose);
+        backdropTime = 0;
     }
 
     /** Fades the buildings that hide the drawn car from the camera; off in menu and garage. */

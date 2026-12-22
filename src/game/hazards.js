@@ -80,7 +80,7 @@ export function createHazards(ctx) {
                     state.player.nitro = Math.max(0, state.player.nitro - 22);
                     systems.feedback.spawnParticle(hazard.x, hazard.z, "#f7fbff", 18);
                     audio?.tireBurst();
-                    notify("Spike-Strip erwischt. Reifen verlieren Grip.", { duration: 1.8, key: "spike" });
+                    notify("Nagelband erwischt. Reifen verlieren Grip.", { duration: 1.8, key: "spike" });
                     systems.meshes.removeMesh(hazard.mesh);
                     hazards.splice(index, 1);
                 }
@@ -177,7 +177,7 @@ export function createHazards(ctx) {
         scene.add(mesh);
         hazards.push({ mesh, x, z, radius: 3.2, life: 12, maxLife: 12, warn: SPIKE_WARN, kind: "spike", dirX: dir.x, dirZ: dir.z });
         audio?.warning("spike");
-        notify("Warnung: Spike-Strip voraus!", { priority: "critical", duration: 2.2, key: "spike" });
+        notify("Warnung: Nagelband voraus!", { priority: "critical", duration: 2.2, key: "spike" });
         return true;
     }
 
