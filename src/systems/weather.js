@@ -64,6 +64,23 @@ export function createWeatherSystem({ state, scene, renderer, lights, post, audi
         source.puff = Object.freeze({ y: source.y, color: "#dfe4ea", alpha: 0.22, size: tall ? 3.2 : 1.6, grow: 2.4, life: 2.2, rise: tall ? 2.2 : 1.1 });
     }
     let steamTimer = 0;
+    // Manhole steam (Phase 8, high and low): low wisps near the player only, from the same smoke pool.
+    const manholes = world.manholes ?? [];
+    const MANHOLE_PUFF = Object.freeze({ y: 0.25, color: "#c9d4e2", alpha: 0.16, size: 1.1, grow: 2.2, life: 1.8, rise: 0.8 });
+    const MANHOLE_RADIUS_SQ = 36 * 36;
+    let manholeTimer = 0;
+
+    function updateManholeSteam(dt) {
+        manholeTimer -= dt;
+        if (manholeTimer > 0) return;
+        manholeTimer = 0.42;
+        if (!post.getQualityConfig().streetSteam || state.settings?.reducedMotion) return;
+        for (let i = 0; i < manholes.length; i += 1) {
+            const manhole = manholes[i];
+            if (distanceSq(state.player.x, state.player.z, manhole.x, manhole.z) > MANHOLE_RADIUS_SQ) continue;
+            effects.spawnSmoke(manhole.x, manhole.z, MANHOLE_PUFF);
+        }
+    }
 
     function updateSteam(dt) {
         steamTimer -= dt;
@@ -77,6 +94,7 @@ export function createWeatherSystem({ state, scene, renderer, lights, post, audi
 
     function update(dt) {
         updateSteam(dt);
+        updateManholeSteam(dt);
 
         const mode = state.weather.mode;
         const wetTarget = mode === "rain" || mode === "storm" ? 1 : mode === "fog" ? 0.35 : 0;
@@ -100,7 +118,9 @@ export function createWeatherSystem({ state, scene, renderer, lights, post, audi
         }
 
         apply(false);
-        world.updateVisuals(dt, 1, state.weather.wetness);
+        world.updateVisuals(dt, 1, state.weather.wetness, Boolean(state.settings?.reducedMotion));
+        // The planar reflection renders only while the road is wet.
+        post.setWetness?.(state.weather.wetness);
     }
 
     return { apply, update };

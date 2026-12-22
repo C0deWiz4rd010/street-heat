@@ -146,6 +146,7 @@ export function createRunReset(ctx) {
         frameTrace.reset();
         systems.camera.snap();
         occlusion.reset();
+        systems.targetGuide.reset();
 
         pickups.length = 0;
         systems.police.reset();

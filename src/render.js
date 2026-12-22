@@ -2,8 +2,6 @@ import * as THREE from "three";
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
-import { FullScreenQuad, Pass } from "three/examples/jsm/postprocessing/Pass.js";
-import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { installShadowCounter, profiler } from "./core/profiler.js";
 import {
     QUALITY_CHOICES,
@@ -18,10 +16,17 @@ import {
     detectTier,
 } from "./render/quality.js";
 import { setReflectionEnvironment } from "./render/materials.js";
+import { createNeonBoxScene } from "./render/environment.js";
+import { GradeOutputPass } from "./render/gradePass.js";
+import { createWetReflection } from "./render/reflection.js";
+import { installDirectLook, viewportUniform } from "./render/mobileLook.js";
 import { applyWorldMaterial } from "./world/cityMesh.js";
 import { setHeadlightSpotEnabled, setNpcShadowsEnabled } from "./vehicles.js";
 
 export { QUALITY_LEVELS } from "./render/quality.js";
+
+// Before any material compiles: the direct-output look hooks into three's shader library.
+installDirectLook();
 
 const SHADOW_HALF_EXTENT = 35;
 /** Fixed moon direction (permanent night: no sun path any more). */
@@ -60,192 +65,17 @@ export function snapShadowFocus(x, z, step, out) {
 }
 
 /**
- * One PMREM room environment for the reflective materials only (GPU-M1). Call once right after the
+ * One PMREM neon-box environment for the reflective materials only (GPU-M1, Phase 8). Call once right after the
  * renderer exists and before the world and cars are built, so their materials pick it up.
  */
 export function installReflectionEnvironment(renderer) {
     const pmrem = new THREE.PMREMGenerator(renderer);
-    const target = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    const box = createNeonBoxScene();
+    const target = pmrem.fromScene(box.scene, 0.04);
+    box.dispose();
     pmrem.dispose();
     setReflectionEnvironment(target.texture);
     return target.texture;
-}
-
-const GRADE_FXAA = /* glsl */ `
-    // Compact FXAA (Lottes' console variant), luma taken from a cheap tone curve so it works on HDR input.
-    float fxaaLuma(vec3 c) { return dot(c / (1.0 + c), vec3(0.299, 0.587, 0.114)); }
-    vec3 fxaaSample(vec2 uv) {
-        vec3 rgbNW = texture2D(tDiffuse, uv + vec2(-1.0, -1.0) * uTexel).rgb;
-        vec3 rgbNE = texture2D(tDiffuse, uv + vec2(1.0, -1.0) * uTexel).rgb;
-        vec3 rgbSW = texture2D(tDiffuse, uv + vec2(-1.0, 1.0) * uTexel).rgb;
-        vec3 rgbSE = texture2D(tDiffuse, uv + vec2(1.0, 1.0) * uTexel).rgb;
-        vec3 rgbM = texture2D(tDiffuse, uv).rgb;
-        float lumaNW = fxaaLuma(rgbNW);
-        float lumaNE = fxaaLuma(rgbNE);
-        float lumaSW = fxaaLuma(rgbSW);
-        float lumaSE = fxaaLuma(rgbSE);
-        float lumaM = fxaaLuma(rgbM);
-        float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
-        float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
-        if (lumaMax - lumaMin < max(0.0312, lumaMax * 0.125)) return rgbM;
-        vec2 dir = vec2(-((lumaNW + lumaNE) - (lumaSW + lumaSE)), (lumaNW + lumaSW) - (lumaNE + lumaSE));
-        float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 / 8.0), 1.0 / 128.0);
-        float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
-        dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * uTexel;
-        vec3 rgbA = 0.5 * (texture2D(tDiffuse, uv + dir * (1.0 / 3.0 - 0.5)).rgb + texture2D(tDiffuse, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
-        vec3 rgbB = rgbA * 0.5 + 0.25 * (texture2D(tDiffuse, uv - dir * 0.5).rgb + texture2D(tDiffuse, uv + dir * 0.5).rgb);
-        float lumaB = fxaaLuma(rgbB);
-        return (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
-    }
-`;
-
-const GRADE_OUTPUT_SHADER = {
-    vertexShader: /* glsl */ `
-        precision highp float;
-        uniform mat4 modelViewMatrix;
-        uniform mat4 projectionMatrix;
-        attribute vec3 position;
-        attribute vec2 uv;
-        varying vec2 vUv;
-        void main() {
-            vUv = uv;
-            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }
-    `,
-    fragmentShader: /* glsl */ `
-        precision highp float;
-        uniform sampler2D tDiffuse;
-        uniform vec2 uTexel;
-        uniform float uVignette;
-        uniform float uAberration;
-        uniform float uSpeed;
-        uniform float uTime;
-        uniform float uSaturation;
-        uniform vec3 uLift;
-        uniform vec3 uGain;
-        #include <tonemapping_pars_fragment>
-        #include <colorspace_pars_fragment>
-        varying vec2 vUv;
-        #ifdef FXAA
-        ${GRADE_FXAA}
-        #endif
-        void main() {
-            vec2 fromCenter = vUv - 0.5;
-            float dist = length(fromCenter);
-            #ifdef FXAA
-            vec3 col = fxaaSample(vUv);
-            #else
-            vec3 col = texture2D(tDiffuse, vUv).rgb;
-            #endif
-            // The two extra aberration taps only while nitro is on.
-            if (uAberration > 0.0001) {
-                vec2 shift = fromCenter * uAberration * dist;
-                col.r = texture2D(tDiffuse, vUv + shift).r;
-                col.b = texture2D(tDiffuse, vUv - shift).b;
-            }
-            col = col * uGain + uLift;
-            float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-            col = mix(vec3(luma), col, uSaturation);
-            float vig = smoothstep(0.82, 0.18, dist * (1.0 + uVignette));
-            col *= mix(1.0 - uVignette, 1.0, vig);
-            if (uSpeed > 0.01) {
-                float angle = atan(fromCenter.y, fromCenter.x);
-                float cell = floor(angle * 70.0);
-                float h = fract(sin(cell * 91.7 + floor(uTime * 14.0) * 17.3) * 43758.5453);
-                float streak = step(0.86, h) * smoothstep(0.28, 0.62, dist) * uSpeed;
-                col += vec3(0.55, 0.7, 1.0) * streak * 0.35;
-            }
-            gl_FragColor = vec4(max(col, 0.0), 1.0);
-            #ifdef ACES_FILMIC_TONE_MAPPING
-            gl_FragColor.rgb = ACESFilmicToneMapping(gl_FragColor.rgb);
-            #elif defined(AGX_TONE_MAPPING)
-            gl_FragColor.rgb = AgXToneMapping(gl_FragColor.rgb);
-            #elif defined(NEUTRAL_TONE_MAPPING)
-            gl_FragColor.rgb = NeutralToneMapping(gl_FragColor.rgb);
-            #elif defined(REINHARD_TONE_MAPPING)
-            gl_FragColor.rgb = ReinhardToneMapping(gl_FragColor.rgb);
-            #elif defined(LINEAR_TONE_MAPPING)
-            gl_FragColor.rgb = LinearToneMapping(gl_FragColor.rgb);
-            #endif
-            #ifdef SRGB_TRANSFER
-            gl_FragColor = sRGBTransferOETF(gl_FragColor);
-            #endif
-        }
-    `,
-};
-
-const TONE_MAPPING_DEFINES = {
-    [THREE.ACESFilmicToneMapping]: "ACES_FILMIC_TONE_MAPPING",
-    [THREE.AgXToneMapping]: "AGX_TONE_MAPPING",
-    [THREE.NeutralToneMapping]: "NEUTRAL_TONE_MAPPING",
-    [THREE.ReinhardToneMapping]: "REINHARD_TONE_MAPPING",
-    [THREE.LinearToneMapping]: "LINEAR_TONE_MAPPING",
-};
-
-/**
- * Grade, vignette, speed streaks, tone mapping, sRGB and optional FXAA in one full-screen pass (GPU-R6);
- * replaces the old grade ShaderPass plus OutputPass. Defines follow renderer.toneMapping/outputColorSpace.
- */
-class GradeOutputPass extends Pass {
-    constructor() {
-        super();
-        this.uniforms = {
-            tDiffuse: { value: null },
-            toneMappingExposure: { value: 1 },
-            uTexel: { value: new THREE.Vector2(1, 1) },
-            uVignette: { value: 0.32 },
-            uAberration: { value: 0 },
-            uSpeed: { value: 0 },
-            uTime: { value: 0 },
-            uSaturation: { value: 1.08 },
-            uLift: { value: new THREE.Color(0, 0, 0) },
-            uGain: { value: new THREE.Color(1, 1, 1) },
-        };
-        this.material = new THREE.RawShaderMaterial({
-            name: "StreetHeatGradeOutput",
-            uniforms: this.uniforms,
-            vertexShader: GRADE_OUTPUT_SHADER.vertexShader,
-            fragmentShader: GRADE_OUTPUT_SHADER.fragmentShader,
-        });
-        this.fsQuad = new FullScreenQuad(this.material);
-        this.fxaa = false;
-        this._colorSpace = null;
-        this._toneMapping = null;
-        this._fxaa = null;
-    }
-
-    setSize(width, height) {
-        this.uniforms.uTexel.value.set(1 / Math.max(1, width), 1 / Math.max(1, height));
-    }
-
-    render(renderer, writeBuffer, readBuffer) {
-        this.uniforms.tDiffuse.value = readBuffer.texture;
-        this.uniforms.toneMappingExposure.value = renderer.toneMappingExposure;
-        if (this._colorSpace !== renderer.outputColorSpace || this._toneMapping !== renderer.toneMapping || this._fxaa !== this.fxaa) {
-            this._colorSpace = renderer.outputColorSpace;
-            this._toneMapping = renderer.toneMapping;
-            this._fxaa = this.fxaa;
-            const defines = {};
-            if (THREE.ColorManagement.getTransfer(this._colorSpace) === THREE.SRGBTransfer) defines.SRGB_TRANSFER = "";
-            const toneDefine = TONE_MAPPING_DEFINES[this._toneMapping];
-            if (toneDefine) defines[toneDefine] = "";
-            if (this.fxaa) defines.FXAA = "";
-            this.material.defines = defines;
-            this.material.needsUpdate = true;
-        }
-        if (this.renderToScreen) {
-            renderer.setRenderTarget(null);
-        } else {
-            renderer.setRenderTarget(writeBuffer);
-            if (this.clear) renderer.clear(renderer.autoClearColor, renderer.autoClearDepth, renderer.autoClearStencil);
-        }
-        this.fsQuad.render(renderer);
-    }
-
-    dispose() {
-        this.material.dispose();
-        this.fsQuad.dispose();
-    }
 }
 
 const SKY_VERTEX = /* glsl */ `
@@ -274,6 +104,8 @@ const SKY_FRAGMENT = /* glsl */ `
 `;
 
 const BLOOM_MAX_MIPS = 5;
+// Length of the nitro blur towards the screen centre, in uv per unit distance.
+const RADIAL_BLUR_REACH = 0.07;
 const ONE = new THREE.Vector3(1, 1, 1);
 
 /**
@@ -340,6 +172,14 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
     };
     const gradePass = new GradeOutputPass();
     const grade = gradePass.uniforms;
+    // The bloom composite (strength applied) stays in this target after the bloom pass: lens dirt reads it.
+    gradePass.bloomTexture = bloomPass.renderTargetsHorizontal[0].texture;
+    // Tone mapping of the composer chain; direct output uses CustomToneMapping (render/mobileLook.js).
+    const composerToneMapping = renderer.toneMapping;
+    const drawingBuffer = new THREE.Vector2();
+    // Wet streets: the planar reflection of the emissive things (high only, render/reflection.js).
+    const reflection = createWetReflection({ renderer });
+    let wetness = 0;
     let composer = null;
     let chainKey = "";
     let chain = null;
@@ -350,6 +190,7 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
         uHorizon: { value: new THREE.Color("#111720") },
         uGlow: { value: SKY_GLOW.clone() },
         uGlowAmount: { value: 0.1 },
+        streetViewport: viewportUniform,
     };
     const sky = new THREE.Mesh(
         new THREE.SphereGeometry(200, 24, 12),
@@ -403,11 +244,12 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
      */
     function buildChain(pixelRatio) {
         const plan = describePostChain(config(), { bloom: bloomOn(), pixelRatio });
-        const key = `${plan.composer}|${plan.passes.join(",")}|${plan.targetType}|${plan.samples}|${plan.fxaa}`;
+        const key = `${plan.composer}|${plan.passes.join(",")}|${plan.targetType}|${plan.samples}|${plan.fxaa}|${plan.grain}|${plan.lensDirt}|${plan.radialBlurTaps}`;
         if (key === chainKey) return;
         chainKey = key;
         chain = plan;
         disposeComposer();
+        renderer.toneMapping = plan.composer ? composerToneMapping : THREE.CustomToneMapping;
         if (!plan.composer) return;
         const byte = plan.targetType === "byte";
         const renderTarget = new THREE.WebGLRenderTarget(1, 1, {
@@ -421,6 +263,8 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
         composer.addPass(renderPass);
         if (plan.passes.includes("bloom")) composer.addPass(bloomPass);
         gradePass.fxaa = plan.fxaa;
+        gradePass.lensDirt = plan.lensDirt > 0;
+        gradePass.radialBlurTaps = plan.radialBlurTaps;
         composer.addPass(gradePass);
     }
 
@@ -433,6 +277,9 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
         const w = window.innerWidth;
         const h = window.innerHeight;
         renderer.setSize(w, h);
+        renderer.getDrawingBufferSize(drawingBuffer);
+        viewportUniform.value.x = drawingBuffer.x;
+        viewportUniform.value.y = drawingBuffer.y;
         if (composer) {
             composer.setPixelRatio(renderer.getPixelRatio());
             composer.setSize(w, h);
@@ -457,6 +304,7 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
         setNpcShadowsEnabled(q.npcShadows);
         applyTierToScene(scene, q);
         setBloomMips(bloomPass, q.bloomMips);
+        if (!(q.reflection > 0)) reflection.release();
         dynres.configure(dynresConfig(q));
         if (typeof document !== "undefined" && document.body) {
             document.body.classList.toggle("hud-blur", q.hudBlur);
@@ -558,6 +406,11 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
         speedBlend += (speedTarget - speedBlend) * (1 - Math.exp(-dt * 4));
         grade.uSpeed.value = reducedMotion ? 0 : Math.max(0, (speedBlend - 0.6) / 0.4);
         grade.uTime.value += dt;
+        // Reduced motion: no moving grain, no radial blur.
+        grade.uGrain.value = reducedMotion ? 0 : chain.grain;
+        grade.uBlur.value = reducedMotion || !chain.radialBlurTaps || nitroBlend < 0.01 ? 0 : nitroBlend * RADIAL_BLUR_REACH;
+        // Without a bloom result (backdrop) the dirt would show a stale frame.
+        grade.uDirt.value = bloomPass.enabled ? chain.lensDirt : 0;
 
         lightning = Math.max(0, lightning - dt * 2.4);
         bloomPass.strength += (bloomTarget[0] + lightning * 0.5 - bloomPass.strength) * k;
@@ -574,6 +427,8 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
         renderer.info.reset();
         shadowStats.reset();
         profiler.begin("submit");
+        // Before the scene: the asphalt samples it. Its draws count into this frame's renderer.info.
+        reflection.render(camera, backdrop ? 0 : wetness, config().reflection, scene.fog);
         if (composer) {
             composer.render(dt);
         } else {
@@ -628,6 +483,14 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
         getSceneTarget: () => composer?.readBuffer ?? null,
         /** The current post chain plan ({ composer, passes, targetType, samples, fxaa }). */
         getPostChain: () => chain,
+        /** The reflection pass, or null on tiers without it (vehicleVisuals fills its light list). */
+        getReflection: () => (config().reflection > 0 ? reflection : null),
+        /** Road wetness 0..1 (weather): 0 renders no reflection. */
+        setWetness(value) {
+            wetness = value > 0 ? value : 0;
+        },
+        /** The output pass uniforms (tests and the dev hook; the pipeline writes them every frame). */
+        getOutputUniforms: () => grade,
         /** Draw calls and triangles of the shadow pass in the last rendered frame. */
         getShadowStats: () => shadowStats,
         /** Dev/override: force bloom on or off for the tier (null = tier default). */
@@ -679,6 +542,7 @@ export function applyTierToScene(scene, q) {
         if (object.userData.propCaster) object.castShadow = Boolean(q.propCasters);
         if (object.userData.npcCaster) object.castShadow = q.npcShadows;
         if (object.isSpotLight) object.visible = q.playerSpot;
+        if (object.userData.roofObject) object.visible = q.roofObjects;
         // Merged city chunks: MeshStandard on high, its reduced twin on low, the Lambert twin on mobile
         // (Phase 4a, worldMaterial).
         if (object.userData.cityBucket) applyWorldMaterial(object, q.worldMaterial);

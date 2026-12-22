@@ -1,15 +1,20 @@
 # Architektur
 
-Stand nach Phase 6a (Neon Nights v3). Alles ist Vanilla-JavaScript (ES Modules), Three.js und DOM-HUD.
+Stand nach Phase 8 (Neon Nights v3). Alles ist Vanilla-JavaScript (ES Modules), Three.js und DOM-HUD.
 
 ## Überblick
 
 ```
 main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio und Menüs
- ├─ render.js      Tiers high|low|mobile anwenden (Schattencaster: `userData.smallCaster`, NPC `userData.npcCaster`), Composer (Bloom, GradeOutputPass: Grade, Streaks, Tone Mapping, sRGB, FXAA; MSAA aus der Basis-Pixel-Ratio, dynres baut die Kette nie neu) oder Direktausgabe (Mobile), dyn. Auflösung mit Frame-Budget (`setFrameBudget`: der 30-FPS-Cap hebt die Schwellen von dynres und Probe an), Himmel, Schatten-Snap im Lichtraum, Pause-Gate, `countDrawables` (Draw-Schätzung headless)
+ ├─ render.js      Tiers high|low|mobile anwenden (Schattencaster: `userData.smallCaster`, NPC `userData.npcCaster`), Composer (Bloom, GradeOutputPass: Grade, Streaks, Tone Mapping, sRGB, 3D-LUT, Korn, Lens-Dirt, Nitro-Unschärfe nur High, FXAA; MSAA aus der Basis-Pixel-Ratio, dynres baut die Kette nie neu) oder Direktausgabe (Mobile), dyn. Auflösung mit Frame-Budget (`setFrameBudget`: der 30-FPS-Cap hebt die Schwellen von dynres und Probe an), Himmel, Schatten-Snap im Lichtraum, Pause-Gate, `countDrawables` (Draw-Schätzung headless)
  │   ├─ render/quality.js    rein: Tier-Tabelle, Tier-Erkennung und 3-s-Probe, Post-Ketten-Plan, dyn. Auflösung, `frameTimeThresholds` (Schwellen relativ zum Frame-Cap), `markSmallCaster` (Laufzeit-Props lesen den Tier beim Spawn), Pause-Gate, 30-FPS-Cap
+ │   ├─ render/look.js       rein: Neon-Noir-Grade als geschlossene Formel, daraus 32^3-LUT und GLSL, Lens-Dirt
+ │   ├─ render/gradePass.js  der einzige Pass nach Render und Bloom
+ │   ├─ render/mobileLook.js Direktausgabe: Look und Vignette in CustomToneMapping, ein geteiltes Viewport-Uniform
+ │   ├─ render/environment.js Neon-Box für die PMREM-Env-Map (nur spiegelnde Materialien)
  │   ├─ render/materials.js  rein: Env-Map nur für spiegelnde Materialien (markReflective), setFadeOpacity (visible=false bei 0)
- │   └─ render/splats.js     instanzierte Boden-Decals in 2 Draws (additiv, multiplikativ) mit Typ-Registry: Polizei-Glow rot/blau (alle Tiers), Blob-Schatten und Scheinwerfer-Pool (Mobile)
+ │   ├─ render/reflection.js  planare Spiegelung der Leuchtteile auf nasser Straße (nur High, halbe Auflösung, 2 Draws), Asphalt-Shader-Zusatz
+ │   └─ render/splats.js     instanzierte Boden-Decals in 2 Draws (additiv, multiplikativ) mit Typ-Registry: Polizei-Glow rot/blau (alle Tiers), Blob-Schatten und Scheinwerfer-Pool (Mobile); Phase 8: feste Budgets je Gruppe (Polizei, Ziel, Sichtkegel reserviert), Kegel, Spiegel-Streifen, Schaufenster, Regenringe, Marker, Chevrons, Fächer
  ├─ world/         die Stadt (es gibt kein world.js mehr)
  │   ├─ world/build.js      `createWorld`: cityGen-Daten → Meshes, Props und Kollisionslisten; Gitter, Tag/Nacht-Visuals, Prop-Reset; schirmt den Zufallsstrom des Spiels ab
  │   ├─ world/buildContext.js  Zustand des laufenden Baus (Zufall, Mesh- und Prop-Builder, Fenster/Neon), von den Bau-Modulen geteilt
@@ -70,6 +75,22 @@ Das Datenmodell lebt in `state.js` (`createInitialState`, `applyProfile`, `profi
 
 Wer ein neues Gebäude-Material anlegt, muss `applyOcclusionFade` darauf anwenden (ein Test prüft die Stadt-Buckets).
 
+## Lichtstreifen, Lichtspuren und Shader-Prewarm (Phase 8)
+
+- **Lichtstreifen** (`vehicles.js`, `staticGeometry`): eine Leiste hinten liegt in der Rücklicht-Geometrie, eine vorn in der Scheinwerfer-Geometrie (damit auch im Licht-Mesh der LOD). Das Spielerauto hat zusätzlich zwei Linien an den Flanken in seiner Neonfarbe (`lights`-Mesh). Keine neuen Draws, keine neuen Silhouetten.
+- **`render/lightTrails.js`:** ein Mesh mit festem Pool (5 Plätze × 2 Bänder × 16 Punkte), 1 Draw für alle Spuren. Platz 0 ist der Spieler, die übrigen die nächsten Cops bis 60 m (Tier-Feld `trailCops`: High und Low 4, Mobile 0). Stärke aus dem Tempo (ab 7 m/s, voll ab 27 m/s), heller bei Nitro (1,8) und Bremsen (1,4); bei „weniger Bewegung“ kürzer (7 Punkte) und halb so hell. Geleert bei Sprüngen über 20 m, bei jedem Setzen des Spielers (`snapPlayerPose`: Reset, Teleport, Bench-Pose), bei Autowechsel, neuem Cop-Objekt und in Menü, Garage und Ergebnis. Ohne sichtbare Spur ist das Mesh unsichtbar.
+- **Prewarm** (`game/roadblocks.js`): `runtime.prewarm()` kompiliert neben den Polizei- und Sperren-Autos die ganze Szene (auch noch unsichtbare Objekte: Lichtspuren, Zielsäule, Hologramme) und auf High beide Programme der Spiegelung (`reflection.prewarm()`; das Stadt-Mesh wird erst bei Nässe gemergt, weil es die Nacht-Helligkeit dieses Moments einbackt).
+- **Mobile-Draws:** Die drei Dachaufbau-Batches sind auf Mobile ausgeblendet (Tier-Feld `roofObjects`, `userData.roofObject`), damit der Zuschlag im Rahmen bleibt.
+
+## Gebäude und Atmosphäre (Phase 8)
+
+- **Fenster:** bleiben Quads im Stadt-Mesh (kein Fassadenmuster im Shader: die Spiegelung nutzt dieselben Quads, und die Quads kosten nur zwei Dreiecke). `applyWindowFlicker` (`world/materials.js`) rechnet den Seed je Fenster aus dessen Mittelpunkt: etwa 3 % flackern wie ein Fernseher, 5 % gehen alle paar Sekunden aus und an. Uhr und Schalter liegen in `windowUniforms`; bei „weniger Bewegung“ steht alles.
+- **`world/streetDetails.js`** (rein): Dachaufbauten, Kantenleisten, Hologramm-Plätze und Gullydeckel, je aus einem eigenen Zufallsstrom. Ohne Kollision.
+- **Kantenleisten** liegen im Neon-Bucket und nur in Chunks, die schon ein Neon-Mesh haben (keine neuen Draws).
+- **Dachaufbauten:** `roofVent`, `roofTank`, `roofAc` über den Prop-Builder, ungeteilt (3 Draws, nicht auf Mobile), mit Verdeckungs-Fade. Die Geometrie ist Platzhalter für Phase 8b.
+- **Hologramme** (`world/holograms.js`): höchstens 12, ein InstancedMesh, additiver Scanline-Shader, an Südfassaden in Neon Core ab 4,6 m Höhe.
+- **Dampf** an Gullydeckeln kommt aus dem Rauch-Pool (Tier-Feld `streetSteam`: High und Low).
+
 ## Reine Logikmodule
 
 Diese Module kennen weder DOM noch Three.js und laufen in `npm test` headless:
@@ -83,7 +104,8 @@ Diese Module kennen weder DOM noch Three.js und laufen in `npm test` headless:
 | `world/anchors.js` | `getAnchors(city)` (gecacht je Stadt) → `world.anchors = {pois, missionPoints[district], tagSpots, bossSites, eventSpots, spawnNodes, playerSpawn}`, jede Id generatorstabil. Straßenanker liegen mittig auf Kanten der Linienstraßen und der Diagonale (innerhalb ihres Bezirks, mit `axis` und Graph-Kante `edge`); POIs tragen ihren Straßenzugang (`roadAccess`). `raceRoute` reiht Event-Spots zu Renn-Checkpoints. Nutzer: Jobs (Ziele, Boss-Sperren und -Transporter), Rennen, Events, Tags, POIs, Spielerstart |
 | `ai/police.js` | Straßengraph (`buildRoadGraph(city)` aus dem Stadtgraphen, oder ein Linien-Gitter) mit eigenem Suchzustand: CSR-Adjazenz, Binär-Heap als Open List, `Float32Array`-g/f-Scores und `Int32Array`-Eltern mit Generationszähler statt Reset, Gitter-Buckets (40 m) für `nearestNode`. `searchPath` (Knotenindizes in `graph.search.path`), `nearestNode` und `nextWaypoint` (schreibt in `graph.waypoint` oder `out`) allozieren nichts; `findPath` liefert die Route als Knotenliste. Sichtlinie (`hasLineOfSight`, in Zeitscheiben von `systems/police.js` aufgerufen) prüft Gebäude und Container-OBBs, `seesTarget` zusätzlich Deckungszonen (Garagen). `graph.covers` listet die Garagen mit ihrem nächsten Graphknoten (Daten für Phase 5) |
 | `data/jobs.js` | rein: Job-Typen (Kurier, Getaway, Heist, Konvoi-Überfall, Auto auf Bestellung), Boss-Aufträge, Modifier, `jobSlot(chainIndex, bossCounter, startDistrict)`, `startDistrictFor` (niedrigster Ruf oder Wahl per `runtime.setStartDistrict`), eigene Job-Namen für Old Town (`DISTRICT_JOB_TEXT`), Cash-Basis `jobPay` (getrennt vom Score), `resolveJob` (Ortsangaben "district", "far", "hideout"), Timer und Belohnung |
-| `game/jobPath.js`, `game/takedown.js` | rein: Weglänge über den Straßengraphen für den Job-Timer; Rammtreffer auf ein Zielfahrzeug (Konvoi, Konvoi-Event) |
+| `game/jobPath.js`, `game/takedown.js` | rein: Weglänge über den Straßengraphen für den Job-Timer und die nächsten Wegpunkte für die Boden-Chevrons (`updateRoute`, Puffer wiederverwendet); Rammtreffer auf ein Zielfahrzeug (Konvoi, Konvoi-Event) |
+| `game/targetGuide.js`, `game/sightCones.js` | Phase 8, nur im Run: Ziel (Rennen-Checkpoint, sonst Auftragsort, sonst Welt-Ereignis) als Lichtsäule (`render/targetColumn.js`, 1 Draw, blendet in Spielernähe aus), Marker und höchstens 3 Chevrons; Sichtfächer für höchstens 6 Cops mit Sichtlinie (`agent.los`) bis 40 m, nie für unenttarnte Zivilstreifen |
 | `scoring.js` | Combo-Multiplikator und -Timer, Heat-Abklingen, Zonenbesuche für Near-Miss und Close Call (zahlen erst beim Verlassen, ohne Kontakt), Stil-System (`STYLE`, `stepDriftTrail`, `inWake`, `linkStyle`) |
 | `ai/helicopter.js` | Hubschrauber (HELI-1): track/lost/reacquire, höchstens 15 m/s, Lichtkreis = Erkennungsfläche |
 | `core/scenario.js` | `?scenario=boxin`: Spieler in einer Garagenbucht (der Straßengraph hat keine Sackgassen), 3 Cops, Schritte vor dem ersten Bild, ohne Speichern |
@@ -97,7 +119,7 @@ Diese Module kennen weder DOM noch Three.js und laufen in `npm test` headless:
 | `onboarding.js`, `settings.js` | Tutorial-Schritte, Einstellungen mit Validierung |
 | `data/vehicles.js`, `vehicleParts.js` | Karosserie-Archetypen (Kontur, Kabine, Radlayout, auch Zweirad), Zivilflotte pro Bezirk (`CIVILIAN_TYPES`, `DISTRICT_FLEETS`, `PALETTES`, `pickCivilian`), Polizei-Looks (`POLICE_LOOKS`, `policeModelFor`, Zivilstreife mit verdeckten Lichtern), Rennrivalen (`pickRivalModels`), Teile-Bibliothek (Spoiler, Racks, Lichtbalken, Beds, Dachextras ...), Lichtstile, Felgenstile |
 | `util/math.js` | `clamp`, `wrapAngle`, `turnToward`, Achsen-Helfer |
-| `render/splats.js` | `registerSplatType(id, { layer, shape, color, intensity })`, `createSplats(scene)` → `begin()`, `push(type, x, z, yaw, width, length, intensity)`, `end()`, `setDensity(d)` (Mobile 0,5). Allokationsfrei, schreibt direkt in die Instanz-Matrizen |
+| `render/splats.js` | `registerSplatType(id, { layer, shape, color, intensity, group })`, `SPLAT_BUDGETS`, `pushTable`, `pushAhead`, `pushFan`, `pushDecals`, `pushStreaks`, `pushRainRings`, `createSplats(scene)` → `begin()`, `push(type, x, z, yaw, width, length, intensity)`, `end()`, `setDensity(d)` (Mobile 0,5). Allokationsfrei, schreibt direkt in die Instanz-Matrizen |
 | `vehicles.js` (NPC-Teile) | NPCs: Lack (Schatten), Glas, Details (Trim/Stoßstangen/Akzente vertexfarbig gemergt), Scheinwerfer (`setNpcHeadlightLevel`, eine Materialinstanz pro Farbe), Rücklicht (`tail:off`/`tail:on` geteilt), Neon, Räder (ein gecachtes Mesh, 2 Gruppen), Lichtkegel; Polizei + Rot/Blau-Blitzer in 2 Phasengruppen (`updateSirenMaterials` einmal pro Frame). LOD: ein vertexfarbiger Körper + ein Licht-Mesh, gecacht pro Archetyp und Look. Statische NPC-Teile mit `matrixAutoUpdate = false` |
 | `effects.js` (`createParticlePool`) | SoA-Pool: ein Float32Array pro Feld, `spawn()` (voll: Ringindex überschreibt), `kill(i)` (Swap-Remove), `setLimit()` je Tier; Kapazität einmal auf das größte Tier (`PARTICLE_CAPACITY_MAX`) |
 | `core/loop.js` | Fester Takt: `createFixedLoop({ step, savePrev })` führt pro Frame ganze 1/60-s-Schritte aus und ruft vor jedem `savePrev()` (prev = cur für Spieler, Verkehr, Polizei, Rivalen, Event-Mover, Boss-Transporter); `alpha()` = Rest/Schritt. `interpolatePose` (Winkel über den kürzesten Weg, kein Lerp über 20 m), `savePose` (auch nach jedem Spawn, Teleport und Recycle), `createFrameTrace` (F3: Schritte/Frame, Mesh-Bewegung). Die Schritte schreiben keine Auto-Meshes, das macht nur `syncVisuals`; `state.renderPose` ist die gezeichnete Spielerpose für Kamera, Audio-Listener und Schatten |

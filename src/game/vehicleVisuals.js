@@ -4,6 +4,8 @@ import { inRun } from "../core/screens.js";
 import { markShared } from "../effects.js";
 import { pickSirenTargets } from "../ai/policeRoles.js";
 import { NPC_LOD_HYSTERESIS, npcLodLevel } from "../render/quality.js";
+import { createLightTrails } from "../render/lightTrails.js";
+import { registerSplatType, splatType } from "../render/splats.js";
 import { currentLook } from "../state.js";
 import { distanceSq, wrapAngle } from "../util/math.js";
 import {
@@ -19,6 +21,13 @@ const POLICE_GLOW_RADIUS = 45;
 const BLOB_SHADOW_RADIUS = 48;
 // Cars the NPC detail ranking can hold (traffic and police); the slot after them carries the threshold.
 const FULL_REACH = 64;
+// Phase 8 decals: shop windows and neon streaks near the player, streaks of car lights only closer (m).
+const SHOP_RADIUS_SQ = 60 * 60;
+const STREAK_RADIUS_SQ = 55 * 55;
+const CAR_STREAK_RADIUS = 40;
+const REFLECTED_CAR_RADIUS = 90;
+// Rain ripples tile the ground around the player in squares of this size (m).
+const RAIN_SPAN = 44;
 // Lamp pools are drawn for lamps within LAMP_POOL.radius of the drawn player (squared once, not per frame).
 const LAMP_POOL_RADIUS_SQ = LAMP_POOL.radius * LAMP_POOL.radius;
 // NPC skid marks: a cop turning harder than this lateral acceleration (m/s^2) above SKID_MIN_SPEED leaves marks,
@@ -45,11 +54,27 @@ export function createLampPoolTable(lamps) {
     return { xz, types, lamps: lamps.slice() };
 }
 
+/** The lamps' reflection streak types (one per tint, group lampReflection), in the order of the lamp table. */
+function createLampStreakTypes(lamps) {
+    return lamps.map((lamp) => {
+        const id = `lampStreak:${lamp.color}`;
+        if (!splatType(id)) registerSplatType(id, { layer: "add", shape: "streak", color: lamp.color, intensity: 0.5, group: "lampReflection" });
+        return id;
+    });
+}
+
 /** Per-frame looks of the cars: wheels, body, beacons, NPC LOD, nitro flame, ground splats and skid marks. */
 export function createVehicleVisuals(ctx) {
-    const { world, state, effects, splats, post, playerCar, renderPose, systems } = ctx;
+    const { world, state, effects, splats, post, playerCar, renderPose, systems, camera } = ctx;
     const { traffic, police, eventPickups } = ctx.entities;
     const lampPools = createLampPoolTable(world.lamps ?? []);
+    const lampStreaks = createLampStreakTypes(lampPools.lamps);
+    // The reflection pass keeps the city's emitters; only the high tier ever renders them.
+    if (world.reflection) post.getReflection?.()?.setSource(world.reflection);
+    let reflectionSource = null;
+    // This frame: the planar reflection to fill (high and wet) and the strength of the splat streaks (else).
+    let mirror = null;
+    let streakWet = 0;
 
     const flameMaterial = new THREE.MeshBasicMaterial({
         color: new THREE.Color(0.5, 1.8, 3.2),
@@ -75,6 +100,20 @@ export function createVehicleVisuals(ctx) {
         return flame;
     });
     let trailTimer = 0;
+
+    // Light trails behind the tail lights (one draw for the player and the nearest cops).
+    const lightTrails = createLightTrails(ctx.scene);
+    const trailFrame = { player: playerCar, speed: 0, nitro: false, braking: false, police, cops: 0, reduced: false };
+
+    function updateLightTrails(dt, q) {
+        if (!inRun(state.screen)) return lightTrails.clear();
+        trailFrame.speed = state.player.speed;
+        trailFrame.nitro = Boolean(state.player.nitroActive);
+        trailFrame.braking = Boolean(state.player.braking);
+        trailFrame.cops = q.trailCops ?? 0;
+        trailFrame.reduced = Boolean(state.settings?.reducedMotion);
+        lightTrails.update(dt, trailFrame);
+    }
 
     function updateNitroFlame(dt) {
         const model = playerCar.userData.model;
@@ -120,8 +159,9 @@ export function createVehicleVisuals(ctx) {
             tunedVersion = state.upgradeVersion ?? 0;
             applyTuning(playerCar, state.upgrades, state.unlocks.includes(NEON_UNLOCK));
         }
-        // Permanent night: NPC beam decals, NPC headlights and the player's headlight are always fully on.
-        setHeadlightBeamLevel(1);
+        // Permanent night: NPC headlights and the player's headlight are always fully on. The NPC road light is a
+        // splat cone (Phase 8), so the per-car beam decals of the models stay off.
+        setHeadlightBeamLevel(0);
         setNpcHeadlightLevel(1);
         const seconds = performance.now() / 1000;
         updateSirenMaterials(seconds);
@@ -141,12 +181,14 @@ export function createVehicleVisuals(ctx) {
         visualOpts.tilt = false;
         visualOpts.accel = null;
         updateNitroFlame(dt);
+        updateLightTrails(dt, q);
 
-        splats.setDensity(q.splatDensity ?? 1);
-        splats.begin();
+        beginSplats(q);
         const blobs = !(q.shadowMap > 0);
         if (blobs) pushBlobShadow(playerCar);
         if (!q.playerSpot) pushHeadlightPool();
+        else splats.pushAhead("headlightCone", playerCar, 7, 16);
+        lightCar(playerCar, 0, 0);
         const lodDist = q.npcLodDist;
         rankNearestCars(q.maxFullNpc);
         for (let i = 0; i < traffic.length; i += 1) {
@@ -168,9 +210,50 @@ export function createVehicleVisuals(ctx) {
             const reach = npcRanks[traffic.length + i] <= npcRanks[FULL_REACH] ? lodDist : 0;
             visualizeNpc(agent.mesh, dt, agent.speed ?? 0, (agent.speed ?? 0) < 1.5, reach, blobs);
         }
-        pushPoliceGlows(seconds);
-        // Last: a full layer drops lamp pools before police glow.
+        finishSplats(q, seconds, dt);
+    }
+
+    /** Opens the frame's splats and decides how the wet road reflects: the planar pass or splat streaks. */
+    function beginSplats(q) {
+        splats.setDensity(q.splatDensity ?? 1);
+        splats.begin();
+        const wet = state.weather?.wetness ?? 0;
+        const reflection = q.reflection > 0 ? post.getReflection?.() ?? null : null;
+        if (reflection && reflection !== reflectionSource && world.reflection) {
+            reflection.setSource(world.reflection);
+            reflectionSource = reflection;
+        }
+        mirror = reflection && wet > 0 ? reflection : null;
+        mirror?.begin();
+        streakWet = q.reflection > 0 || !(wet > 0.01) ? 0 : wet;
+    }
+
+    /**
+     * The splats after the cars, in priority order (police glow is reserved anyway, render/splats.js): police,
+     * lamp pools, reflection streaks under lamps and signs, police flashes, shop windows, rain ripples.
+     */
+    function finishSplats(q, seconds, dt = 0) {
+        // Both are empty outside a run.
+        systems.targetGuide.draw(dt, seconds);
+        systems.sightCones.draw();
+        const steady = Boolean(state.settings?.reducedMotion);
+        const count = pickSirenTargets(police, renderPose, glowTargets);
+        for (let i = 0; i < count; i += 1) pushPoliceGlow(glowTargets[i].mesh, seconds, steady);
         pushLampPools();
+        if (streakWet > 0) {
+            splats.pushStreaks(lampStreaks, lampPools.xz, lampPools.lamps, renderPose.x, renderPose.z, STREAK_RADIUS_SQ, camera.position.x, camera.position.z, 1.5, 7, streakWet);
+            const neon = world.neonStreaks;
+            if (neon) splats.pushStreaks(neon.types, neon.xz, null, renderPose.x, renderPose.z, STREAK_RADIUS_SQ, camera.position.x, camera.position.z, 2.2, 6, streakWet);
+        }
+        if (!steady) for (let i = 0; i < count; i += 1) pushPoliceFlash(glowTargets[i].mesh, seconds);
+        const shops = world.shopGlows;
+        if (shops) splats.pushDecals(shops.types, shops.rows, renderPose.x, renderPose.z, SHOP_RADIUS_SQ);
+        const mode = state.weather?.mode;
+        if (!steady && q.rainRings > 0 && (mode === "rain" || mode === "storm")) {
+            splats.pushRainRings(q.rainRings, seconds, renderPose.x, renderPose.z, RAIN_SPAN, state.weather.wetness ?? 1);
+        }
+        mirror?.end(renderPose.x, renderPose.z);
+        mirror = null;
         splats.end();
     }
 
@@ -206,17 +289,75 @@ export function createVehicleVisuals(ctx) {
     function updateIdleSplats() {
         const q = post.getQualityConfig();
         const seconds = performance.now() / 1000;
-        splats.setDensity(q.splatDensity ?? 1);
-        splats.begin();
+        lightTrails.clear();
+        // As in the run: the NPC road light is the splat cone, not the models' beam decals.
+        setHeadlightBeamLevel(0);
+        beginSplats(q);
+        lightCar(playerCar, 0, 0);
+        if (mirror || streakWet > 0) {
+            for (let i = 0; i < traffic.length; i += 1) lightIdleCar(traffic[i].mesh, 0);
+            for (let i = 0; i < police.length; i += 1) lightIdleCar(police[i].mesh, beaconOf(police[i].mesh, seconds));
+        }
         if (!(q.shadowMap > 0)) {
             pushBlobShadow(playerCar);
             pushIdleBlobs(traffic);
             pushIdleBlobs(police);
         }
         if (!q.playerSpot) pushHeadlightPool();
-        pushPoliceGlows(seconds);
-        pushLampPools();
-        splats.end();
+        else {
+            pushIdleCones(traffic, q.npcLodDist);
+            pushIdleCones(police, q.npcLodDist);
+        }
+        finishSplats(q, seconds);
+    }
+
+    function lightIdleCar(mesh, beacon) {
+        const dx = mesh.position.x - renderPose.x;
+        const dz = mesh.position.z - renderPose.z;
+        lightCar(mesh, Math.sqrt(dx * dx + dz * dz), beacon);
+    }
+
+    /** 0 = no lit beacon, 1 = red, 2 = blue (steady per phase group with reduced motion). */
+    function beaconOf(mesh, seconds) {
+        const parts = mesh.userData.parts;
+        if (!parts?.revealed || !parts.siren) return 0;
+        const phase = parts.siren.phase ?? 0;
+        if (state.settings?.reducedMotion) return phase % 2 === 0 ? 1 : 2;
+        return sirenRedLit(seconds, phase) ? 1 : 2;
+    }
+
+    /**
+     * The car's lights on the wet road: boxes in the planar reflection, or a streak towards the camera (head or
+     * siren colour in front, tail behind) on the tiers without it.
+     */
+    function lightCar(mesh, distance, beacon) {
+        if (mirror) {
+            if (distance < REFLECTED_CAR_RADIUS) mirror.addCar(mesh, beacon);
+            return;
+        }
+        const model = mesh.userData.model;
+        if (!(streakWet > 0) || distance > CAR_STREAK_RADIUS || !model) return;
+        const s = Math.sin(mesh.rotation.y) * model.length * 0.5;
+        const c = Math.cos(mesh.rotation.y) * model.length * 0.5;
+        const head = beacon === 1 ? "sirenStreakRed" : beacon === 2 ? "sirenStreakBlue" : "headStreak";
+        pushStreak(head, mesh.position.x + s, mesh.position.z + c, 6);
+        pushStreak("tailStreak", mesh.position.x - s, mesh.position.z - c, 4.5);
+    }
+
+    function pushStreak(type, x, z, length) {
+        const yaw = Math.atan2(camera.position.x - x, camera.position.z - z);
+        splats.push(type, x + Math.sin(yaw) * length * 0.5, z + Math.cos(yaw) * length * 0.5, yaw, 1.7, length, streakWet);
+    }
+
+    /** Road light of the near, fully drawn standing cars (idle screens; the run uses visualizeNpc). */
+    function pushIdleCones(agents, radius) {
+        for (let i = 0; i < agents.length; i += 1) {
+            const mesh = agents[i].mesh;
+            if (!mesh.visible || mesh.userData.parts?.lod !== "full") continue;
+            const dx = mesh.position.x - renderPose.x;
+            const dz = mesh.position.z - renderPose.z;
+            if (dx * dx + dz * dz < radius * radius) splats.pushAhead("npcCone", mesh, 3.4, 8);
+        }
     }
 
     /** Blob shadows of standing NPC cars near the drawn player (idle screens; the run uses visualizeNpc). */
@@ -248,6 +389,9 @@ export function createVehicleVisuals(ctx) {
         visualOpts.braking = braking;
         updateCarVisuals(mesh, dt, visualOpts);
         if (blobs && distance < BLOB_SHADOW_RADIUS) pushBlobShadow(mesh);
+        // Desktop (with the headlight spot): the near, fully drawn cars light the road ahead.
+        if (parts?.lod === "full" && post.getQualityConfig().playerSpot) splats.pushAhead("npcCone", mesh, 3.4, 8);
+        if (mirror || streakWet > 0) lightCar(mesh, distance, beaconOf(mesh, performance.now() / 1000));
         return distance;
     }
 
@@ -266,24 +410,32 @@ export function createVehicleVisuals(ctx) {
         splats.push("headlight", playerCar.position.x + Math.sin(rotation) * ahead, playerCar.position.z + Math.cos(rotation) * ahead, rotation, 6.5, length, 1);
     }
 
-    /** The glow of the same cops the siren follows (no unrevealed, leaving or patrolling ones), nearest first. */
-    function pushPoliceGlows(seconds) {
-        const count = pickSirenTargets(police, renderPose, glowTargets);
-        for (let i = 0; i < count; i += 1) {
-            const mesh = glowTargets[i].mesh;
-            const dx = mesh.position.x - renderPose.x;
-            const dz = mesh.position.z - renderPose.z;
-            pushPoliceGlow(mesh, Math.sqrt(dx * dx + dz * dz), seconds);
-        }
+    /**
+     * Red/blue ground glow under every revealed cop near the player (the same cops the siren follows), flashing
+     * with its beacon phase group; steady in one colour with reduced motion.
+     */
+    function pushPoliceGlow(mesh, seconds, steady) {
+        const parts = mesh.userData.parts;
+        if (!parts?.revealed) return;
+        const dx = mesh.position.x - renderPose.x;
+        const dz = mesh.position.z - renderPose.z;
+        if (dx * dx + dz * dz > POLICE_GLOW_RADIUS * POLICE_GLOW_RADIUS) return;
+        const phase = parts.siren?.phase ?? 0;
+        const red = steady ? phase % 2 === 0 : sirenRedLit(seconds, phase);
+        splats.push(red ? "policeRed" : "policeBlue", mesh.position.x, mesh.position.z, 0, 7.5, 7.5, steady ? 0.7 : 0.55 + 0.45 * sirenPulse(seconds, phase));
     }
 
-    /** Red/blue ground glow under every revealed cop near the player, flashing with its beacon phase group. */
-    function pushPoliceGlow(mesh, distance, seconds) {
+    /** A short double strobe on top of the glow, at the roof bar: two flashes, then dark. */
+    function pushPoliceFlash(mesh, seconds) {
         const parts = mesh.userData.parts;
-        if (!parts?.revealed || distance > POLICE_GLOW_RADIUS) return;
+        if (!parts?.revealed) return;
+        const dx = mesh.position.x - renderPose.x;
+        const dz = mesh.position.z - renderPose.z;
+        if (dx * dx + dz * dz > POLICE_GLOW_RADIUS * POLICE_GLOW_RADIUS) return;
         const phase = parts.siren?.phase ?? 0;
-        const type = sirenRedLit(seconds, phase) ? "policeRed" : "policeBlue";
-        splats.push(type, mesh.position.x, mesh.position.z, 0, 7.5, 7.5, 0.55 + 0.45 * sirenPulse(seconds, phase));
+        const beat = (seconds * 2.3 + phase * 0.5) % 1;
+        if (!(beat < 0.1 || (beat > 0.2 && beat < 0.3))) return;
+        splats.push(sirenRedLit(seconds, phase) ? "policeFlashRed" : "policeFlashBlue", mesh.position.x, mesh.position.z, 0, 3.6, 3.6, 1);
     }
 
     /** NPC skid marks within the tier radius (high 30 m, low 20 m, mobile none): hard-turning cops, shoved traffic. */
@@ -312,5 +464,5 @@ export function createVehicleVisuals(ctx) {
         effects.addSkid(body.x - Math.sin(body.rotation) * back, body.z - Math.cos(body.rotation) * back, body.rotation, (model?.width ?? 1.9) * 0.45, 0.24, body);
     }
 
-    return { updateVehicleVisuals, updateIdleSplats, emitNpcSkids };
+    return { updateVehicleVisuals, updateIdleSplats, emitNpcSkids, lightTrails };
 }

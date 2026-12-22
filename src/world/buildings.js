@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { NEON_COLORS, addDecor, build, flatSurface } from "./buildContext.js";
 import { CHUNK_SIZE, scaleUv } from "./cityMesh.js";
 import { OVERLAYS } from "./heights.js";
+import { WINDOW_SIZE } from "./materials.js";
 
 /** Buildings and garages into the city mesh, with their window and neon quads. */
 
@@ -113,19 +114,25 @@ export function createBuilding(record) {
 /**
  * Windows and neon signs of all buildings into the city mesh (unlit, vertex colour; level set per frame). The
  * quads are written straight into one geometry per 80 m chunk (tens of thousands of windows: no geometry per
- * window), each quad keeping its own vertex colour.
+ * window), each quad keeping its own vertex colour. `strips` (edge light strips) join the neon quads, but only
+ * in chunks that have a neon mesh anyway, so they never add a draw.
  */
-export function flushBuildingEmitters() {
-    for (const [items, material, w, h] of [[build.sink.windows, build.windowMaterial, 0.55, 0.85], [build.sink.neon, build.neonMaterial, 1, 1]]) {
+export function flushBuildingEmitters(strips = []) {
+    for (const [items, material, w, h, extra] of [[build.sink.windows, build.windowMaterial, WINDOW_SIZE.width, WINDOW_SIZE.height, []], [build.sink.neon, build.neonMaterial, 1, 1, strips]]) {
         const cells = new Map();
         for (const item of items) {
-            const key = `${Math.floor(item.x / CHUNK_SIZE)},${Math.floor(item.z / CHUNK_SIZE)}`;
+            const key = cellKey(item);
             let list = cells.get(key);
             if (!list) cells.set(key, (list = []));
             list.push(item);
         }
+        for (const item of extra) cells.get(cellKey(item))?.push(item);
         for (const list of cells.values()) build.mesh.addGeometry(material, quadBatch(list, w, h), {}, { count: false });
     }
+}
+
+function cellKey(item) {
+    return `${Math.floor(item.x / CHUNK_SIZE)},${Math.floor(item.z / CHUNK_SIZE)}`;
 }
 
 /** Vertical quads (w x h, scaled by sx/sy, facing +z turned by ry) with per-quad colour, as one geometry. */

@@ -1,4 +1,3 @@
-import * as THREE from "three";
 import { CAR_MODELS, CONFIG, RACE } from "../config.js";
 import { nextWaypoint, nearestNode } from "../ai/police.js";
 import { clamp, turnToward, wrapAngle } from "../util/math.js";
@@ -15,13 +14,6 @@ export function createRaceSystem({
     addCash, addReputation, addScore, refreshProgress, notify, spawnPopup, updateWanted,
 }) {
     // ---- Street race: start ring -> 4 checkpoints against 2 AI rivals. -------------------------------
-    const raceMarker = new THREE.Mesh(
-        new THREE.TorusGeometry(RACE.radius * 0.8, 0.28, 10, 36).rotateX(Math.PI / 2),
-        new THREE.MeshBasicMaterial({ color: new THREE.Color(0.5, 2.4, 1.2), transparent: true, opacity: 0.85 })
-    );
-    raceMarker.visible = false;
-    scene.add(raceMarker);
-
     function start(event) {
         const district = getDistrictAt(event.x, event.z);
         const hub = nearestNode(roadGraph, event.x, event.z);
@@ -46,7 +38,6 @@ export function createRaceSystem({
         }
         state.race = { active: true, checkpoints, racers, player: { index: 0 }, order: [], timer: RACE.timeLimit, districtId: district.id };
         updateWanted(state.wanted.level + 1);
-        raceMarker.visible = true;
         spawnPopup("RENNEN!", "race");
         notify(`Illegales Rennen in ${district.name}: ${RACE.checkpoints} Checkpoints, ${RACE.rivals} Rivalen. Sei Erster!`, { priority: "critical", duration: 3.5, key: "race" });
         audio?.mission?.();
@@ -77,9 +68,8 @@ export function createRaceSystem({
         const total = race.checkpoints.length;
 
         const next = race.checkpoints[race.player.index];
+        // The checkpoint is marked in the world by game/targetGuide.js.
         if (next) {
-            raceMarker.position.set(next.x, 0.5, next.z);
-            raceMarker.rotation.y += dt * 1.5;
             if (distanceTo(next.x, next.z) < RACE.radius) {
                 race.player.index += 1;
                 audio?.nearMiss?.();
@@ -133,7 +123,6 @@ export function createRaceSystem({
         const race = state.race;
         if (!race) return;
         for (const racer of race.racers) removeMesh(racer.mesh);
-        raceMarker.visible = false;
         state.race = null;
         if (silent) return;
         const payout = RACE.payouts[place - 1];

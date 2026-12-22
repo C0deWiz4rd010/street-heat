@@ -725,3 +725,69 @@ Phase 8 misst ihren Zuschlag (+15 high, +5 mobile) gegen diese Zahlen.
 ### Build (`npm run build`)
 
 `index-*.js` 461,88 kB (gzip 170,71; 6c: 439,34 / 161,21), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,40 kB (1,60), `index-*.css` 29,43 kB (6,56).
+
+## Phase 8 (Neon-Noir-Look)
+
+Gemessen am 2026-12-22 (Node 24.17), Vergleich mit den Tabellen von Phase 7 (`5fa103e`).
+
+### Bench-Posen im Browser-Pane (`?bench=…&mode=poses&seed=1337&dynres=0&audiotest&tier=…`, 1280×720)
+
+| Szene / Tier | Haupt-Calls Ø / max | Phase 7 | Schatten max | Dreiecke max |
+|---|---|---|---|---|
+| core high | 178,5 / 209 | 181 / 212 | 54 | 62 080 |
+| core low | 152,75 / 177 | 151 / 175 | 9 | 52 536 |
+| core mobile | 123,5 / 146 | 121 / 144 | 0 | 41 074 |
+| docks high | 135 / 165 | 134 / 165 | 34 | 39 634 |
+| docks low | 112 / 136 | 110 / 134 | 11 | 34 452 |
+| docks mobile | 86,75 / 106 | 85 / 104 | 0 | 24 230 |
+| menu high | 167 / 172 | 168 / 173 | 35 | 47 618 |
+| menu low | 153 / 158 | 152 / 157 | 8 | 44 508 |
+| menu mobile | 130 / 136 | 129 / 135 | 0 | 35 670 |
+
+- Die Grenzen der Phase (+15 auf High, +5 auf Mobile) sind in allen drei Szenen eingehalten: High höchstens +1, Mobile höchstens +2,5.
+- Ein erster Lauf lag auf Mobile darüber (`core` 126,5 / 149, `docks` 91,25 / 112, `menu` 133 / 139). Deshalb sind die Dachaufbauten (3 Draws) auf Mobile ausgeblendet.
+- Nicht erreicht bleiben die Gesamtbudgets, die schon Phase 7 verfehlt hat: `core` mobile 146 (Budget 110) und `core` low in der Spitze 177 (Budget 160).
+- Dreiecke steigen (core high 52 730 → 62 080), liegen weit unter dem Budget.
+- Eine nasse Spiegelung kostet auf High zusätzlich 2 Calls (die Bench-Posen oben sind in `core` trocken gemessen).
+
+Headless (`npm test`, Spitzen der Bench-Posen): core high 185, core low 157, core mobile 134, docks high 147, docks low 122, docks mobile 105. Die Testgrenzen sind unverändert (250 / 160 / 140).
+
+### Programme und Prewarm (Browser-Pane)
+
+High: 57 Programme nach dem Laden, danach unverändert 57 nach Fahrt, Regen, Heat 4 und gesetztem Ziel. Mobile: 42 und 42. Keine Konsolenfehler, `gl.getError()` 0.
+
+### Allokationen (3600 Schritte, 0 GCs im Fenster)
+
+| Stand | Steady KB | mit Spawns KB |
+|---|---|---|
+| 7 | 213 654 | 269 283 |
+| 8 | 225 137 | 281 009 |
+
++5,4 % und +4,4 % (Spiegel-Streifen und Kegel, Zielführung und Sichtkegel, Dampf, Lichtspuren). Die Grenzen (230 und 285 MB) sind unverändert, der Abstand ist aber klein geworden. Die TODO-Ziele (64 KB, 256 KB) bleiben offen. `GOLDEN_HASHES` sind unverändert.
+
+### Abweichungen vom Plan
+
+- Mobile zeigt keine Dachaufbauten und nur die Lichtspur des Spielers.
+- Die Fenster bleiben Quads mit Flackern im Shader, es gibt kein prozedurales Fassadenmuster.
+- Die Spiegelung hat eine eigene kleine Szene statt einer Ebene und kennt keine Gebäudekörper: Fenster hinter einem anderen Gebäude können durchscheinen.
+- Keine neuen Fahrzeug-Silhouetten (Phase 8b).
+- Die direkte Ausgabe auf Mobile nutzt statt einer LUT die geschlossene Formel des Gradings und eine neue Vignette in `CustomToneMapping`.
+- Die Chevrons liegen in festen Abständen (10, 19, 28 m) entlang der Route statt auf den Wegpunkten.
+- Die Sichtfächer der Cops zeigen auf den Spieler, nicht in Blickrichtung des Cops.
+- Die Lichtkegel-Decals der NPC-Modelle sind durch Kegel-Splats ersetzt.
+
+### Sichtprüfung im Pane (1280×720, Seed 1337, Vergleich mit `5fa103e` lokal)
+
+- Angesehen auf High und Mobile: nasse Straße mit Neonlampe und Zielring samt Säule und Chevrons. High zusätzlich: Fahrt mit aktivem Nitro.
+- Zielring, Säule und Chevrons sind auf beiden Stufen gut zu erkennen. Die Straße auf Mobile ist so dunkel wie in Phase 7, eine stärkere Vignette fällt nicht auf.
+- Die Speed-Streifen bei Nitro gab es schon in Phase 7. Radial-Unschärfe ist bei Nitro am Bildrand zu sehen, das Auto bleibt scharf. Lens-Dirt ist in den Standbildern nicht erkennbar und damit **ungeprüft**.
+- Die Spiegelung wurde nach dieser Prüfung geändert: sechs Abtastungen aus den unscharfen Mip-Stufen statt drei scharfer. Vorher zerfielen die Fensterreihen auf der nassen Straße in ein Konfettimuster. Die Zahl der Calls bleibt gleich, der Shader kostet auf High mehr Füllrate (nicht gemessen).
+- Low bei Regen und eine Verfolgung auf High sind angesehen. Nicht angesehen: Nitro auf Mobile. Die Phase-7-Vergleichsbilder decken Regen (High, Mobile) und Nitro (High) ab, nicht den Zielring.
+
+### Nur im Pane bzw. gar nicht geprüft
+
+Das Pane rendert in Software: keine Frame-Zeiten. Stärke von Spiegelung, Lichtkegeln, Lichtspuren, Lens-Dirt und Nitro-Unschärfe muss auf echter Hardware beurteilt werden.
+
+### Build (`npm run build`)
+
+`index-*.js` 499,20 kB (gzip 184,96; Phase 7: 461,88 / 170,71), `three-*.js` 516,17 kB (131,40), `bench-*.js` 3,40 kB (1,61), `index-*.css` 29,43 kB (6,56).

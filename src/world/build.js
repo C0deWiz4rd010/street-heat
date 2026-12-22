@@ -4,16 +4,19 @@ import { markShared } from "../effects.js";
 import { mulberry32, skipRandom, withPrivateRandom } from "../core/rng.js";
 import { setFadeOpacity } from "../render/materials.js";
 import { getAnchors } from "./anchors.js";
-import { addDecor, build, flatSurface } from "./buildContext.js";
+import { NEON_COLORS, addDecor, build, flatSurface } from "./buildContext.js";
 import { addGarage, addGarageWall, createBuilding, flushBuildingEmitters } from "./buildings.js";
+import { createNeonStreakTable, createShopTable } from "./wetLights.js";
 import { BUILDING_PAD, CITY_EDGE, CITY_HALF, CITY_SEED, getCity } from "./cityGen.js";
 import { CHUNK_SIZE, createCityMeshBuilder } from "./cityMesh.js";
 import { buildGrid, createObb } from "./collision.js";
 import { applyOcclusionFade } from "./occlusionShader.js";
 import { HEIGHTS, OVERLAYS, setSurfaceCity, surfaceHeightAt } from "./heights.js";
-import { createCityBuckets, createDistrictMaterials, createWaterMaterial } from "./materials.js";
+import { applyWindowFlicker, createCityBuckets, createDistrictMaterials, createWaterMaterial, windowUniforms } from "./materials.js";
 import { createProp, defineProps } from "./propKinds.js";
 import { createPropBuilder } from "./props.js";
+import { createHolograms } from "./holograms.js";
+import { createEdgeStrips, createHologramSpots, createManholes, createRoofProps } from "./streetDetails.js";
 import { createContainerStack, addPipe, createLandmarkTower, createPoiMarker, createShip, createSmokestack } from "./structures.js";
 import { addBlockSurfaces, addHazardStripe, addRoads } from "./surfaces.js";
 import { addWater } from "./water.js";
@@ -57,6 +60,7 @@ function buildWorld(scene, sharedMaterials) {
     build.windowMaterial.userData.cityMerge = "self";
     build.neonMaterial = new THREE.MeshBasicMaterial({ name: "city:neon", color: "#ffffff", vertexColors: true, side: THREE.DoubleSide });
     build.neonMaterial.userData.cityMerge = "self";
+    applyWindowFlicker(build.windowMaterial);
     applyOcclusionFade(build.windowMaterial);
     applyOcclusionFade(build.neonMaterial);
     const buildings = [];
@@ -93,6 +97,11 @@ function buildWorld(scene, sharedMaterials) {
         buildings.push({ x: record.x, z: record.z, hw: record.w / 2 + BUILDING_PAD, hd: record.d / 2 + BUILDING_PAD, h: record.h });
     }
     for (const garage of city.garages) addGarage(garage);
+    // Phase 8 details, each from its own private stream (world/streetDetails.js): no collision, nothing of the
+    // build stream drawn.
+    for (const roof of createRoofProps(city)) addDecor(roof.part, roof);
+    const manholes = createManholes(city);
+    for (const manhole of manholes) addManhole(manhole);
     for (const record of city.props) {
         const obstacle = createProp(record, districtMaterials);
         if (obstacle) obstacles.push(obstacle);
@@ -121,7 +130,13 @@ function buildWorld(scene, sharedMaterials) {
     const builtProps = build.props.build(scene);
     objects.push(builtProps.group);
     build.props = null;
-    flushBuildingEmitters();
+    // Fixed ground light of Phase 8: reflection streaks under the neon signs, the glow of shop windows.
+    const neonStreaks = createNeonStreakTable(build.sink.neon);
+    const shopGlows = createShopTable(city.buildings);
+    flushBuildingEmitters(createEdgeStrips(city, NEON_COLORS));
+    const holograms = createHolograms(createHologramSpots(city, NEON_COLORS));
+    scene.add(holograms.mesh);
+    objects.push(holograms.mesh);
     const cityMesh = build.mesh.build(scene);
     objects.push(cityMesh.group);
     build.mesh = null;
@@ -130,13 +145,23 @@ function buildWorld(scene, sharedMaterials) {
     const windows = build.windowMaterial;
     const neonSigns = build.neonMaterial;
     const waterBump = waterMaterial.bumpMap;
+    const lamps = obstacles.filter((obstacle) => obstacle.type === "lamp");
+    // What the planar reflection mirrors (render/reflection.js): windows and neon, lamp bulbs and roof beacons.
+    const reflection = createReflectionSource(cityMesh.meshes, [windows, neonSigns], lamps, builtProps.batches);
     let visualTime = 0;
     const WINDOW_DAY = new THREE.Color(0.3, 0.42, 0.52);
     const WINDOW_NIGHT = new THREE.Color(2.4, 2.4, 2.4);
 
-    /** night: 0 (day) .. 1 (night), wet: 0 .. 1. Cheap enough to call every frame. */
-    function updateVisuals(dt, night, wet) {
+    /**
+     * night: 0 (day) .. 1 (night), wet: 0 .. 1, still: reduced motion (no window flicker, frozen holograms). Cheap
+     * enough to call every frame.
+     */
+    function updateVisuals(dt, night, wet, still = false) {
         visualTime += dt;
+        // Wrapped: the shader hashes this clock, which must stay small.
+        windowUniforms.uWindowTime.value = visualTime % 3600;
+        windowUniforms.uWindowMotion.value = still ? 0 : 1;
+        holograms.update(visualTime % 3600, still);
         waterBump.offset.set(visualTime * 0.012, visualTime * 0.02);
         windows.color.copy(WINDOW_DAY).lerp(WINDOW_NIGHT, night);
         const neon = 0.08 + night * 1.5;
@@ -158,7 +183,6 @@ function buildWorld(scene, sharedMaterials) {
         // Margin 8 like the props: the crane cover check (game/cover.js) looks 7.2 m around a dock stack.
         obbs: buildGrid(obbs, 8),
     };
-    const lamps = obstacles.filter((obstacle) => obstacle.type === "lamp");
 
     /** A destroyed prop leaves the picture (instances scaled to 0) but keeps its slot and its grid entry. */
     function hideObstacle(obstacle) {
@@ -184,5 +208,30 @@ function buildWorld(scene, sharedMaterials) {
         // Gameplay places (world/anchors.js).
         anchors,
         updateVisuals, hideObstacle, restoreObstacles, cityMesh, props: builtProps,
+        reflection, neonStreaks, shopGlows,
+        manholes,
     };
+}
+
+/** A manhole cover: a flat disc on the road, merged into the city mesh. */
+function addManhole({ x, z }) {
+    const disc = new THREE.CircleGeometry(0.55, 10).rotateX(-Math.PI / 2).translate(x, OVERLAYS.roadMarking.top, z);
+    build.mesh.addGeometry("flat", disc, flatSurface("#12161b", 0.45, 0.55), { count: false });
+}
+
+function createReflectionSource(meshes, materials, lamps, batches) {
+    const color = new THREE.Color();
+    const lampColors = new Float32Array(lamps.length * 3);
+    lamps.forEach((lamp, i) => color.set(lamp.color).toArray(lampColors, i * 3));
+    const beacons = [];
+    const matrix = new THREE.Matrix4();
+    for (const batch of batches) {
+        if (!batch.userData.propPart?.startsWith("beacon") || !batch.material.isMeshBasicMaterial) continue;
+        for (let i = 0; i < batch.count; i += 1) {
+            batch.getMatrixAt(i, matrix);
+            const e = matrix.elements;
+            beacons.push({ x: e[12], y: e[13], z: e[14], material: batch.material });
+        }
+    }
+    return { meshes: meshes.filter((mesh) => materials.includes(mesh.userData.cityBucket.standard)), lamps, lampColors, beacons };
 }

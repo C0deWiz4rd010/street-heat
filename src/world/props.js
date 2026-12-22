@@ -35,7 +35,7 @@ export function lampPoolType(tint) {
     let id = lampPoolTypes.get(tint);
     if (!id) {
         id = `lampPool:${tint}`;
-        registerSplatType(id, { layer: "add", shape: "round", color: tint, intensity: LAMP_POOL.intensity });
+        registerSplatType(id, { layer: "add", shape: "round", color: tint, intensity: LAMP_POOL.intensity, group: "lamp" });
         lampPoolTypes.set(tint, id);
     }
     return id;
@@ -95,9 +95,9 @@ export function partMatrix(frame, local = {}) {
 export function createPropBuilder({ chunkSize = CHUNK_SIZE, chunkMin = PROP_CHUNK_MIN } = {}) {
     const parts = new Map();
 
-    function definePart(key, { geometry, material, cast = false, receive = false, smallCaster = false, renderOrder = 0, chunked = true }) {
+    function definePart(key, { geometry, material, cast = false, receive = false, smallCaster = false, renderOrder = 0, chunked = true, roofObject = false }) {
         if (parts.has(key)) throw new Error(`props: part ${key} defined twice`);
-        parts.set(key, { key, geometry, material, cast, receive, smallCaster, renderOrder, chunked, instances: [] });
+        parts.set(key, { key, geometry, material, cast, receive, smallCaster, renderOrder, chunked, roofObject, instances: [] });
     }
 
     function add(key, matrix, color = null) {
@@ -167,6 +167,8 @@ function createBatch(part, cell, instances, group) {
     mesh.matrixAutoUpdate = false;
     mesh.updateMatrix();
     mesh.userData.propPart = part.key;
+    // Decorative roof objects: hidden on tiers without them (render.js applyTierToScene).
+    if (part.roofObject) mesh.userData.roofObject = true;
     mesh.userData.baseMatrices = Float32Array.from(mesh.instanceMatrix.array);
     group.add(mesh);
     return mesh;

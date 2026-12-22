@@ -26,6 +26,8 @@ export function createPresentation(ctx) {
         renderPose.x = state.player.x;
         renderPose.z = state.player.z;
         renderPose.rotation = state.player.rotation;
+        // A reset or teleport, however short, must not leave a light trail behind.
+        systems.vehicleVisuals.lightTrails.clear();
     }
 
     /**

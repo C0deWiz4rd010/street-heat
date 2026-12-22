@@ -187,24 +187,6 @@ function createSmokeLayer(scene, texture, additive, capacity) {
     return { mesh, colors, opacity, count: 0 };
 }
 
-function writeSmokeInstance(layer, x, y, z, size, r, g, b, alpha) {
-    const i = layer.count;
-    layer.count += 1;
-    const e = layer.mesh.instanceMatrix.array;
-    const o = i * 16;
-    e[o] = size;
-    e[o + 5] = size;
-    e[o + 10] = size;
-    e[o + 12] = x;
-    e[o + 13] = y;
-    e[o + 14] = z;
-    e[o + 15] = 1;
-    layer.colors.array[i * 3] = r;
-    layer.colors.array[i * 3 + 1] = g;
-    layer.colors.array[i * 3 + 2] = b;
-    layer.opacity.array[i] = alpha;
-}
-
 function finishSmokeLayer(layer) {
     layer.mesh.count = layer.count;
     if (layer.count === 0) return;
@@ -549,7 +531,24 @@ export function createEffects(scene, capacity = PARTICLE_CAPACITY_MAX) {
             s.x[i] += s.vx[i] * dt;
             s.y[i] += s.vy[i] * dt;
             s.z[i] += s.vz[i] * dt;
-            writeSmokeInstance(s.additive[i] > 0 ? additive : normal, s.x[i], s.y[i], s.z[i], s.size[i] * (1 + t * s.grow[i]), s.r[i], s.g[i], s.b[i], s.alpha[i] * (1 - t));
+            // Written here, not through a helper: no double crosses a call per puff (no garbage).
+            const layer = s.additive[i] > 0 ? additive : normal;
+            const n = layer.count;
+            layer.count = n + 1;
+            const size = s.size[i] * (1 + t * s.grow[i]);
+            const e = layer.mesh.instanceMatrix.array;
+            const o = n * 16;
+            e[o] = size;
+            e[o + 5] = size;
+            e[o + 10] = size;
+            e[o + 12] = s.x[i];
+            e[o + 13] = s.y[i];
+            e[o + 14] = s.z[i];
+            e[o + 15] = 1;
+            layer.colors.array[n * 3] = s.r[i];
+            layer.colors.array[n * 3 + 1] = s.g[i];
+            layer.colors.array[n * 3 + 2] = s.b[i];
+            layer.opacity.array[n] = s.alpha[i] * (1 - t);
             i += 1;
         }
         finishSmokeLayer(normal);

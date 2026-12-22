@@ -744,6 +744,10 @@
 - Bench-Calls gegenüber Phase 7 höchstens +15 auf High und +5 auf Mobile.
 - Screenshots von Regen, Neon und Ziel auf High und Mobile.
 
+### Phase 8b: Die Stadt aus Blender
+
+Autos, Personen, Gebäude und Straßenobjekte als Modelle aus Blender, in sechs Teilphasen mit je einem Commit. Der ganze Plan steht in [2026-12-22-phase-8b-blender.md](2026-12-22-phase-8b-blender.md).
+
 ### Phase 9: Audio
 
 **Motor** in `src/engineSim.js` (rein):
@@ -835,7 +839,7 @@
    - Calls und Dreiecke liegen im Budget, die Werte werden in `docs/perf-baseline.md` fortgeschrieben.
    - Es werden keine FPS gemessen, weil das Pane in Software rendert.
 4. Die Abnahmekriterien der Phase werden geprüft. Was nicht erreicht ist, steht im Commit-Text und im Bericht.
-5. Ein Commit auf `develop` mit Präfix `feat(04a):` bzw. `fix(00):`. **Kein Push.** Reihenfolge der Commits: 00, 01, 02, 03, 04a, 04b, 04c, 04d, 05, 06a, 06b, 06c, 07, 08, 09, 10, 11, 12.
+5. Ein Commit auf `develop` mit Präfix `feat(04a):` bzw. `fix(00):`. **Kein Push.** Reihenfolge der Commits: 00, 01, 02, 03, 04a, 04b, 04c, 04d, 05, 06a, 06b, 06c, 07, 08, 08b-1 bis 08b-6, 09, 10, 11, 12.
 
 **End-to-End (nach Phase 12):**
 - **Bot-Läufe:** Ein headless Bot spielt 3 Nächte mit Seed 1337 und endet je einmal mit Bust, Wrecked und Morgengrauen. Geprüft werden Cash-Bilanz, Save-v5-Roundtrip, keine Fehler und die Allokationsrate.

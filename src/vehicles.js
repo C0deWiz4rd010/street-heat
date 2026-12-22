@@ -424,7 +424,7 @@ function staticGeometry(model, archetype) {
     if (entry) return entry;
     const ctx = partContext(model, archetype);
     const { L, W, H, cabin } = ctx;
-    const groups = { paint: [bodyGeometry(model, archetype)], trim: [], dark: [], accent: [], head: [], tail: [], glow: [] };
+    const groups = { paint: [bodyGeometry(model, archetype)], trim: [], dark: [], accent: [], head: [], tail: [], glow: [], strip: [] };
 
     groups.trim.push(box({ x: W * 0.84, y: 0.07, z: ctx.roofLength }, { x: 0, y: ctx.roofY, z: ctx.roofZ }));
     groups.dark.push(box({ x: W * 1.02, y: 0.16, z: 0.22 }, { x: 0, y: -H / 2 + 0.12, z: L / 2 }));
@@ -435,6 +435,11 @@ function staticGeometry(model, archetype) {
 
     const lights = (LIGHT_STYLES[lightStyle] ?? LIGHT_STYLES.default)(ctx);
     for (const [group, list] of Object.entries(lights)) groups[group].push(...list);
+    // Light strips (Phase 8): thin bars in the existing head and tail meshes (so also in the LOD lights), and two
+    // waist lines on the player car in its neon colour. No extra draw, no new silhouette.
+    groups.head.push(box({ x: W * 0.7, y: 0.025, z: 0.05 }, { x: 0, y: -0.075, z: L / 2 + 0.05 }));
+    groups.tail.push(box({ x: W * 0.88, y: 0.025, z: 0.05 }, { x: 0, y: 0.145, z: -L / 2 - 0.045 }));
+    for (const side of [-1, 1]) groups.strip.push(box({ x: 0.03, y: 0.03, z: L * 0.56 }, { x: side * (W / 2 + 0.012), y: H / 2 - 0.09, z: 0 }));
     for (const name of features) {
         const built = PARTS[name]?.(ctx);
         if (!built) continue;
@@ -733,6 +738,7 @@ function playerLightsGeometry(fixed, headHex, neonHex) {
             [
                 { geometry: fixed.head, color: new THREE.Color(headHex).multiplyScalar(PLAYER_HEAD_BOOST) },
                 { geometry: fixed.glow, color: glowColor(neonHex, 2.4) },
+                { geometry: fixed.strip, color: glowColor(neonHex, 1.8) },
             ],
             { colors: true }
         )

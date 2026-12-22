@@ -14,9 +14,16 @@
  *                cast shadows; the budget's low-tier casters are the city chunks and the player
  * npcShadows     whether NPC cars (paint and LOD body, userData.npcCaster) cast shadows; low casts world + player only
  * bloom          bloom pass on by default; bloomScale: bloom input size per CSS pixel; bloomMips: blur mips
- * reflection     planar reflection resolution share (Phase 8; 0 = off)
+ * reflection     planar reflection resolution share (Phase 8; 0 = off, then light reflections are splats)
+ * rainRings      ripples on the road while it rains (splats; mobile: rain streaks only)
+ * streetSteam    steam puffs from manholes near the player (the smoke pool)
+ * trailCops      how many of the nearest cops draw light trails like the player (render/lightTrails.js)
+ * roofObjects    whether the decorative roof objects (vents, tanks, AC boxes; 3 draws) are drawn
  * npcLodDist     NPC cars switch to the 2-draw LOD beyond this distance (0 = always LOD)
  * maxFullNpc     at most this many traffic and police cars (the nearest) are drawn in full detail
+ * grain          film grain amplitude in the output pass (0 = none; off with reduced motion)
+ * lensDirt       strength of the lens dirt over the bloom result (needs the bloom pass; 0 = none)
+ * radialBlurTaps nitro radial blur samples in the output pass (0 = not compiled in)
  * particleScale  particle density and pool share;  hudBlur: body.hud-blur (backdrop-filter behind menus and dialogs only)
  * worldMaterial  "standard" | "standardReduced" | "lambert" (world chunks, Phase 4a; reduced: no bump or env
  *                map, constant roughness/metalness per bucket, world/cityMesh.js)
@@ -42,6 +49,13 @@ export const QUALITY_LEVELS = {
         bloomScale: 0.5,
         bloomMips: 5,
         reflection: 0.5,
+        rainRings: 24,
+        streetSteam: true,
+        trailCops: 4,
+        roofObjects: true,
+        grain: 0.03,
+        lensDirt: 0.6,
+        radialBlurTaps: 6,
         npcLodDist: 60,
         maxFullNpc: 8,
         particleScale: 1,
@@ -71,6 +85,13 @@ export const QUALITY_LEVELS = {
         bloomScale: 0.25,
         bloomMips: 3,
         reflection: 0,
+        rainRings: 16,
+        streetSteam: true,
+        trailCops: 4,
+        roofObjects: true,
+        grain: 0.022,
+        lensDirt: 0.45,
+        radialBlurTaps: 0,
         npcLodDist: 40,
         maxFullNpc: 3,
         particleScale: 0.5,
@@ -100,6 +121,13 @@ export const QUALITY_LEVELS = {
         bloomScale: 0.25,
         bloomMips: 2,
         reflection: 0,
+        rainRings: 0,
+        streetSteam: false,
+        trailCops: 0,
+        roofObjects: false,
+        grain: 0,
+        lensDirt: 0,
+        radialBlurTaps: 0,
         npcLodDist: 0,
         maxFullNpc: 0,
         particleScale: 0.25,
@@ -183,15 +211,30 @@ export function msaaSamples(q, pixelRatio) {
  * What the pipeline builds for a tier. Without a composer (`composer: false`) the scene goes straight into
  * the default framebuffer with renderer.toneMapping; otherwise RenderPass, optional bloom and the merged
  * grade/output pass (GPU-R6) into a `targetType` colour target with `samples` MSAA.
+ * `look` says where the neon-noir grade runs: "lut" (3D LUT in the output pass) or "chunk" (closed form in
+ * each material's tone mapping, with a vignette, render/mobileLook.js). `grain`, `lensDirt` and
+ * `radialBlurTaps` are what the output pass compiles and draws for this chain.
  */
 export function describePostChain(q, { bloom = q.bloom, pixelRatio = 1 } = {}) {
     // pixelRatio is the base ratio (basePixelRatio), never the dynamically scaled one: a dynres step must not
     // change the samples and rebuild the composer.
-    if (q.directOutput && !bloom) return { composer: false, passes: [], targetType: null, samples: 0, fxaa: false };
+    if (q.directOutput && !bloom) {
+        return { composer: false, passes: [], targetType: null, samples: 0, fxaa: false, look: "chunk", grain: 0, lensDirt: 0, radialBlurTaps: 0 };
+    }
     const passes = ["render"];
     if (bloom) passes.push("bloom");
     passes.push("gradeOutput");
-    return { composer: true, passes, targetType: q.targetType, samples: msaaSamples(q, pixelRatio), fxaa: q.fxaa };
+    return {
+        composer: true,
+        passes,
+        targetType: q.targetType,
+        samples: msaaSamples(q, pixelRatio),
+        fxaa: q.fxaa,
+        look: "lut",
+        grain: q.grain,
+        lensDirt: bloom ? q.lensDirt : 0,
+        radialBlurTaps: q.radialBlurTaps,
+    };
 }
 
 // Integrated or software GPUs (WEBGL_debug_renderer_info strings).

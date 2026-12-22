@@ -258,7 +258,13 @@ export function createRoadblocks(ctx) {
                 const previous = renderer.getRenderTarget?.() ?? null;
                 renderer.setRenderTarget?.(post.getSceneTarget?.() ?? null);
                 try {
-                    return renderer.compileAsync?.(cars, camera, scene);
+                    // Phase 8: also everything already in the scene (still hidden trails and target column,
+                    // holograms, splats) and the wet-road reflection of the high tier.
+                    return Promise.all([
+                        renderer.compileAsync?.(cars, camera, scene),
+                        renderer.compileAsync?.(scene, camera),
+                        post.getReflection?.()?.prewarm(),
+                    ]);
                 } finally {
                     renderer.setRenderTarget?.(previous);
                 }

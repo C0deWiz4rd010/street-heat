@@ -2,15 +2,68 @@ import * as THREE from "three";
 import { createMaterial } from "../vehicles.js";
 import { mulberry32 } from "../core/rng.js";
 import { markReflective } from "../render/materials.js";
+import { applyWetReflection } from "../render/reflection.js";
 import { enableVertexSurface } from "./cityMesh.js";
 import { applyOcclusionFade } from "./occlusionShader.js";
 
 /** Materials and canvas textures of the city. */
 
+/** Size of one window quad (world/buildings.js); the flicker shader rebuilds each window's centre from it. */
+export const WINDOW_SIZE = Object.freeze({ width: 0.55, height: 0.85 });
+
+/** Shared by the window material: the flicker clock and its switch (0 = static, reduced motion). */
+export const windowUniforms = { uWindowTime: { value: 0 }, uWindowMotion: { value: 1 } };
+
+const WINDOW_VERTEX_PARS = `#include <common>
+uniform float uWindowTime;
+uniform float uWindowMotion;
+varying vec3 vWindowLevel;
+float windowHash(vec3 p) {
+    return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+}`;
+
+// The seed comes from the window's own centre, so all four corners agree and no attribute is needed. About 3 % of
+// the lit windows flicker like a TV, another 5 % switch off and on every few seconds.
+const WINDOW_VERTEX_MAIN = `#include <begin_vertex>
+vec3 windowCentre = position - vec3(normal.z, 0.0, -normal.x) * (uv.x - 0.5) * ${WINDOW_SIZE.width}
+    - vec3(0.0, (uv.y - 0.5) * ${WINDOW_SIZE.height}, 0.0);
+float windowSeed = windowHash(floor(windowCentre * 2.0 + 0.2718));
+vWindowLevel = vec3(1.0);
+#ifdef USE_COLOR
+if (max(color.r, max(color.g, color.b)) > 0.3) {
+    if (windowSeed < 0.03) {
+        float frame = floor(uWindowTime * 6.0 + windowSeed * 900.0);
+        float glow = 0.85 + uWindowMotion * (windowHash(vec3(frame, windowSeed * 91.0, 1.0)) - 0.5) * 0.6;
+        vWindowLevel = vec3(0.7, 0.85, 1.2) * glow;
+    } else if (windowSeed < 0.08 && uWindowMotion > 0.0) {
+        float period = 6.0 + fract(windowSeed * 517.0) * 14.0;
+        float slot = floor(uWindowTime / period + windowSeed * 370.0);
+        vWindowLevel = vec3(mix(0.14, 1.0, step(0.35, windowHash(vec3(slot, windowSeed * 53.0, 2.0)))));
+    }
+}
+#endif`;
+
+/** Flicker for the unlit window material. Apply before applyOcclusionFade (which chains on top). */
+export function applyWindowFlicker(material, uniforms = windowUniforms) {
+    material.onBeforeCompile = (shader) => {
+        Object.assign(shader.uniforms, uniforms);
+        shader.vertexShader = shader.vertexShader
+            .replace("#include <common>", WINDOW_VERTEX_PARS)
+            .replace("#include <begin_vertex>", WINDOW_VERTEX_MAIN);
+        shader.fragmentShader = shader.fragmentShader
+            .replace("#include <common>", "#include <common>\nvarying vec3 vWindowLevel;")
+            .replace("#include <color_fragment>", "#include <color_fragment>\ndiffuseColor.rgb *= vWindowLevel;");
+    };
+    material.customProgramCacheKey = () => "street-heat-window-flicker";
+    return material;
+}
+
 /** The shared bucket materials of the merged city: textures are applied once, colour comes per vertex. */
 export function createCityBuckets(sharedMaterials) {
     const asphalt = sharedMaterials.asphalt;
     asphalt.map = createAsphaltTexture();
+    // The standard material only (high tier): the low and mobile twins reflect with splat streaks instead.
+    applyWetReflection(asphalt);
     asphalt.needsUpdate = true;
     const facade = new THREE.MeshStandardMaterial({ name: "city:facade", vertexColors: true, map: getFacadeTexture(), roughness: 0.55, metalness: 0.12 });
     const roof = new THREE.MeshStandardMaterial({ name: "city:roof", vertexColors: true, map: getRoofTexture(), roughness: 0.45, metalness: 0.25 });

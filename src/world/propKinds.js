@@ -46,6 +46,12 @@ export function defineProps(materials) {
 
     // Decor.
     // Roof props fade with their building (CAM-3), else they would float above a faded tower.
+    // Roof objects (Phase 8): placeholder shapes, origin at the bottom. Phase 8b swaps in modelled geometry. Three
+    // parts, each one batch over the whole map (3 draws, not on mobile).
+    const roofMaterial = (color, metalness) => applyOcclusionFade(new THREE.MeshStandardMaterial({ color, roughness: 0.6, metalness }));
+    part("roofVent", new THREE.CylinderGeometry(0.34, 0.42, 0.6, 7).translate(0, 0.3, 0), roofMaterial("#56616c", 0.5), { chunked: false, roofObject: true });
+    part("roofTank", new THREE.CylinderGeometry(0.8, 0.8, 1.5, 8).translate(0, 0.75, 0), roofMaterial("#6d5646", 0.2), { chunked: false, roofObject: true });
+    part("roofAc", new THREE.BoxGeometry(1.5, 0.65, 1.0).translate(0, 0.325, 0), roofMaterial("#7d8791", 0.35), { chunked: false, roofObject: true });
     part("antenna", new THREE.CylinderGeometry(0.05, 0.08, 1, 6), applyOcclusionFade(new THREE.MeshStandardMaterial({ color: "#2a323a", roughness: 0.5, metalness: 0.6 })), { cast: true, smallCaster: true });
     const beaconGeometry = new THREE.SphereGeometry(0.22, 8, 6);
     const beaconMaterials = [new THREE.MeshBasicMaterial({ color: "#ff2a2a" }), new THREE.MeshBasicMaterial({ color: "#ff2a2a" })];

@@ -4338,7 +4338,7 @@ const night = await import("../src/systems/night.js");
 const { createStubRenderer } = await import("./lib/headlessRuntime.mjs");
 const { setHeadlightSpotEnabled, setNpcShadowsEnabled } = await import("../src/vehicles.js");
 
-const TIER_FIELDS = ["pixelRatioCap", "msaa", "shadowType", "shadowMap", "smallCasters", "propCasters", "bloomScale", "bloomMips", "reflection", "npcLodDist", "maxFullNpc", "particleScale", "hudBlur", "worldMaterial", "directOutput"];
+const TIER_FIELDS = ["pixelRatioCap", "msaa", "shadowType", "shadowMap", "smallCasters", "propCasters", "bloomScale", "bloomMips", "reflection", "npcLodDist", "maxFullNpc", "particleScale", "hudBlur", "worldMaterial", "directOutput", "grain", "lensDirt", "radialBlurTaps", "streetSteam", "trailCops", "roofObjects"];
 
 /** The real pipeline over a headless game's scene, on the stub renderer (no WebGL: nothing is drawn). */
 function stubPipeline(game) {
@@ -4370,12 +4370,12 @@ describe("quality tiers and post chain (Phase 3: GPU-R2, GPU-R4, GPU-R6)", () =>
 
     it("mobile without bloom has an empty pass list; with bloom the target is not HalfFloat", () => {
         const { high, low, mobile } = quality.QUALITY_LEVELS;
-        assert.deepEqual(quality.describePostChain(mobile), { composer: false, passes: [], targetType: null, samples: 0, fxaa: false });
+        assert.deepEqual(quality.describePostChain(mobile), { composer: false, passes: [], targetType: null, samples: 0, fxaa: false, look: "chunk", grain: 0, lensDirt: 0, radialBlurTaps: 0 });
         const mobileBloom = quality.describePostChain(mobile, { bloom: true });
         assert.equal(mobileBloom.composer, true);
         assert.deepEqual(mobileBloom.passes, ["render", "bloom", "gradeOutput"]);
         assert.notEqual(mobileBloom.targetType, "half");
-        assert.deepEqual(quality.describePostChain(high), { composer: true, passes: ["render", "bloom", "gradeOutput"], targetType: "half", samples: 4, fxaa: false });
+        assert.deepEqual(quality.describePostChain(high), { composer: true, passes: ["render", "bloom", "gradeOutput"], targetType: "half", samples: 4, fxaa: false, look: "lut", grain: 0.03, lensDirt: 0.6, radialBlurTaps: 6 });
         assert.equal(quality.describePostChain(low).fxaa, true, "low anti-aliases with FXAA in the output pass");
         assert.equal(quality.describePostChain(low).passes.at(-1), "gradeOutput", "grade and output are one pass");
     });
@@ -4921,7 +4921,9 @@ describe("splats (Phase 3: src/render/splats.js)", () => {
     it("two instanced draws, a type registry, density caps; nothing to push past the cap", () => {
         // Phase 3 types plus one lamp pool type per lamp tint (Phase 4a, world/props.js).
         const ids = splatsModule.splatTypeIds();
-        assert.deepEqual(ids.filter((id) => !id.startsWith("lampPool:")).sort(), ["blobShadow", "headlight", "policeBlue", "policeRed"]);
+        assert.deepEqual(ids.filter((id) => !/^(lampPool|lampStreak|neonStreak):/.test(id)).sort(), ["blobShadow", "chevron", "headStreak", "headlight", "headlightCone",
+            "npcCone", "policeBlue", "policeFlashBlue", "policeFlashRed", "policeRed", "rainRing", "shopCool", "shopWarm", "sightCone", "sightConeChase",
+            "sightConeSearch", "sirenStreakBlue", "sirenStreakRed", "tailStreak", "targetMarker"]);
         assert.ok(ids.filter((id) => id.startsWith("lampPool:")).every((id) => splatsModule.splatType(id).layer === "add"), "lamp pools are additive light");
         assert.equal(splatsModule.splatType("blobShadow").layer, "multiply");
         assert.equal(splatsModule.splatType("policeRed").layer, "add");
@@ -4973,11 +4975,14 @@ describe("splats (Phase 3: src/render/splats.js)", () => {
             game.post.setQuality("high");
             game.step(2);
             assert.equal(splats.count("multiply"), 0, "high has real shadows");
-            // The add layer holds only the lamp pools (Phase 4a) until a cop shows up.
+            // Without cops the add layer holds the lamp pools (Phase 4a), the headlight cones, shop windows and the target
+            // marks (Phase 8).
             const pose = game.state.renderPose;
             const lampPools = game.world.lamps.filter((lamp) => !lamp.destroyed && Math.hypot(lamp.x - pose.x, lamp.z - pose.z) <= LAMP_POOL.radius).length;
             assert.ok(lampPools > 0);
-            assert.equal(splats.count("add"), lampPools, "no cops yet: lamp pools only");
+            assert.equal(splats.groupCount("lamp"), lampPools, "every lamp pool in reach");
+            assert.equal(splats.count("add"), lampPools + splats.groupCount("cone") + splats.groupCount("shop") + splats.groupCount("target") + splats.groupCount("sight"), "pools, cones, shops, target and sight fans only");
+            assert.equal(splats.groupCount("police"), 0);
             game.runtime.setHeat(5);
             game.step(30);
             const cop = game.runtime.entities.police[0];
@@ -4987,7 +4992,7 @@ describe("splats (Phase 3: src/render/splats.js)", () => {
             cop.revealed = true;
             cop.mesh.userData.parts.reveal?.();
             game.step(1);
-            assert.ok(splats.count("add") > lampPools, "police glow under a revealed cop nearby");
+            assert.ok(splats.groupCount("police") >= 1, "police glow under a revealed cop nearby");
             let points = 0;
             game.scene.traverse((node) => { if (node.isPointLight) points += 1; });
             assert.equal(points, 0);
@@ -6061,7 +6066,7 @@ describe("props (Phase 4a: world/props.js, GPU-R10, GPU-R15, BUG-RESET1)", () =>
         withGame((game) => {
             const { world } = game;
             const { splats } = game.runtime;
-            // Lamp pools within reach of the drawn player (police glow removed, so the add layer holds only pools).
+            // Lamp pools within reach of the drawn player (their own splat budget group).
             const poolsInReach = () => {
                 const pose = game.state.renderPose;
                 return world.lamps.filter((entry) => !entry.destroyed && Math.hypot(entry.x - pose.x, entry.z - pose.z) <= LAMP_POOL.radius).length;
@@ -6076,7 +6081,7 @@ describe("props (Phase 4a: world/props.js, GPU-R10, GPU-R15, BUG-RESET1)", () =>
             game.step(1, idle());
             const pose = game.state.renderPose;
             assert.ok(Math.hypot(lamp.x - pose.x, lamp.z - pose.z) < LAMP_POOL.radius, "the broken lamp is within reach");
-            assert.equal(splats.count("add"), poolsInReach(), "every standing lamp in reach has its pool, the broken one not");
+            assert.equal(splats.groupCount("lamp"), poolsInReach(), "every standing lamp in reach has its pool, the broken one not");
             // More destroyed props of every kind (the same path destroyObstacle takes).
             const others = world.obstacles.filter((entry) => entry.destructible && !entry.destroyed);
             for (const obstacle of others.filter((_, index) => index % 3 === 0)) {
@@ -6096,7 +6101,7 @@ describe("props (Phase 4a: world/props.js, GPU-R10, GPU-R15, BUG-RESET1)", () =>
             game.runtime.placePlayer(lamp.x + 3, lamp.z + 3, 0);
             game.runtime.entities.police.length = 0;
             game.step(1, idle());
-            assert.equal(splats.count("add"), poolsInReach(), "every lamp pool is back");
+            assert.equal(splats.groupCount("lamp"), poolsInReach(), "every lamp pool is back");
             assert.ok(world.lamps.every((entry) => !entry.destroyed));
             const second = breakLamp(game);
             assert.ok(second.lamp === lamp, "the same lamp stands and breaks again");
@@ -9594,5 +9599,857 @@ describe("garage screen (Phase 7: UX-GARAGE, UX-R2, GPU-R11, PERF-R14, GPU-M3)",
             assert.ok(post.counts.setBackdrop > 0);
             const source = readFileSync(new URL("../src/render.js", import.meta.url), "utf8");
             assert.match(source, /bloomPass\.enabled = !backdrop/);
+        }));
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 8: output pass and environment (3D LUT, grain, lens dirt, nitro blur, direct-output look, neon box).
+
+const look = await import("../src/render/look.js");
+const mobileLook = await import("../src/render/mobileLook.js");
+const environmentBox = await import("../src/render/environment.js");
+
+const lumaOf = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+const srgbEncode = (x) => (x <= 0.0031308 ? x * 12.92 : 1.055 * x ** 0.41666 - 0.055);
+const srgbDecode = (v) => (v <= 0.04045 ? v * 0.0773993808 : (v * 0.9478672986 + 0.0521327014) ** 2.4);
+
+/** What the GPU reads from the LUT: trilinear between the RGBA8 texels. */
+function sampleLut(data, size, rgb) {
+    const cell = rgb.map((v) => Math.min(size - 2, Math.floor(v * (size - 1))));
+    const frac = rgb.map((v, i) => v * (size - 1) - cell[i]);
+    const out = [0, 0, 0];
+    for (let corner = 0; corner < 8; corner += 1) {
+        const bit = [corner & 1, (corner >> 1) & 1, (corner >> 2) & 1];
+        const weight = bit.reduce((w, on, i) => w * (on ? frac[i] : 1 - frac[i]), 1);
+        const index = (((cell[2] + bit[2]) * size + cell[1] + bit[1]) * size + cell[0] + bit[0]) * 4;
+        for (let channel = 0; channel < 3; channel += 1) out[channel] += (data[index + channel] / 255) * weight;
+    }
+    return out;
+}
+
+describe("output pass look (Phase 8)", () => {
+    it("the LUT is 32^3 and keeps black, white and neutral greys (nearly) neutral, with cool shadows", () => {
+        const data = look.buildLookLut();
+        assert.equal(look.LUT_SIZE, 32);
+        assert.equal(data.length, 32 * 32 * 32 * 4);
+        assert.deepEqual([...data.slice(0, 4)], [0, 0, 0, 255], "black stays black: additive layers add nothing");
+        assert.deepEqual([...data.slice(-4)], [255, 255, 255, 255]);
+        for (let v = 0; v <= 1.0001; v += 0.05) {
+            const out = look.gradeNeonNoir(v, v, v);
+            assert.ok(Math.max(...out) - Math.min(...out) <= 0.03, `grey ${v.toFixed(2)} stays close to neutral`);
+            assert.ok(lumaOf(out) >= v - 0.001, `grey ${v.toFixed(2)} does not get darker`);
+        }
+        const shadow = look.gradeNeonNoir(0.2, 0.2, 0.2);
+        assert.ok(shadow[2] > shadow[0] + 0.01, "shadows are cool");
+    });
+
+    it("warm lamp light and skin are protected, neon is not clipped, nothing gets noticeably darker", () => {
+        for (const warm of [[0.95, 0.75, 0.45], [0.72, 0.5, 0.38], [0.45, 0.28, 0.16], [1, 0.62, 0.25]]) {
+            const out = look.gradeNeonNoir(...warm);
+            out.forEach((value, i) => assert.ok(Math.abs(value - warm[i]) <= 0.02, `warm ${warm} channel ${i}: ${value}`));
+        }
+        for (const neon of [[0.18, 0.98, 0.93], [0.98, 0.25, 0.65], [0.98, 0.76, 0.2], [0.55, 0.2, 0.96]]) {
+            const out = look.gradeNeonNoir(...neon);
+            assert.ok(Math.max(...out) < 1, `neon ${neon} keeps headroom: ${out}`);
+            const order = (c) => [0, 1, 2].sort((a, b) => c[a] - c[b]).join("");
+            assert.equal(order(out), order(neon), `neon ${neon} keeps its hue order`);
+        }
+        let worst = 0;
+        for (let r = 0; r <= 1.0001; r += 0.1) {
+            for (let g = 0; g <= 1.0001; g += 0.1) {
+                for (let b = 0; b <= 1.0001; b += 0.1) {
+                    worst = Math.max(worst, lumaOf([r, g, b]) - lumaOf(look.gradeNeonNoir(r, g, b)));
+                }
+            }
+        }
+        assert.ok(worst <= 0.015, `largest luma loss ${worst.toFixed(4)}`);
+    });
+
+    it("the direct-output fit matches the LUT within 0.025 at worst, 0.003 on average (display units), from linear input to screen", () => {
+        const data = look.buildLookLut();
+        const samples = [0, 0.001, 0.004, 0.01, 0.03, 0.07, 0.12, 0.2, 0.3, 0.45, 0.6, 0.75, 0.9, 1];
+        let worst = 0;
+        let sum = 0;
+        for (const r of samples) {
+            for (const g of samples) {
+                for (const b of samples) {
+                    const linear = [r, g, b];
+                    // The chunk: sRGB to display space, the closed form, back to linear; then three encodes sRGB.
+                    const screen = look.gradeNeonNoir(...linear.map(srgbEncode)).map((v) => srgbEncode(srgbDecode(v)));
+                    const reference = sampleLut(data, look.LUT_SIZE, linear.map(srgbEncode));
+                    for (let i = 0; i < 3; i += 1) {
+                        const error = Math.abs(screen[i] - reference[i]);
+                        worst = Math.max(worst, error);
+                        sum += error;
+                    }
+                }
+            }
+        }
+        const mean = sum / (samples.length ** 3 * 3);
+        // The closed form is exact: what remains is the LUT's trilinear and 8-bit error at saturated dark colours.
+        assert.ok(worst <= 0.025 && mean <= 0.003, `max error ${worst.toFixed(4)}, mean ${mean.toFixed(4)}`);
+    });
+
+    it("the direct look hooks only CustomToneMapping, once, and shares one viewport uniform", () => {
+        mobileLook.installDirectLook();
+        mobileLook.installDirectLook();
+        const chunk = THREE_LIB.ShaderChunk.tonemapping_pars_fragment;
+        assert.equal(chunk.split("vec3 streetGrade(").length, 2, "installed exactly once");
+        assert.ok(!chunk.includes("vec3 CustomToneMapping( vec3 color ) { return color; }"), "the stock hook is replaced");
+        assert.ok(!THREE_LIB.ShaderChunk.tonemapping_fragment.includes("street"), "other tone mappings are untouched");
+        const cloned = THREE_LIB.UniformsUtils.clone(THREE_LIB.ShaderLib.standard.uniforms);
+        assert.equal(cloned.streetViewport.value, mobileLook.viewportUniform.value, "materials share the size by reference");
+        const fog = THREE_LIB.UniformsUtils.merge([THREE_LIB.UniformsLib.fog, { map: { value: null } }]);
+        assert.equal(fog.streetViewport.value, mobileLook.viewportUniform.value, "also the game's own fog shaders");
+    });
+
+    it("lens dirt is deterministic, sparse and does not touch Math.random", () => {
+        const before = Math.random;
+        let calls = 0;
+        Math.random = () => { calls += 1; return 0.5; };
+        try {
+            const a = look.buildLensDirt();
+            assert.equal(a.length, look.LENS_DIRT_SIZE ** 2 * 4);
+            assert.deepEqual(a, look.buildLensDirt());
+            let sum = 0;
+            for (let i = 0; i < a.length; i += 4) sum += a[i] / 255;
+            const mean = sum / (a.length / 4);
+            assert.ok(mean > 0.02 && mean < 0.4, `mean coverage ${mean.toFixed(3)}`);
+        } finally {
+            Math.random = before;
+        }
+        assert.equal(calls, 0);
+    });
+
+    it("tier matrix: at most 3 passes on desktop, none on mobile; dirt needs bloom, blur only on high", () => {
+        const { high, low, mobile } = quality.QUALITY_LEVELS;
+        for (const q of [high, low]) assert.ok(quality.describePostChain(q).passes.length <= 3);
+        assert.equal(quality.describePostChain(mobile).passes.length, 0);
+        assert.equal(quality.describePostChain(high, { bloom: false }).lensDirt, 0);
+        assert.deepEqual([high, low, mobile].map((q) => quality.describePostChain(q).radialBlurTaps), [6, 0, 0]);
+        assert.equal(quality.describePostChain(mobile, { bloom: true }).grain, 0);
+    });
+
+    it("the pipeline: tone mapping per chain, viewport size, grain and nitro blur off with reduced motion", () =>
+        withGame((game) => {
+            const { renderer, post } = stubPipeline(game);
+            const driver = { nitroActive: true };
+            const frames = () => { for (let i = 0; i < 30; i += 1) post.render(1 / 60, driver, null); };
+            const uniforms = post.getOutputUniforms();
+            try {
+                post.setQuality("mobile");
+                assert.equal(renderer.toneMapping, THREE_LIB.CustomToneMapping, "direct output grades in the material");
+                assert.ok(mobileLook.viewportUniform.value.x > 0 && mobileLook.viewportUniform.value.y > 0);
+                post.setBloom(true);
+                assert.equal(renderer.toneMapping, THREE_LIB.ACESFilmicToneMapping, "with a composer the output pass tone maps");
+                post.setBloom(null);
+                post.setQuality("high");
+                assert.equal(renderer.toneMapping, THREE_LIB.ACESFilmicToneMapping);
+                frames();
+                assert.ok(uniforms.uBlur.value > 0 && uniforms.uGrain.value > 0 && uniforms.uDirt.value > 0);
+                const lut = uniforms.tLut.value;
+                assert.equal(lut.image.depth, 32);
+                post.setBackdrop(true);
+                frames();
+                assert.equal(uniforms.uDirt.value, 0, "no bloom result, no dirt");
+                post.setBackdrop(false);
+                post.setReducedMotion(true);
+                frames();
+                assert.deepEqual([uniforms.uBlur.value, uniforms.uGrain.value], [0, 0]);
+                post.setReducedMotion(false);
+                post.setQuality("low");
+                frames();
+                assert.equal(uniforms.uBlur.value, 0, "no radial blur on low");
+                assert.equal(uniforms.tLut.value, lut, "tier switches reuse the textures");
+                assert.equal(post.getOutputUniforms(), uniforms);
+            } finally {
+                setHeadlightSpotEnabled(true);
+                setNpcShadowsEnabled(true);
+            }
+        }));
+
+    it("the neon box: unlit, about as bright as the old room environment, brighter from above", () => {
+        const box = environmentBox.createNeonBoxScene();
+        const ray = new THREE_LIB.Raycaster();
+        const direction = new THREE_LIB.Vector3();
+        const samples = 1000;
+        let all = 0;
+        let above = 0;
+        let aboveCount = 0;
+        for (let i = 0; i < samples; i += 1) {
+            const y = 1 - (2 * (i + 0.5)) / samples;
+            const radius = Math.sqrt(1 - y * y);
+            direction.set(Math.cos(i * 2.399963) * radius, y, Math.sin(i * 2.399963) * radius);
+            ray.set(new THREE_LIB.Vector3(), direction);
+            const { material } = ray.intersectObjects(box.scene.children)[0].object;
+            assert.ok(material.isMeshBasicMaterial);
+            const value = lumaOf([material.color.r, material.color.g, material.color.b]);
+            all += value;
+            if (y > 0.7) { above += value; aboveCount += 1; }
+        }
+        box.dispose();
+        // RoomEnvironment measured 0.95 (cube camera, linear, sphere average): car paint must not get darker.
+        assert.ok(all / samples >= 0.9 && all / samples <= 1.2, `sphere average ${(all / samples).toFixed(3)}`);
+        assert.ok(above / aboveCount > all / samples, "the camera looks down: the upper half is the brighter one");
+    });
+});
+
+const reflectionModule = await import("../src/render/reflection.js");
+const { toReducedStandard } = await import("../src/world/cityMesh.js");
+
+describe("wet streets and new splat types (Phase 8)", () => {
+    const groups = splatsModule.SPLAT_BUDGETS;
+    const critical = splatsModule.SPLAT_CRITICAL_GROUPS;
+    const reserve = critical.reduce((sum, name) => sum + groups[name], 0);
+    const fill = (splats, type, n = 200) => {
+        for (let i = 0; i < n; i += 1) splats.push(type, i, 0, 0, 1, 1);
+    };
+
+    it("the new shapes register and draw through the same two meshes", () => {
+        assert.deepEqual(Object.keys(splatsModule.SPLAT_SHAPES), ["round", "beam", "streak", "chevron", "marker", "fan", "shop", "ring"]);
+        for (const [id, shape] of [["headlightCone", "beam"], ["headStreak", "streak"], ["chevron", "chevron"], ["targetMarker", "marker"], ["sightCone", "fan"], ["shopWarm", "shop"], ["rainRing", "ring"]]) {
+            assert.equal(splatsModule.splatType(id).shape, splatsModule.SPLAT_SHAPES[shape], id);
+            assert.equal(splatsModule.splatType(id).layer, "add", id);
+        }
+        const scene = new THREE_LIB.Scene();
+        const splats = splatsModule.createSplats(scene);
+        splats.begin();
+        for (const id of splatsModule.splatTypeIds()) assert.equal(splats.push(id, 0, 0, 0, 1, 1), true, id);
+        splats.end();
+        assert.equal(scene.children.length, 2, "still exactly two draws");
+        assert.throws(() => splatsModule.registerSplatType("x", { layer: "add", group: "nope" }), /unknown group/);
+    });
+
+    it("police glow, target marker, chevrons and sight cones are never dropped, also at mobile half density", () => {
+        assert.deepEqual([groups.police, groups.target, groups.sight], [16, 4, 6]);
+        for (const density of [1, 0.5]) {
+            const splats = splatsModule.createSplats(new THREE_LIB.Scene());
+            splats.setDensity(density);
+            splats.begin();
+            // Everything else first and far past its budget: the critical groups still fit completely.
+            for (const type of ["headlightCone", "headStreak", "shopWarm", "policeFlashRed", "rainRing"]) fill(splats, type);
+            splats.pushRainRings(200, 1, 0, 0, 40, 1);
+            const ordinary = splats.count("add");
+            assert.ok(ordinary <= splats.limit("add") - reserve, `density ${density}: ${ordinary} ordinary splats`);
+            for (let i = 0; i < 16; i += 1) assert.equal(splats.push("policeRed", i, 0, 0, 1, 1), true);
+            assert.equal(splats.push("targetMarker", 0, 0, 0, 1, 1), true);
+            for (let i = 0; i < 3; i += 1) assert.equal(splats.push("chevron", i, 0, 0, 1, 1), true);
+            for (let i = 0; i < 6; i += 1) assert.equal(splats.push("sightCone", i, 0, 0, 1, 1), true);
+            assert.equal(splats.push("policeBlue", 0, 0, 0, 1, 1), false, "the group budget is fixed");
+            assert.ok(splats.count("add") <= splats.limit("add"));
+            splats.end();
+        }
+        const all = Object.entries(groups).filter(([name]) => name !== "other").reduce((sum, [, n]) => sum + n, 0);
+        assert.ok(all <= splatsModule.SPLAT_CAPACITY.add, `${all} budgeted of ${splatsModule.SPLAT_CAPACITY.add}: no starvation at full density`);
+    });
+
+    it("streaks run from the light towards the camera; rain rings need no random numbers", () => {
+        const splats = splatsModule.createSplats(new THREE_LIB.Scene());
+        splats.begin();
+        splats.pushStreaks(["headStreak"], new Float64Array([10, 5]), null, 0, 0, 1e4, 10, 25, 2, 6, 1);
+        const e = splats.meshes.add.instanceMatrix.array;
+        assert.ok(Math.abs(e[12] - 10) < 1e-5 && Math.abs(e[14] - 8) < 1e-5, "centred half a length towards the camera");
+        assert.ok(Math.abs(e[8]) < 1e-5 && Math.abs(e[10] - 6) < 1e-5, "length axis towards the camera");
+        const outer = Math.random;
+        Math.random = () => assert.fail("no random numbers");
+        try {
+            splats.begin();
+            splats.pushRainRings(8, 12.3, 100, -50, 44, 1);
+        } finally {
+            Math.random = outer;
+        }
+        assert.equal(splats.groupCount("rain"), 8);
+        for (let i = 0; i < 8; i += 1) assert.ok(Math.abs(e[i * 16 + 12] - 100) <= 22 && Math.abs(e[i * 16 + 14] + 50) <= 22);
+    });
+
+    it("tier matrix: the planar reflection only on high at half resolution; rain rings not on mobile", () => {
+        const { high, low, mobile } = quality.QUALITY_LEVELS;
+        assert.deepEqual([high.reflection, low.reflection, mobile.reflection], [0.5, 0, 0]);
+        assert.deepEqual([high.rainRings, low.rainRings, mobile.rainRings], [24, 16, 0]);
+    });
+
+    it("the mirrored camera maps a road point to the same screen position with x flipped, without winding flip", () => {
+        const camera = new THREE_LIB.PerspectiveCamera(56, 16 / 9, 0.3, 200);
+        camera.position.set(3, 22, 14);
+        camera.lookAt(1, 0, -4);
+        camera.updateMatrixWorld();
+        const mirrored = reflectionModule.mirrorCamera(camera, new THREE_LIB.PerspectiveCamera(), reflectionModule.REFLECTION_HEIGHT);
+        assert.ok(mirrored.matrixWorld.determinant() > 0, "right-handed");
+        const height = reflectionModule.REFLECTION_HEIGHT;
+        for (const [x, z] of [[0, 0], [8, -12], [-6, 4]]) {
+            const a = new THREE_LIB.Vector3(x, height, z).project(camera);
+            const b = new THREE_LIB.Vector3(x, height, z).applyMatrix4(mirrored.matrixWorldInverse).applyMatrix4(mirrored.projectionMatrix);
+            assert.ok(Math.abs(a.x + b.x) < 1e-6 && Math.abs(a.y - b.y) < 1e-6, `${x},${z}`);
+        }
+    });
+
+    it("the reflection renders nothing when dry, on low, on mobile or behind the garage; wet high costs 2 draws", () =>
+        withGame((game) => {
+            const { renderer, post } = stubPipeline(game);
+            const rendered = [];
+            renderer.render = (scene) => rendered.push(scene);
+            const uniforms = reflectionModule.reflectionUniforms;
+            const draw = (tier, wet, backdrop = false) => {
+                post.setQuality(tier);
+                post.setWetness(wet);
+                post.setBackdrop(backdrop);
+                post.requestFrame();
+                rendered.length = 0;
+                post.render(1 / 60, game.state.player);
+                return rendered.filter((scene) => scene.children.some((child) => child.name === "reflection:lights"));
+            };
+            assert.equal(draw("high", 0).length, 0);
+            assert.equal(uniforms.uReflectionStrength.value, 0);
+            assert.equal(draw("low", 1).length, 0);
+            assert.equal(draw("mobile", 1).length, 0);
+            assert.equal(post.getReflection(), null);
+            assert.equal(draw("high", 1, true).length, 0);
+            post.setQuality("high");
+            post.getReflection().setSource(game.world.reflection);
+            const [scene] = draw("high", 1);
+            assert.ok(scene, "wet road on high");
+            assert.equal(scene.children.length, 2, "one static city mesh and one light instancer");
+            assert.ok(uniforms.uReflectionStrength.value > 0);
+            const city = scene.children.find((child) => child.name === "reflection:city");
+            city.geometry.computeBoundingBox();
+            assert.ok(city.geometry.boundingBox.min.y > reflectionModule.REFLECTION_HEIGHT, "nothing below the mirror plane");
+            assert.equal(scene.children.filter((child) => child.isLight).length, 0, "no lights: no shadow pass");
+        }));
+
+    it("the asphalt samples the reflection on the standard material only", () =>
+        withGame((game) => {
+            const asphalt = game.world.cityMesh.meshes.find((mesh) => mesh.userData.cityBucket.key === "asphalt").userData.cityBucket.standard;
+            const shader = { uniforms: {}, vertexShader: THREE_LIB.ShaderLib.standard.vertexShader, fragmentShader: THREE_LIB.ShaderLib.standard.fragmentShader };
+            asphalt.onBeforeCompile(shader);
+            assert.equal(shader.uniforms.uReflectionMap, reflectionModule.reflectionUniforms.uReflectionMap);
+            assert.match(shader.vertexShader, /vReflectionWorld = /);
+            assert.match(shader.fragmentShader, /totalEmissiveRadiance \+= wet/);
+            assert.equal(toReducedStandard(asphalt).onBeforeCompile, new THREE_LIB.MeshStandardMaterial().onBeforeCompile);
+        }));
+
+    it("wet low/mobile runs draw reflection streaks; rain rings follow tier and reduced motion; state is not touched", () =>
+        withGame((game) => {
+            const { splats } = game.runtime;
+            const run = (tier) => {
+                game.post.setQuality(tier);
+                game.runtime.setWeather("rain", 1e4);
+                game.state.weather.wetness = 1;
+                game.step(2);
+            };
+            run("low");
+            assert.ok(splats.groupCount("lampReflection") > 0 && splats.groupCount("carReflection") > 0, "streaks on low");
+            assert.equal(splats.groupCount("rain"), 16);
+            run("mobile");
+            assert.ok(splats.groupCount("lampReflection") > 0);
+            assert.equal(splats.groupCount("rain"), 0, "mobile: rain streaks only");
+            run("high");
+            assert.equal(splats.groupCount("lampReflection") + splats.groupCount("carReflection"), 0, "high reflects in the planar pass");
+            assert.equal(splats.groupCount("rain"), 24);
+            game.state.settings = { ...game.state.settings, reducedMotion: true };
+            game.step(1);
+            assert.equal(splats.groupCount("rain") + splats.groupCount("flash"), 0, "no flicker with reduced motion");
+        }));
+
+    it("shop windows and neon streaks come from the city records, one table each", () =>
+        withGame((game) => {
+            const { shopGlows, neonStreaks, city } = game.world;
+            assert.equal(shopGlows.types.length, city.buildings.filter((record) => record.neon && !record.landmark).length);
+            assert.equal(shopGlows.rows.length, shopGlows.types.length * 5);
+            assert.equal(neonStreaks.xz.length, neonStreaks.types.length * 2);
+            assert.ok(neonStreaks.types.length > 0 && neonStreaks.types.every((id) => splatsModule.splatType(id).shape === splatsModule.SPLAT_SHAPES.streak));
+        }));
+});
+
+const guideModule = await import("../src/game/targetGuide.js");
+const sightModule = await import("../src/game/sightCones.js");
+const { newRoute, updateRoute } = await import("../src/game/jobPath.js");
+
+describe("target and police sight in 3D (Phase 8)", () => {
+    const POIS_CITY = cityGen.generateCity({ seed: cityGen.CITY_SEED, pois: POIS });
+    const graph = buildRoadGraph(POIS_CITY);
+    const far = (from) => graph.nodes.reduce((best, node) => (Math.hypot(node.x - from.x, node.z - from.z) > Math.hypot(best.x - from.x, best.z - from.z) ? node : best), from);
+
+    /** A target guide on the real road graph, with its own splats. */
+    function guide() {
+        const scene = new THREE_LIB.Scene();
+        const splats = splatsModule.createSplats(new THREE_LIB.Scene());
+        const state = { screen: "playing", race: null, mission: { failed: false, from: null, to: null }, worldEvent: { active: false }, settings: {} };
+        const renderPose = { x: graph.nodes[0].x, z: graph.nodes[0].z };
+        const events = [];
+        // The chase camera 12.8 m behind (-z of) the car.
+        const camera = { position: { x: renderPose.x, y: 24, z: renderPose.z - 12.8 } };
+        const target = guideModule.createTargetGuide({ scene, camera, state, splats, roadGraph: graph, renderPose, entities: { eventPickups: events } });
+        const frame = (dt = 1) => {
+            splats.begin();
+            target.draw(dt, 1.5);
+            splats.end();
+            return splats.groupCount("target");
+        };
+        return { scene, splats, state, camera, renderPose, events, target, frame };
+    }
+
+    /** Positions of the chevrons this frame (the marker is the first instance of the group). */
+    function chevrons(splats) {
+        const list = [];
+        const { array } = splats.meshes.add.instanceMatrix;
+        for (let i = 1; i < splats.count("add"); i += 1) list.push({ x: array[i * 16 + 12], z: array[i * 16 + 14] });
+        return list;
+    }
+
+    it("the target is the race checkpoint, else the job's place, else the active event", () => {
+        const events = [{ x: 9, z: 9 }];
+        const state = { race: null, mission: { failed: false, from: { x: 1 }, to: { x: 2 } }, worldEvent: { active: true } };
+        assert.equal(guideModule.currentTarget(state, events).x, 1);
+        state.mission.from = null;
+        assert.equal(guideModule.currentTarget(state, events).x, 2);
+        state.mission.failed = true;
+        assert.equal(guideModule.currentTarget(state, events), events[0]);
+        state.worldEvent.active = false;
+        assert.equal(guideModule.currentTarget(state, events), null);
+        state.race = { active: true, checkpoints: [{ x: 5 }, { x: 6 }], player: { index: 1 } };
+        assert.equal(guideModule.currentTarget(state, events).x, 6);
+    });
+
+    it("the route follows the road graph, searches only on a new node or target and ends at the target", () => {
+        const route = newRoute();
+        const from = { x: graph.nodes[0].x, z: graph.nodes[0].z };
+        const node = far(graph.nodes[0]);
+        const to = { x: node.x, z: node.z };
+        const path = findPath(graph, nearestNode(graph, from.x, from.z), node);
+        assert.equal(updateRoute(route, graph, from, to), true);
+        assert.ok(path.length > 6 && route.count === 5, `${route.count} waypoints of a ${path.length}-node path`);
+        for (let i = 0; i < route.count; i += 1) {
+            assert.ok(path.some((n) => n.x === route.points[i * 2] && n.z === route.points[i * 2 + 1]), "a node of the path");
+        }
+        assert.equal(updateRoute(route, graph, from, to), false);
+        assert.equal(updateRoute(route, graph, { x: from.x + 0.5, z: from.z }, { x: to.x + 1, z: to.z }), false, "same nodes, target barely moved");
+        assert.equal(updateRoute(route, graph, from, from), true);
+        assert.deepEqual([route.count, route.points[0], route.points[1]], [1, from.x, from.z], "one block: straight to the target");
+        assert.equal(route.searches, 2);
+        route.clear();
+        assert.equal(updateRoute(route, graph, from, from), true, "cleared routes search again");
+    });
+
+    it("beside the road of the next leg the route leads to the corner first, not diagonally through the block", () => {
+        const route = newRoute();
+        updateRoute(route, graph, { x: -114.4, z: 297 }, { x: -300, z: 37.5 });
+        assert.deepEqual([route.points[0], route.points[1]], [-150, 300]);
+        // Past the corner and on the road of that leg, the corner is dropped.
+        route.clear();
+        updateRoute(route, graph, { x: -150, z: 280 }, { x: -300, z: 37.5 });
+        assert.ok(route.points[1] < 280, `${route.points[0]}, ${route.points[1]}`);
+    });
+
+    it("at most 3 chevrons, on the way, none inside the target's ring; searches are throttled", () => {
+        const g = guide();
+        const node = far(graph.nodes[0]);
+        g.state.mission.to = { x: node.x, z: node.z };
+        assert.equal(g.frame(), 4, "marker and 3 chevrons");
+        const marks = chevrons(g.splats);
+        const distances = marks.map((mark) => Math.hypot(mark.x - g.renderPose.x, mark.z - g.renderPose.z));
+        assert.ok(distances[0] > 5 && distances[0] <= distances[1] && distances[1] <= distances[2] + 1e-6 && distances[2] <= 29, JSON.stringify(distances));
+        for (let i = 0; i < 20; i += 1) g.frame(1 / 60);
+        assert.equal(g.target.route.searches, 1);
+        const before = g.target.route.searches;
+        for (let i = 0; i < 60; i += 1) {
+            g.state.mission.to = graph.nodes[(i * 7) % graph.nodes.length];
+            g.frame(1 / 60);
+        }
+        assert.ok(g.target.route.searches - before <= 5, `${g.target.route.searches - before} searches in a second`);
+        g.state.mission.to = { x: g.renderPose.x + 8, z: g.renderPose.z };
+        assert.equal(g.frame(), 1, "too close for a chevron: the marker only");
+    });
+
+    it("one column at the target: gone near the player, still with reduced motion, hidden without target or run", () => {
+        const g = guide();
+        const column = g.target.column.mesh;
+        assert.equal(g.scene.children.length, 1);
+        assert.ok(column.geometry.parameters.openEnded && column.material.forceSinglePass && !column.material.depthWrite && column.material.depthTest);
+        assert.equal(column.material.blending, THREE_LIB.AdditiveBlending);
+        g.state.mission.to = { x: g.renderPose.x + 40, z: g.renderPose.z };
+        g.frame();
+        assert.deepEqual([column.visible, column.position.x, column.position.z], [true, g.state.mission.to.x, g.renderPose.z]);
+        assert.ok(column.material.uniforms.uScroll.value > 0);
+        g.state.settings.reducedMotion = true;
+        g.frame();
+        assert.equal(column.material.uniforms.uScroll.value, 0);
+        g.renderPose.x += 40 - guideModule.TARGET_GUIDE.fadeNear;
+        g.frame();
+        assert.equal(column.visible, false, "never in front of the car");
+        g.renderPose.x -= 30;
+        g.state.mission.to = { x: g.camera.position.x, z: g.camera.position.z };
+        g.frame();
+        assert.equal(column.visible, false, "nor between the camera and the car");
+        g.state.mission.to = { x: g.renderPose.x + 40, z: g.renderPose.z };
+        for (const screen of ["menu", "garage", "results"]) {
+            g.state.screen = "playing";
+            g.frame();
+            assert.equal(column.visible, true);
+            g.state.screen = screen;
+            assert.equal(g.frame(), 0, screen);
+            assert.equal(column.visible, false, screen);
+        }
+        g.state.screen = "playing";
+        g.frame();
+        g.target.reset();
+        assert.deepEqual([column.visible, g.target.route.count], [false, 0], "run restart");
+    });
+
+    const cop = (x, extra = {}) => ({ los: true, state: "chase", revealed: true, mesh: { position: { x, z: 0 } }, ...extra });
+
+    it("sight cones only for cops that see the player within 40 m, the 6 nearest, never an unrevealed one", () => {
+        const police = [
+            cop(30), cop(5, { los: false }), cop(41), cop(6, { revealed: false, state: "patrol" }), cop(7, { leaving: true }),
+            cop(8, { blindTimer: 1 }), cop(9, { stunned: 1 }), cop(25), cop(12), cop(35), cop(18), cop(15), cop(20), cop(39),
+        ];
+        const out = new Array(6);
+        const count = sightModule.pickSightCops(police, { x: 0, z: 0 }, out, new Float64Array(6));
+        assert.equal(count, 6);
+        assert.deepEqual(out.map((agent) => agent.mesh.position.x), [12, 15, 18, 20, 25, 30]);
+    });
+
+    it("one fan per seeing cop in the minimap's state colour, pointing at the car, none outside a run", () => {
+        const splats = splatsModule.createSplats(new THREE_LIB.Scene());
+        const state = { screen: "playing" };
+        const police = [cop(20, { state: "patrol" }), cop(30, { state: "search" }), cop(10), cop(15, { los: false })];
+        const cones = sightModule.createSightCones({ state, splats, renderPose: { x: 0, z: 0 }, entities: { police } });
+        const draw = () => {
+            splats.begin();
+            cones.draw();
+            splats.end();
+            return splats.groupCount("sight");
+        };
+        assert.equal(draw(), 3);
+        const colors = splats.meshes.add.geometry.getAttribute("aColor").array;
+        ["sightConeChase", "sightCone", "sightConeSearch"].forEach((id, i) => {
+            const color = splatsModule.splatType(id).color;
+            assert.ok(Math.abs(colors[i * 3] - color.r) < 1e-6 && Math.abs(colors[i * 3 + 2] - color.b) < 1e-6, id);
+        });
+        assert.equal(splatsModule.splatType("sightCone").color.getHexString(), "63c8ff");
+        assert.equal(splatsModule.splatType("sightConeChase").color.getHexString(), "ff5a4c");
+        assert.equal(splatsModule.splatType("sightConeSearch").color.getHexString(), "ff9c45");
+        const matrix = splats.meshes.add.instanceMatrix.array;
+        const length = Math.hypot(matrix[8], matrix[10]);
+        assert.ok(Math.abs(matrix[12] - (10 - length / 2)) < 1e-5 && length <= 10 - 2.5 + 1e-5, "apex at the cop, short of the car");
+        state.screen = "results";
+        assert.equal(draw(), 0);
+    });
+
+    it("in the running game: target and sight splats in the run, all gone in menu, garage and after a restart", () =>
+        withGame((game) => {
+            const { splats, entities } = game.runtime;
+            const column = game.scene.getObjectByName("targetColumn");
+            game.step(2);
+            assert.ok(splats.groupCount("target") >= 1, "the job has a place");
+            game.runtime.setHeat(3);
+            game.step(600);
+            const seeing = entities.police.filter((agent) => agent.los && agent.revealed !== false && !agent.leaving
+                && Math.hypot(agent.mesh.position.x - game.state.renderPose.x, agent.mesh.position.z - game.state.renderPose.z) <= 40).length;
+            assert.equal(splats.groupCount("sight"), Math.min(6, seeing));
+            assert.ok(seeing > 0, "at heat 3 somebody sees the car");
+            game.runtime.openMenu();
+            game.step(1);
+            assert.equal(splats.groupCount("target") + splats.groupCount("sight"), 0);
+            assert.equal(column.visible, false);
+            game.runtime.startRun();
+            assert.equal(column.visible, false);
+            game.step(2);
+            assert.ok(splats.groupCount("target") >= 1);
+            game.runtime.openGarage();
+            game.step(1);
+            assert.equal(splats.groupCount("target") + splats.groupCount("sight"), 0);
+            assert.equal(column.visible, false);
+        }));
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 8: procedural windows, edge strips, roof objects, holograms and manhole steam.
+
+const details = await import("../src/world/streetDetails.js");
+const cityMaterials = await import("../src/world/materials.js");
+const { createWeatherSystem } = await import("../src/systems/weather.js");
+
+describe("buildings and atmosphere (Phase 8)", () => {
+    const city = () => cityGen.getCity(cityGen.CITY_SEED, POIS);
+    const colors = [[1, 0, 0], [0, 1, 1]];
+    /** Runs `fn` with a Math.random that throws: placement must use its own stream only. */
+    const withoutGameRandom = (fn) => {
+        const original = Math.random;
+        Math.random = () => { throw new Error("drew from Math.random"); };
+        try { return fn(); } finally { Math.random = original; }
+    };
+
+    it("details are placed deterministically from private streams, on roofs, facades and roads", () => {
+        const map = city();
+        const all = () => [details.createRoofProps(map), details.createEdgeStrips(map, colors), details.createHologramSpots(map, colors), details.createManholes(map)];
+        const [roofs, strips, holograms, manholes] = withoutGameRandom(all);
+        assert.deepEqual(all(), [roofs, strips, holograms, manholes]);
+        assert.ok(roofs.length > 50 && strips.length > 10 && manholes.length > 10, `${roofs.length} roof objects, ${strips.length} strips, ${manholes.length} manholes`);
+        assert.deepEqual([...new Set(roofs.map((roof) => roof.part))].sort(), [...details.ROOF_PARTS].sort());
+        for (const roof of roofs) {
+            assert.ok(map.buildings.some((b) => !b.landmark && Math.abs(roof.x - b.x) < b.w / 2 && Math.abs(roof.z - b.z) < b.d / 2 && Math.abs(roof.y - b.h - details.ROOF_TOP) < 1e-9), "on a roof");
+        }
+        assert.ok(holograms.length > 0 && holograms.length <= details.MAX_HOLOGRAMS && details.MAX_HOLOGRAMS === 12);
+        for (const spot of holograms) {
+            assert.equal(cityGen.districtIdAt(spot.x, spot.z), "core");
+            assert.ok(spot.y - spot.height / 2 >= 4, "above car height");
+            assert.notEqual(cityGen.surfaceCodeAt(map.surface, spot.x, spot.z), cityGen.SURFACE.road, "not over the road");
+        }
+        for (const manhole of manholes) assert.equal(cityGen.surfaceCodeAt(map.surface, manhole.x, manhole.z), cityGen.SURFACE.road);
+    });
+
+    it("the built city adds 3 roof batches and 1 hologram draw, and no obstacle", () => {
+        const { scene, world } = buildWorldScene();
+        const roofs = propBatches(scene).filter((mesh) => mesh.userData.propPart.startsWith("roof"));
+        assert.equal(roofs.length, details.ROOF_PARTS.length, "one batch per part, not split per chunk");
+        assert.ok(roofs.every((mesh) => mesh.material.userData.occlusionFade && !mesh.castShadow), "fade with the building, no shadow draws");
+        const triangles = roofs.reduce((sum, mesh) => sum + mesh.count * (mesh.geometry.index.count / 3), 0);
+        assert.ok(triangles < 30000, `${triangles} triangles of roof objects`);
+        const holograms = scene.children.filter((object) => object.name === "holograms");
+        assert.equal(holograms.length, 1);
+        const [mesh] = holograms;
+        assert.ok(mesh.isInstancedMesh && mesh.count <= 12);
+        assert.equal(mesh.material.blending, THREE_LIB.AdditiveBlending);
+        assert.equal(mesh.material.depthWrite, false);
+        assert.equal(mesh.material.userData.occlusionFade, true);
+        assert.ok(world.obstacles.every((obstacle) => !obstacle.type.startsWith("roof") && obstacle.type !== "manhole"));
+        assert.equal(world.obstacles.length, city().props.filter((record) => record.type !== "none").length);
+        world.updateVisuals(2, 1, 0, false);
+        assert.ok(mesh.material.uniforms.uHoloTime.value > 0);
+        assert.equal(cityMaterials.windowUniforms.uWindowMotion.value, 1);
+        world.updateVisuals(2, 1, 0, true);
+        assert.equal(mesh.material.uniforms.uHoloTime.value, 0, "reduced motion: static");
+        assert.equal(cityMaterials.windowUniforms.uWindowMotion.value, 0);
+    });
+
+    it("window flicker chains with the occlusion fade and seeds each window from its own centre", () => {
+        const { scene } = buildWorldScene();
+        const material = cityMeshes(scene).find((mesh) => mesh.material.name === "city:windows").material;
+        assert.match(material.customProgramCacheKey(), /window-flicker.*occlusion/);
+        const shader = { uniforms: {}, vertexShader: THREE_LIB.ShaderLib.basic.vertexShader, fragmentShader: THREE_LIB.ShaderLib.basic.fragmentShader };
+        material.onBeforeCompile(shader);
+        assert.ok(shader.vertexShader.includes("windowSeed") && shader.vertexShader.includes("vFadeWorld"));
+        assert.ok(shader.fragmentShader.includes("diffuseColor.rgb *= vWindowLevel") && shader.fragmentShader.includes("uFadeCount"));
+        assert.equal(shader.uniforms.uWindowTime, cityMaterials.windowUniforms.uWindowTime);
+    });
+
+    it("edge strips join the neon bucket only in chunks that already have a neon mesh", async () => {
+        const { build } = await import("../src/world/buildContext.js");
+        const { flushBuildingEmitters } = await import("../src/world/buildings.js");
+        const saved = { ...build };
+        const added = [];
+        const quad = (x) => ({ x, y: 5, z: 1, ry: 0, color: [1, 1, 1] });
+        try {
+            Object.assign(build, { sink: { windows: [], neon: [quad(1)] }, neonMaterial: "neon", windowMaterial: "windows", mesh: { addGeometry: (material, geometry) => added.push([material, geometry.getAttribute("position").count]) } });
+            flushBuildingEmitters([quad(2), quad(500)]);
+        } finally {
+            Object.assign(build, saved);
+        }
+        assert.deepEqual(added, [["neon", 8]], "one mesh: the sign and the strip beside it; the far strip is dropped");
+    });
+
+    it("manhole steam puffs near the player on high and low, not on mobile or with reduced motion", () => {
+        const puffs = (tier, settings = {}) => {
+            let count = 0;
+            const state = { player: { x: 0, z: 0 }, weather: { mode: "clear", wetness: 0 }, settings, screen: "playing", time: { cycle: 0 } };
+            const weather = createWeatherSystem({
+                state, scene: {}, renderer: {}, lights: null, audio: null,
+                post: { getQualityConfig: () => quality.QUALITY_LEVELS[tier], setAtmosphere() {}, setWetness() {} },
+                world: { obstacles: [], manholes: [{ x: 5, z: 5 }, { x: 200, z: 0 }], updateVisuals() {} },
+                effects: { spawnSmoke: () => { count += 1; } },
+            });
+            for (let i = 0; i < 120; i += 1) weather.update(1 / 60);
+            return count;
+        };
+        assert.ok(puffs("high") >= 4 && puffs("low") >= 4, "the near manhole only, a few puffs in 2 s");
+        assert.ok(puffs("high") <= 6);
+        assert.equal(puffs("mobile"), 0);
+        assert.equal(puffs("high", { reducedMotion: true }), 0);
+    });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 8: light strips on the cars and light trails behind the tail lights.
+
+const { createLightTrails, TRAIL } = await import("../src/render/lightTrails.js");
+
+describe("light strips and light trails (Phase 8)", () => {
+    const vehicle = (x = 0, z = 0) => {
+        const car = createCar(CAR_MODELS[0], builderMaterials);
+        car.position.set(x, 0.37, z);
+        return car;
+    };
+    const rig = (cops = 0) => {
+        const scene = new THREE_LIB.Scene();
+        const trails = createLightTrails(scene);
+        const player = createCar(CAR_MODELS[0], builderMaterials, { player: true });
+        const police = Array.from({ length: cops }, (_, i) => ({ mesh: vehicle(5 + i * 3, 0), speed: 25 }));
+        const frame = { player, speed: 25, nitro: false, braking: false, police, cops: 4, reduced: false };
+        const drive = (steps, dz = 0.4) => {
+            for (let i = 0; i < steps; i += 1) {
+                player.position.z += dz;
+                for (const agent of police) agent.mesh.position.z += dz;
+                trails.update(1 / 60, frame);
+            }
+        };
+        return { scene, trails, player, police, frame, drive };
+    };
+    const brightest = (trails) => trails.mesh.geometry.getAttribute("color").array.reduce((max, value) => Math.max(max, value), 0);
+
+    it("every car carries its light strips in the existing light meshes, at no extra draw", () => {
+        const player = createCar(CAR_MODELS[0], builderMaterials, { player: true });
+        const npc = vehicle();
+        const height = CAR_MODELS[0].height;
+        const hasY = (geometry, y) => {
+            const position = geometry.getAttribute("position");
+            for (let i = 0; i < position.count; i += 1) if (Math.abs(position.getY(i) - y) < 1e-4) return true;
+            return false;
+        };
+        const tailStrip = 0.145 + 0.0125;
+        assert.ok(hasY(npc.userData.parts.meshes.tail.geometry, tailStrip), "rear light bar");
+        assert.ok(hasY(npc.userData.parts.meshes.head.geometry, -0.075 - 0.0125), "front light strip");
+        assert.ok(hasY(player.userData.parts.meshes.lights.geometry, height / 2 - 0.09 + 0.015), "player waist lines");
+        assert.ok(vehicles.countCarDraws(npc) <= 9);
+        assert.ok(vehicles.countCarDraws(createCar(CAR_MODELS[0], builderMaterials, { player: true, headlightSpot: true })) <= 9);
+        assert.equal(vehicles.countCarDraws(createCar(CAR_MODELS[0], builderMaterials, { lod: "low" })), 2);
+    });
+
+    it("one mesh with a fixed pool: the player and at most the 4 nearest cops, mobile the player only", () => {
+        const { scene, trails, police, frame, drive } = rig(8);
+        const geometry = trails.mesh.geometry;
+        const arrays = [geometry.getAttribute("position").array, geometry.getAttribute("color").array, geometry.index.array];
+        drive(60);
+        assert.equal(scene.children.length, 1, "one draw for all trails");
+        assert.ok(trails.mesh.visible);
+        const owners = [1, 2, 3, 4].map((slot) => trails.ownerOf(slot));
+        assert.deepEqual(new Set(owners), new Set(police.slice(0, 4)), "the four nearest");
+        assert.equal(trails.pointsOf(0), TRAIL.points);
+        assert.deepEqual([geometry.getAttribute("position").array, geometry.getAttribute("color").array, geometry.index.array], arrays);
+        arrays.forEach((array, i) => assert.equal([geometry.getAttribute("position").array, geometry.getAttribute("color").array, geometry.index.array][i], array, "no new buffers"));
+        assert.equal(arrays[0].length, (TRAIL.cops + 1) * 2 * TRAIL.points * 2 * 3);
+        assert.ok(arrays[0].every(Number.isFinite));
+        frame.cops = 0;
+        drive(1);
+        assert.deepEqual([1, 2, 3, 4].map((slot) => trails.pointsOf(slot)), [0, 0, 0, 0]);
+        assert.ok(trails.pointsOf(0) > 0);
+        assert.deepEqual(quality.QUALITY_TIERS.map((tier) => quality.QUALITY_LEVELS[tier].trailCops), [4, 4, 0]);
+    });
+
+    it("an unrevealed unmarked cop gets no trail until it is revealed", () => {
+        const { trails, police, drive } = rig(2);
+        police[0].revealed = false;
+        drive(40);
+        const owners = () => [1, 2, 3, 4].map((slot) => trails.ownerOf(slot));
+        assert.ok(!owners().includes(police[0]), "the disguise holds");
+        assert.ok(owners().includes(police[1]));
+        police[0].revealed = true;
+        drive(1);
+        assert.ok(owners().includes(police[0]));
+    });
+
+    it("on the idle screens the near NPC cars keep their splat road light", () =>
+        withGame((game) => {
+            const { post } = stubPipeline(game);
+            post.setQuality("high");
+            const { splats, entities } = game.runtime;
+            game.step(2);
+            game.runtime.openMenu();
+            const cars = [...entities.traffic, ...entities.police];
+            for (const agent of cars) agent.mesh.position.x = game.state.player.x + 500;
+            game.runtime.update(1 / 60, idle());
+            assert.equal(splats.groupCount("cone"), 0);
+            const car = entities.traffic[0].mesh;
+            setCarLod(car, "full");
+            car.position.set(game.state.player.x + 8, car.position.y, game.state.player.z);
+            game.runtime.update(1 / 60, idle());
+            assert.equal(splats.groupCount("cone"), 1);
+            setNpcShadowsEnabled(true);
+            setHeadlightSpotEnabled(true);
+        }));
+
+    it("stronger with speed, nitro and braking; shorter and dimmer with reduced motion", () => {
+        const level = (patch) => {
+            const { trails, frame, drive } = rig();
+            Object.assign(frame, patch);
+            drive(40);
+            return { glow: brightest(trails), points: trails.pointsOf(0), visible: trails.mesh.visible };
+        };
+        const slow = level({ speed: 3 });
+        assert.equal(slow.visible, false, "no trail (and no draw) when slow");
+        const cruise = level({ speed: 17 });
+        assert.ok(level({ speed: 25 }).glow > cruise.glow);
+        assert.ok(level({ speed: 17, nitro: true }).glow > level({ speed: 17, braking: true }).glow);
+        assert.ok(level({ speed: 17, braking: true }).glow > cruise.glow);
+        const reduced = level({ speed: 17, reduced: true });
+        assert.ok(reduced.glow < cruise.glow && reduced.points === TRAIL.reducedPoints);
+    });
+
+    it("cleared on a jump over 20 m, on clear(), on another player car and on a respawned cop", () => {
+        const { trails, player, police, frame, drive } = rig(1);
+        drive(40);
+        player.position.z += 25;
+        police[0].mesh.position.z += 25;
+        trails.update(1 / 60, frame);
+        assert.deepEqual([trails.pointsOf(0), trails.pointsOf(1)], [1, 1], "the jump starts both over");
+        drive(20);
+        frame.player = createCar(CAR_MODELS[1], builderMaterials, { player: true });
+        frame.player.position.copy(player.position);
+        trails.update(1 / 60, frame);
+        assert.equal(trails.pointsOf(0), 1, "car change");
+        police[0] = { mesh: police[0].mesh, speed: 25 };
+        trails.update(1 / 60, frame);
+        assert.equal(trails.pointsOf(1), 1, "a new agent in the same pooled mesh");
+        trails.clear();
+        assert.deepEqual([trails.pointsOf(0), trails.pointsOf(1), trails.mesh.visible], [0, 0, false]);
+    });
+
+    it("in the running game: trails in the run, gone after a placement, in the menu and after a restart", () =>
+        withGame((game) => {
+            game.runtime.reset();
+            const trails = game.scene.getObjectByName("lightTrails");
+            assert.ok(trails && !trails.visible);
+            game.runtime.simulate(150, createFakeInput({ throttle: true }));
+            assert.ok(trails.visible, "driving fast draws them");
+            const { x, z } = game.state.player;
+            game.runtime.placePlayer(x + 1, z, 0);
+            const xs = trails.geometry.getAttribute("position").array;
+            game.runtime.simulate(1, idle());
+            assert.ok(!trails.visible, "a short teleport clears too");
+            game.runtime.simulate(150, createFakeInput({ throttle: true }));
+            game.runtime.reset();
+            game.runtime.simulate(1, idle());
+            assert.ok(!trails.visible);
+            assert.equal(trails.geometry.getAttribute("position").array, xs);
+            game.runtime.simulate(150, createFakeInput({ throttle: true }));
+            game.runtime.openMenu();
+            game.runtime.update(1 / 60, idle());
+            assert.ok(!trails.visible, "menu");
+        }));
+
+    it("mobile drops the roof objects (3 draws) to stay within its draw allowance, desktop keeps them", () =>
+        withGame((game) => {
+            const { post } = stubPipeline(game);
+            const roofs = [];
+            game.scene.traverse((node) => { if (node.userData.propPart?.startsWith("roof")) roofs.push(node); });
+            assert.equal(roofs.length, 3);
+            for (const [tier, visible] of [["mobile", false], ["low", true], ["mobile", false], ["high", true]]) {
+                post.setQuality(tier);
+                assert.deepEqual(roofs.map((mesh) => mesh.visible), [visible, visible, visible], tier);
+            }
+            setNpcShadowsEnabled(true);
+            setHeadlightSpotEnabled(true);
+        }));
+
+    it("prewarm compiles the hidden scene meshes and the reflection programs, without merging the city", () =>
+        withGame(async (game) => {
+            const compiled = [];
+            game.renderer.compileAsync = async (object) => compiled.push(object);
+            assert.equal(await game.runtime.prewarm(), true);
+            assert.ok(compiled.includes(game.scene), "the whole scene, also what is still invisible");
+            const reflection = game.post.getReflection?.();
+            if (reflection) {
+                assert.ok(compiled.includes(reflection.scene));
+                assert.deepEqual(reflection.scene.children.map((child) => child.name), ["reflection:lights"], "the stand-in is gone again");
+            }
         }));
 });

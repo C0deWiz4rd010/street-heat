@@ -37,9 +37,11 @@ import { createRunLoop } from "./game/runLoop.js";
 import { createRunReset } from "./game/runReset.js";
 import { createStyle } from "./game/style.js";
 import { createScreenControl } from "./game/screenControl.js";
+import { createSightCones } from "./game/sightCones.js";
 import { createSimStep } from "./game/simStep.js";
 import { createSpawnDirector } from "./game/spawnDirector.js";
 import { createTagSystem } from "./game/tags.js";
+import { createTargetGuide } from "./game/targetGuide.js";
 import { createVehicleVisuals } from "./game/vehicleVisuals.js";
 import { createWanted } from "./game/wanted.js";
 import { createEventBus } from "./core/eventBus.js";
@@ -132,6 +134,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             return systems.garage.refusal;
         },
     };
+    systems.targetGuide = createTargetGuide(ctx);
+    systems.sightCones = createSightCones(ctx);
     systems.vehicleVisuals = createVehicleVisuals(ctx);
     systems.presentation = createPresentation(ctx);
     systems.frameLoop = createFrameLoop(ctx);
