@@ -907,7 +907,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         spawnParticle, addScore, spawnPopup, destroyObstacle, crashFx, setStatus, persistProfile, flushProfile, updateWanted,
     });
     const trafficSystem = createTrafficSystem({
-        traffic, state, world, scene, sharedMaterials,
+        traffic, police, state, world, camera, scene, sharedMaterials, isSpotBlocked: isTrafficSpotBlocked,
         triggerNearMiss: playerSystem.nearMiss, damagePlayer: playerSystem.damage, crashFx, spawnParticle, registerTrafficCrash,
     });
     // Events and the boss mission place their convoys on the same districts' streets.
@@ -924,6 +924,18 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         spawnPopup, damagePlayer: playerSystem.damage, crashFx, spawnParticle, setStatus, removeMesh, isInEscapeCover, updateWanted,
         isScannerActive: () => Boolean(activeScannerZoneId),
     });
+
+    /** Roadblocks, hazards and the convoy, race and boss vehicles: recycled traffic never lands on them. */
+    function isTrafficSpotBlocked(x, z, radius) {
+        const taken = (body) => distanceSq(x, z, body.x, body.z) < (radius + (body.radius ?? 2.5) + 3) ** 2;
+        for (let i = 0; i < roadblocks.length; i += 1) if (taken(roadblocks[i])) return true;
+        for (let i = 0; i < hazards.length; i += 1) if (taken(hazards[i])) return true;
+        for (let i = 0; i < eventPickups.length; i += 1) if (taken(eventPickups[i])) return true;
+        const racers = state.race?.racers;
+        if (racers) for (let i = 0; i < racers.length; i += 1) if (taken(racers[i])) return true;
+        const boss = missionSystem.mover();
+        return Boolean(boss && taken(boss));
+    }
 
     function updateDistrict() {
         const nextDistrict = getDistrictAt(state.player.x, state.player.z);
@@ -1268,9 +1280,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             }
             x = clamp(x, -CONFIG.map.size / 2, CONFIG.map.size / 2);
             z = clamp(z, -CONFIG.map.size / 2, CONFIG.map.size / 2);
-            if (districtIdAt(x, z) === district.id && !insideBuilding(world, x, z, 1.5) && !harborWaterAt(x, z)) break;
+            if (districtIdAt(x, z) === district.id && !insideBuilding(world, x, z, 1.5) && !harborWaterAt(x, z)) return { x, z };
         }
-        return { x, z };
+        // The window can miss the district entirely (a quarter seen from the core): never leave the point indoors.
+        const road = snapToRoad(x, z);
+        return { x: road.x, z: road.z };
     }
 
     function pickWeightedKey(weights) {
@@ -2393,6 +2407,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         entityCounts,
         entities: { traffic, police, pickups, roadblocks, hazards, eventPickups },
         roadGraph,
+        trafficSystem,
         playerCar,
         splats,
         effects,

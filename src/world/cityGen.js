@@ -17,7 +17,7 @@ import { mulberry32 } from "../core/rng.js";
  *   in O(1) without allocation (heights.js, the vehicle surface).
  *
  * Everything comes from one mulberry32 stream: the same seed gives the same city (cityHash), another seed
- * another one. The road lines stay fixed (the traffic still drives on the line grid until Phase 4c); alleys,
+ * another one. The road lines stay fixed (events and convoys still use the line grid); alleys,
  * block kinds, buildings, props, garages and names follow the seed.
  */
 

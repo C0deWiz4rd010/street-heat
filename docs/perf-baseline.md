@@ -392,3 +392,32 @@ Phase 4a zum Vergleich: Ø 208,0 / 45 (high), 170,5 / 9 (low), 113,5 / 0 (mobile
 | `index-*.css` | 18,21 kB | 4,55 kB |
 
 Phase 4a: `index` 343,15 kB (gzip 121,08). Der Zuwachs von ≈ 38,6 kB sind Stadtgenerator, Anker-API, Pfadsuche mit Heap und Buckets sowie Save v5; `three` ist unverändert.
+
+## Phase 4c (Verkehr auf Spuren und Recycling)
+
+Gemessen am 2026-12-22 im Browser-Pane mit `?seed=1337&dynres=0&audiotest&mode=poses`, Konsole ohne Fehler. Werte je Pose: Haupt-Calls / Schatten-Calls / Dreiecke in Tausend. Verkehr: 18 Autos.
+
+### Budgetabweichungen
+
+- **`core` Low, Pose 1: 166 Haupt-Calls bei Budget 160** (4b: 123). Alle anderen Werte liegen im Budget. Das Recycling hält den Verkehr jetzt beim Spieler, darum stehen mehr Autos im Bild (voll bis 40 m, je ≤ 9 Draws).
+- **22 Verkehrsautos (Budgettabelle des Plans) sind nicht umgesetzt**, `CONFIG.traffic.startCount` bleibt 18. Mit 22 gemessen (`core`, max Haupt-Calls): high 317 (Budget 250), low 255 (160), mobile 133 (110). Für 22 braucht es zuerst billigere NPC (z. B. eine Obergrenze für Voll-LOD-Autos).
+
+### Haupt-Calls, Schatten-Calls, Dreiecke
+
+| Szene / Tier | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | Ø | max | Ø drawables |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| menu high | 208 / 37 / 42,0 | 203 / 37 / 38,0 | 211 / 37 / 41,0 | 203 / 37 / 40,7 | 202 / 37 / 37,2 | 200 / 37 / 37,1 | 206 / 37 / 39,7 | 201 / 37 / 38,6 | 204 / 37 / 39,3 | 211 / 37 / 42,0 | 187 |
+| menu low | 186 / 8 / 38,9 | 181 / 8 / 34,9 | 192 / 8 / 38,0 | 186 / 8 / 37,6 | 181 / 8 / 34,1 | 178 / 8 / 34,0 | 183 / 8 / 36,6 | 178 / 8 / 36,7 | 183 / 8 / 36,4 | 192 / 8 / 38,9 | 170 |
+| menu mobile | 141 / 0 / 38,6 | 136 / 0 / 34,5 | 147 / 0 / 37,6 | 141 / 0 / 37,2 | 136 / 0 / 33,8 | 133 / 0 / 33,6 | 138 / 0 / 36,2 | 133 / 0 / 36,4 | 138 / 0 / 36,0 | 147 / 0 / 38,6 | 135 |
+| core high | 157 / 39 / 27,4 | 179 / 41 / 30,9 | 139 / 34 / 28,7 | 175 / 61 / 36,1 | 146 / 40 / 34,8 | 167 / 42 / 32,3 | 139 / 37 / 29,5 | 142 / 34 / 29,3 | 156 / 41 / 31,1 | 179 / 61 / 36,1 | 138 |
+| core low | 107 / 9 / 24,0 | 166 / 8 / 26,8 | 117 / 8 / 25,5 | 141 / 9 / 29,1 | 120 / 8 / 31,0 | 145 / 9 / 28,2 | 120 / 7 / 24,9 | 120 / 8 / 25,8 | 130 / 8 / 26,9 | 166 / 9 / 31,0 | 116 |
+| core mobile | 91 / 0 / 19,3 | 97 / 0 / 22,4 | 90 / 0 / 21,2 | 103 / 0 / 24,8 | 92 / 0 / 26,3 | 98 / 0 / 23,9 | 93 / 0 / 20,7 | 87 / 0 / 21,5 | 94 / 0 / 22,5 | 103 / 0 / 26,3 | 91 |
+| docks high | 151 / 28 / 22,6 | 120 / 33 / 20,3 | 127 / 30 / 16,5 | 137 / 30 / 18,9 | 113 / 30 / 19,0 | 110 / 29 / 17,6 | 70 / 24 / 10,5 | 164 / 34 / 22,2 | 124 / 30 / 18,5 | 164 / 34 / 22,6 | 108 |
+| docks low | 123 / 11 / 20,3 | 113 / 8 / 16,1 | 107 / 7 / 12,6 | 102 / 9 / 16,2 | 108 / 8 / 15,9 | 100 / 5 / 13,2 | 65 / 8 / 7,8 | 127 / 9 / 19,3 | 106 / 8 / 15,2 | 127 / 11 / 20,3 | 94 |
+| docks mobile | 84 / 0 / 18,2 | 74 / 0 / 14,4 | 64 / 0 / 11,3 | 80 / 0 / 14,5 | 78 / 0 / 14,6 | 75 / 0 / 11,8 | 52 / 0 / 6,2 | 88 / 0 / 17,4 | 74 / 0 / 13,5 | 88 / 0 / 18,2 | 72 |
+
+### `countDrawables`, Allokationen, Build
+
+- `countDrawables` headless (`npm test`): nur Welt Ø 118,6 (unverändert), ganzes Spiel im Menü (high) Ø 196,4.
+- Allokationen (3600 Schritte, 0 GCs im Fenster): Steady ≈ 130 000–163 000 KB, schwankt von Lauf zu Lauf; 4b lag bei ≈ 146 000–149 300. Die oberen Werte sind eine bekannte, nicht per Profiler zugeordnete Verschlechterung (vermutlich geboxte Doubles) und in Phase 5 zu beheben; das 64-KB-Ziel bleibt TODO.
+- Build: `index-*.js` 392,82 kB (gzip 140,81; 4b: 381,72), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,60 kB (1,69), `index-*.css` 18,21 kB (4,55).

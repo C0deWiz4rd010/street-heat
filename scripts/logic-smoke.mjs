@@ -45,7 +45,9 @@ const { createAudioDirector } = await import("../src/audio.js");
 const { CONFIG, POIS, canonicalDistrictId } = await import("../src/config.js");
 const { insideBuilding, obstacleAt } = await import("../src/world/spatial.js");
 const { createFakeInput } = await import("../src/core/fakeInput.js");
-const { TRAFFIC_LANE_OFFSET, laneCoordinate } = await import("../src/systems/traffic.js");
+const { RECYCLE_DISTANCE, RECYCLE_JAM_SECONDS, RECYCLE_RING, RECYCLE_STAND_SECONDS } = await import("../src/systems/traffic.js");
+const { LANE_OFFSETS, buildLaneGraph, chooseNextEdge, turnControl } = await import("../src/world/lanes.js");
+const { frustumPlanes, sphereInFrustum } = await import("../src/util/frustum.js");
 const { missionSlot } = await import("../src/systems/missions.js");
 const { minimapArrowAngle, worldToMinimap } = await import("../src/util/minimap.js");
 const { createDomCounter, domCounter, setClass, setHTML, setNumber, setOpacity, setScaleX, setText } = await import("../src/ui/dom.js");
@@ -71,7 +73,8 @@ const countMeshes = (object) => {
 };
 
 // TEST_SHARD (set by scripts/test.mjs) picks a share of the top-level suites: "i/n" or "timing". Unset runs all.
-// Every suite starts with the same `seeded()` stream, so results do not depend on the share it runs in.
+// Every suite starts with the same `seeded()` stream and the default NPC shadow switch (a tier test may have changed
+// it), so results do not depend on which suites ran before it in the same process.
 const TIMING_SUITES = new Set(["police AI"]);
 const shard = process.env.TEST_SHARD ?? "";
 let suiteDepth = 0;
@@ -94,7 +97,10 @@ function describe(name, body) {
         suitesRun += 1;
     }
     nodeDescribe(name, () => {
-        if (!nested) before(() => { rngSeed = 11; });
+        if (!nested) before(async () => {
+            rngSeed = 11;
+            (await import("../src/vehicles.js")).setNpcShadowsEnabled(true);
+        });
         suiteDepth += 1;
         try { body(); } finally { suiteDepth -= 1; }
     });
@@ -1599,6 +1605,13 @@ async function withGame(run, options = {}) {
     }
 }
 
+/** Swaps the city for a hand-built collision layout (no grid) and removes every NPC, pickup and hazard. */
+function arena(game, { buildings = [], obstacles = [] } = {}) {
+    Object.assign(game.world, { grid: null, buildings, obstacles });
+    const { traffic, police, pickups, hazards } = game.runtime.entities;
+    for (const list of [traffic, police, pickups, hazards]) list.length = 0;
+}
+
 /** Steps once and returns the health lost in that step (heals count as 0). */
 function stepDamage(game, input) {
     const before = game.state.player.health;
@@ -1897,57 +1910,323 @@ describe("hidden tab (AUD-1, AUDIO-VIS1)", () => {
     });
 });
 
+/** Signed distance of (x, z) to the right of a directed lane-graph edge's road centre line. */
+function rightOfRoad(graph, edge, x, z) {
+    return (z - edge.az) * edge.dx - (x - edge.ax) * edge.dz;
+}
+
+/** The longest straight stretch of the main boulevard: the lane along +z at its north end. */
+function mainStreetLane(graph) {
+    return graph.edges.find((edge) => {
+        const from = graph.nodes[edge.from];
+        return from.x === 0 && from.z === -300 && edge.dz > 0.9;
+    });
+}
+
 describe("traffic lanes (TRAF-1)", () => {
-    it("spawned cars keep right in their own lane", async () => {
-        await withGame((game) => {
-            const traffic = game.runtime.entities.traffic;
-            assert.ok(traffic.length > 0);
-            for (const car of traffic) {
-                const lateral = car.axis === "x" ? car.z : car.x;
-                assert.equal(lateral, car.lane);
-                const street = CONFIG.map.streets.reduce((best, value) => (Math.abs(value - lateral) < Math.abs(best - lateral) ? value : best));
-                assert.ok(Math.abs(car.lane - laneCoordinate(car.axis, street, car.direction)) < 1e-9, "lane = street + right-hand offset");
+    it("every city edge has a right-hand lane per direction, offset by road class", () => {
+        const graph = buildLaneGraph(cityGen.generateCity({ seed: cityGen.CITY_SEED, pois: POIS }));
+        const classes = new Set();
+        for (const edge of graph.edges) {
+            classes.add(edge.roadClass);
+            assert.equal(edge.offset, LANE_OFFSETS[edge.roadClass]);
+            assert.ok(edge.drive > 0, "a lane has a straight part");
+            assert.ok(Math.abs(rightOfRoad(graph, edge, edge.sx, edge.sz) - edge.offset) < 1e-9, "the lane lies to the right");
+            const back = graph.edges[edge.reverse];
+            assert.deepEqual([back.from, back.to], [edge.to, edge.from]);
+            const next = graph.edges[chooseNextEdge(graph, edge.id, seeded)];
+            assert.equal(next.from, edge.to);
+            assert.ok(next.id !== edge.reverse || graph.nodes[edge.to].out.length === 1, "no U-turn");
+        }
+        assert.deepEqual([...classes].sort(), ["alley", "avenue", "boulevard"]);
+        assert.ok(graph.edges.some((edge) => Math.abs(edge.dx) > 0.5 && Math.abs(edge.dz) > 0.5), "the diagonal has lanes");
+    });
+
+    it("no junction movement doubles back and no lane is a stub (short city edges are part of the junction)", () => {
+        const graph = buildLaneGraph(cityGen.generateCity({ seed: cityGen.CITY_SEED, pois: POIS }));
+        const control = { cx: 0, cz: 0 };
+        let movements = 0;
+        let worst = 0;
+        for (const a of graph.edges) {
+            assert.ok(a.drive >= 2, `lane ${a.id} has only ${a.drive.toFixed(3)} m`);
+            for (const id of graph.nodes[a.to].out) {
+                if (id === a.reverse) continue;
+                const b = graph.edges[id];
+                turnControl(graph, a.id, id, control);
+                let x = a.sx + a.dx * a.drive;
+                let z = a.sz + a.dz * a.drive;
+                let heading = Math.atan2(a.dx, a.dz);
+                const turnTo = (next) => {
+                    worst = Math.max(worst, Math.abs(wrapAngle(next - heading)));
+                    heading = next;
+                };
+                const x0 = x;
+                const z0 = z;
+                for (let i = 1; i <= 40; i += 1) {
+                    const u = i / 40;
+                    const v = 1 - u;
+                    const px = v * v * x0 + 2 * v * u * control.cx + u * u * b.sx;
+                    const pz = v * v * z0 + 2 * v * u * control.cz + u * u * b.sz;
+                    if (Math.hypot(px - x, pz - z) > 1e-6) turnTo(Math.atan2(px - x, pz - z));
+                    x = px;
+                    z = pz;
+                }
+                turnTo(Math.atan2(b.dx, b.dz));
+                movements += 1;
             }
-            assert.ok(Math.abs(laneCoordinate("x", 26, 1) - laneCoordinate("x", 26, -1) - 2 * TRAFFIC_LANE_OFFSET) < 1e-9, "the two directions are one lane width apart");
-            assert.ok(laneCoordinate("x", 26, 1) > 26 && laneCoordinate("z", 26, 1) < 26, "right-hand side: +x keeps to +z, +z keeps to -x");
+        }
+        assert.ok(movements > 1000, `${movements} movements`);
+        assert.ok(worst < Math.PI / 3, `worst heading jump ${(worst * 180 / Math.PI).toFixed(0)} degrees`);
+    });
+
+    it("a forced car (deadlock breaker) still queues behind its own direction", async () => {
+        await withGame((game) => {
+            const system = game.runtime.trafficSystem;
+            const traffic = game.runtime.entities.traffic;
+            const [a, b] = traffic;
+            arena(game);
+            traffic.push(a, b);
+            game.runtime.placePlayer(40, -262, 0);
+            const lane = mainStreetLane(system.graph);
+            Object.assign(a, { speed: 2.5, naturalSpeed: 6 });
+            Object.assign(b, { speed: 0, naturalSpeed: 0 });
+            system.placeOnEdge(a, lane.id, 15);
+            system.placeOnEdge(b, lane.id, 24);
+            for (let i = 0; i < 240; i += 1) {
+                a.forceTime = 1;
+                game.step(1, idle());
+            }
+            assert.ok(a.speed < 0.6 && Math.hypot(b.x - a.x, b.z - a.z) > a.radius + b.radius, `speed ${a.speed.toFixed(2)}`);
         });
     });
 
-    it("two oncoming cars on the same street each drive more than 30 m in 20 s", async () => {
+    it("spawned cars keep right on their lane", async () => {
         await withGame((game) => {
+            const { graph } = game.runtime.trafficSystem;
+            const traffic = game.runtime.entities.traffic;
+            assert.equal(traffic.length, CONFIG.traffic.startCount);
+            for (const car of traffic) {
+                const edge = graph.edges[car.edge];
+                assert.ok(Math.abs(rightOfRoad(graph, edge, car.x, car.z) - edge.offset) < 1e-9);
+                assert.ok(Math.abs(wrapAngle(car.rotation - Math.atan2(edge.dx, edge.dz))) < 1e-9, "faces along the lane");
+            }
+        });
+    });
+
+    it("two oncoming cars on the same street each drive more than 30 m", async () => {
+        await withGame((game) => {
+            const system = game.runtime.trafficSystem;
             const traffic = game.runtime.entities.traffic;
             const [a, b] = traffic;
-            traffic.length = 0;
+            arena(game);
             traffic.push(a, b);
-            for (const [car, direction, start] of [[a, 1, -20], [b, -1, 20]]) {
-                Object.assign(car, { axis: "x", direction, x: start, lane: laneCoordinate("x", 26, direction), speed: 6, naturalSpeed: 6, pushVx: 0, pushVz: 0 });
-                car.z = car.lane;
+            game.runtime.placePlayer(40, -262, 0);
+            const lane = mainStreetLane(system.graph);
+            for (const [car, edge] of [[a, lane], [b, system.graph.edges[lane.reverse]]]) {
+                Object.assign(car, { speed: 6, naturalSpeed: 6 });
+                system.placeOnEdge(car, edge.id, 2);
             }
             const travelled = [0, 0];
-            for (let i = 0; i < 1200; i += 1) {
-                const before = [a.x, b.x];
+            for (let i = 0; i < 480; i += 1) {
+                const before = [[a.x, a.z], [b.x, b.z]];
                 game.step(1, idle());
                 [a, b].forEach((car, index) => {
-                    const delta = Math.abs(car.x - before[index]);
-                    if (delta < 5) travelled[index] += delta; // ignore the jump at the map wrap
+                    const delta = Math.hypot(car.x - before[index][0], car.z - before[index][1]);
+                    assert.ok(delta < 0.5, `no jump (${delta.toFixed(2)} m)`);
+                    travelled[index] += delta;
                 });
             }
-            assert.ok(travelled.every((metres) => metres > 30), `travelled ${travelled.map((m) => m.toFixed(1)).join(" / ")} m`);
+            assert.ok(travelled[0] > 30 && travelled[1] > 30, `travelled ${travelled.map((v) => v.toFixed(1))} m`);
         });
     });
 
-    it("a car crossing at the look-ahead point still makes traffic brake", async () => {
+    it("a car stops behind a slower one and behind the player", async () => {
         await withGame((game) => {
+            const system = game.runtime.trafficSystem;
             const traffic = game.runtime.entities.traffic;
             const [a, b] = traffic;
-            traffic.length = 0;
+            arena(game);
             traffic.push(a, b);
-            const lane = laneCoordinate("x", 26, 1);
-            Object.assign(a, { axis: "x", direction: 1, x: 10, z: lane, lane, speed: 6, naturalSpeed: 6, pushVx: 0, pushVz: 0 });
-            const lookX = a.x + 5.5 + a.speed * 0.45;
-            Object.assign(b, { axis: "z", direction: 1, x: lookX, z: lane, lane: lookX, speed: 0, naturalSpeed: 0, pushVx: 0, pushVz: 0 });
+            const lane = mainStreetLane(system.graph);
+            game.runtime.placePlayer(40, -262, 0);
+            Object.assign(a, { speed: 6, naturalSpeed: 6 });
+            Object.assign(b, { speed: 0, naturalSpeed: 0 });
+            system.placeOnEdge(a, lane.id, 15);
+            system.placeOnEdge(b, lane.id, 30);
+            game.step(180, idle());
+            const gap = Math.hypot(b.x - a.x, b.z - a.z) - a.radius - b.radius;
+            assert.ok(a.speed < 0.6 && gap > 0, `queued: speed ${a.speed.toFixed(2)}, gap ${gap.toFixed(2)} m`);
+
+            traffic.length = 1;
+            Object.assign(a, { speed: 6 });
+            system.placeOnEdge(a, lane.id, 15);
+            game.runtime.placePlayer(lane.sx, lane.sz + 30, 0);
+            const health = game.state.player.health;
+            game.step(180, idle());
+            assert.ok(a.speed < 0.6, `stopped for the player (${a.speed.toFixed(2)} m/s)`);
+            assert.equal(game.state.player.health, health, "without touching it");
+        });
+    });
+
+    it("a busy crossing runs for 60 s without deadlock", async () => {
+        await withGame((game) => {
+            const system = game.runtime.trafficSystem;
+            const { graph } = system;
+            const traffic = game.runtime.entities.traffic;
+            // One car on every approach at all times: the classic four-way standoff.
+            const cars = traffic.slice(0, 4);
+            arena(game);
+            traffic.push(...cars);
+            game.runtime.placePlayer(30, -30, 0);
+            const centre = graph.nodes.findIndex((node) => node.x === 0 && node.z === 0);
+            const approaches = graph.edges.filter((edge) => edge.to === centre);
+            assert.ok(approaches.length >= 4);
+            let turn = 0;
+            const enter = (car) => {
+                const edge = approaches[turn % approaches.length];
+                // Queue up behind whoever is still waiting on that approach.
+                let s = edge.drive - 8;
+                while (s > 0 && traffic.some((other) => other !== car && other.edge === edge.id && Math.abs(other.s - s) < 7)) s -= 7;
+                if (s <= 0) return false;
+                turn += 1;
+                car.speed = car.naturalSpeed = 5;
+                system.placeOnEdge(car, edge.id, s);
+                return true;
+            };
+            for (const car of traffic) assert.ok(enter(car));
+            let crossings = 0;
+            let longest = 0;
+            for (let i = 0; i < 3600; i += 1) {
+                game.step(1, idle());
+                for (const car of traffic) {
+                    longest = Math.max(longest, car.standTime);
+                    // Through the junction: back to another approach.
+                    if (graph.edges[car.edge].from === centre && car.piece === 0 && car.s > 6 && enter(car)) crossings += 1;
+                }
+            }
+            assert.ok(longest < RECYCLE_STAND_SECONDS - 0.1, `longest wait ${longest.toFixed(2)} s`);
+            assert.ok(crossings >= 16, `${crossings} crossings`);
+        });
+    });
+});
+
+describe("traffic recycling (TRAF-2)", () => {
+    it("the frustum helper matches what the camera sees", () => {
+        const camera = new THREE_LIB.PerspectiveCamera(56, 16 / 9, 0.1, 500);
+        camera.position.set(0, 24, -13);
+        camera.lookAt(0, 0, 0);
+        camera.updateMatrixWorld();
+        const planes = frustumPlanes(camera.projectionMatrix.elements, camera.matrixWorldInverse.elements, new Float64Array(24));
+        assert.ok(sphereInFrustum(planes, 0, 1, 0, 2), "the look point");
+        assert.ok(!sphereInFrustum(planes, 0, 1, -60, 2), "far behind");
+        assert.ok(!sphereInFrustum(planes, 80, 1, 0, 2), "far to the side");
+        assert.ok(!sphereInFrustum(planes, 0, 1, 200, 2), "beyond the top edge");
+        assert.ok(sphereInFrustum(planes, 0, 1, 15, 2), "ahead");
+    });
+
+    /** Steps until the standing car at (x, z) jumps away; returns the seconds it took. */
+    function secondsUntilRecycled(game, car) {
+        const { x, z } = car;
+        let steps = 0;
+        while (steps < 1200 && Math.hypot(car.x - x, car.z - z) < 1) {
             game.step(1, idle());
-            assert.ok(a.speed < 6, `cross traffic ahead: speed ${a.speed.toFixed(3)} < 6`);
+            steps += 1;
+        }
+        return steps / 60;
+    }
+
+    it("a standing car in plain view stays until the jam cap", async () => {
+        await withGame((game) => {
+            const system = game.runtime.trafficSystem;
+            const traffic = game.runtime.entities.traffic;
+            const car = traffic[0];
+            traffic.length = 1;
+            Object.assign(car, { speed: 0, naturalSpeed: 0 });
+            const lane = mainStreetLane(system.graph);
+            game.runtime.placePlayer(lane.sx, lane.sz, 0);
+            system.placeOnEdge(car, lane.id, 12);
+            game.step(1, idle());
+            assert.ok(system.isOnScreen(car.x, car.z, car.radius), "in view");
+            const seconds = secondsUntilRecycled(game, car) + 1 / 60;
+            assert.ok(Math.abs(seconds - RECYCLE_JAM_SECONDS) < 0.1, `moved after ${seconds.toFixed(2)} s`);
+        });
+    });
+
+    it("a car that stood for 4 s out of view moves to a free lane spot out of sight, with prev = cur", async () => {
+        await withGame((game) => {
+            const system = game.runtime.trafficSystem;
+            const traffic = game.runtime.entities.traffic;
+            const car = traffic[0];
+            traffic.length = 1;
+            const player = game.state.player;
+            Object.assign(car, { speed: 0, naturalSpeed: 0 });
+            const lane = mainStreetLane(system.graph);
+            game.runtime.placePlayer(lane.sx, lane.sz, 0);
+            // Far up the road: out of the frustum, but well within the recycle distance.
+            game.runtime.placePlayer(lane.sx, lane.sz + 60, 0);
+            system.placeOnEdge(car, lane.id, 2);
+            game.step(1, idle());
+            assert.ok(!system.isOnScreen(car.x, car.z, car.radius), "out of view");
+            const mesh = car.mesh;
+            const seconds = secondsUntilRecycled(game, car) + 1 / 60;
+            assert.ok(Math.abs(seconds - RECYCLE_STAND_SECONDS) < 0.1, `moved after ${seconds.toFixed(2)} s`);
+            assert.equal(car.mesh, mesh, "the mesh is reused");
+            assert.deepEqual([car.prevX, car.prevZ], [car.x, car.z]);
+            const distance = Math.hypot(car.x - player.x, car.z - player.z);
+            assert.ok(distance >= RECYCLE_RING.min - 0.1 && distance <= RECYCLE_RING.max + 0.1, `${distance.toFixed(1)} m away`);
+            assert.ok(!system.isOnScreen(car.x, car.z, car.radius), "outside the frustum");
+        });
+    });
+
+    // The plan's "never more than 2 cars standing longer than 4 s" counts cars out of view (and everything while the
+    // player drives): a queue in plain view, e.g. behind the parked player, may wait up to the jam cap.
+    it("120 s headless: surroundings stay full, no more than 2 cars stand longer than 4 s unseen or on the move", async () => {
+        await withGame((game) => {
+            const system = game.runtime.trafficSystem;
+            const traffic = game.runtime.entities.traffic;
+            const player = game.state.player;
+            game.runtime.setSpawnsFrozen(true);
+            const still = new Map(traffic.map((car) => [car, { x: car.x, z: car.z, time: 0 }]));
+            let recycles = 0;
+            let minNear = Infinity;
+            let worstStanding = 0;
+            let longest = 0;
+            // 60 s parked (queues form), then 60 s along the main boulevard at 15 m/s.
+            for (let i = 0; i < 7200; i += 1) {
+                if (i >= 3600) {
+                    const along = ((i - 3600) * 0.25) % 560;
+                    game.runtime.placePlayer(3.5, along - 280, 0);
+                    Object.assign(player, { vz: 15, speed: 15, speedMag: 15 });
+                }
+                game.state.player.health = 100;
+                game.step(1, idle());
+                let standing = 0;
+                let near = 0;
+                for (const car of traffic) {
+                    const last = still.get(car);
+                    const moved = Math.hypot(car.x - last.x, car.z - last.z);
+                    if (moved > 5) {
+                        recycles += 1;
+                        assert.deepEqual([car.prevX, car.prevZ], [car.x, car.z], "recycled with prev = cur");
+                        assert.ok(!system.isOnScreen(car.x, car.z, car.radius), "recycled out of sight");
+                        assert.ok(Math.hypot(car.x - player.x, car.z - player.z) >= RECYCLE_RING.min - 1, "not next to the player");
+                    }
+                    last.time = moved < 0.01 ? last.time + 1 / 60 : 0;
+                    last.x = car.x;
+                    last.z = car.z;
+                    longest = Math.max(longest, last.time);
+                    const seenJam = i < 3600 && system.isOnScreen(car.x, car.z, car.radius);
+                    if (last.time > RECYCLE_STAND_SECONDS + 0.05 && !seenJam) standing += 1;
+                    if (Math.hypot(car.x - player.x, car.z - player.z) < 90) near += 1;
+                }
+                worstStanding = Math.max(worstStanding, standing);
+                // The first seconds after a teleport to the far end of the road are the refill.
+                if (i < 3600 || (i > 3900 && ((i - 3600) * 0.25) % 560 > 60)) minNear = Math.min(minNear, near);
+            }
+            assert.ok(recycles > 10, `${recycles} recycles`);
+            assert.ok(worstStanding <= 2, `${worstStanding} cars standing longer than 4 s`);
+            assert.ok(longest <= RECYCLE_JAM_SECONDS + 0.5, `a car stood ${longest.toFixed(1)} s`);
+            assert.ok(minNear >= 0.6 * CONFIG.traffic.startCount, `at least ${minNear} cars within 90 m (recycling beyond ${RECYCLE_DISTANCE} m)`);
         });
     });
 });
@@ -2120,13 +2399,6 @@ describe("walls, props and bodies (Phase 1 collision)", () => {
     const FACE_X = FACADE.x - FACADE.hw;
     const CARS = CAR_MODELS.flatMap((model, index) => [0, 4].map((level) => ({ model, index, level, label: `${model.id} L${level}` })));
 
-    /** Swaps the city for a hand-built collision layout (no grid) and removes every NPC, pickup and hazard. */
-    function arena(game, { buildings = [], obstacles = [] } = {}) {
-        Object.assign(game.world, { grid: null, buildings, obstacles });
-        const { traffic, police, pickups, hazards } = game.runtime.entities;
-        for (const list of [traffic, police, pickups, hazards]) list.length = 0;
-    }
-
     /** Selects a car and upgrade level, full health. */
     function useCar(game, { index, level }) {
         game.state.playerModelIndex = index;
@@ -2297,8 +2569,8 @@ describe("walls, props and bodies (Phase 1 collision)", () => {
             const [cop, ...otherCops] = game.runtime.entities.police;
             otherCops.forEach((agent) => Object.assign(agent, { x: -60, z: 60 }));
             const [car, ...otherCars] = game.runtime.entities.traffic;
-            otherCars.forEach((other) => Object.assign(other, { x: 60, z: -60, lane: undefined }));
-            Object.assign(car, { x: -60, z: -60, lane: undefined, speed: 0, pushVx: 0, pushVz: 0 });
+            otherCars.forEach((other) => Object.assign(other, { x: 60, z: -60 }));
+            Object.assign(car, { x: -60, z: -60, speed: 0 });
 
             game.runtime.placePlayer(0, -24, 0);
             Object.assign(cop, { x: 1, z: -24, speed: 0, cooldown: 0 });
@@ -2315,7 +2587,8 @@ describe("walls, props and bodies (Phase 1 collision)", () => {
 
             Object.assign(cop, { x: -60, z: -60 });
             game.runtime.placePlayer(0, -24, 0);
-            Object.assign(car, { x: 0, z: -23, axis: "z", direction: 1, lane: 0, speed: 0, cooldown: 0 });
+            car.speed = 0;
+            game.runtime.trafficSystem.place(car, 0, -23, 0);
             const carDist = (car.radius + playerR) * 0.91;
             game.step(1, idle());
             const carGap = Math.hypot(car.x - player.x, car.z - player.z);
@@ -2369,11 +2642,12 @@ describe("walls, props and bodies (Phase 1 collision)", () => {
         const trafficHit = (game) => {
             game.runtime.entities.police.length = 0;
             const [car, ...rest] = game.runtime.entities.traffic;
-            rest.forEach((other) => Object.assign(other, { x: -60, z: 60, lane: undefined }));
+            rest.forEach((other) => Object.assign(other, { x: -60, z: 60 }));
             game.runtime.placePlayer(0, -24, 0);
             Object.assign(game.state.player, { vz: 14, speed: 14, speedMag: 14 });
             const playerR = playerRadius(CAR_MODELS[game.state.playerModelIndex]);
-            Object.assign(car, { x: 0, z: -24 + (car.radius + playerR) * 0.91 - 0.2, axis: "z", direction: -1, lane: 0, speed: 6, pushVx: 0, pushVz: 0, cooldown: 0 });
+            car.speed = 6;
+            game.runtime.trafficSystem.place(car, 0, -24 + (car.radius + playerR) * 0.91 - 0.2, Math.PI);
             return { steps: 1, input: idle() };
         };
         for (const [label, setup] of [["wall", wallHit], ["cop", copHit], ["traffic", trafficHit]]) {
@@ -2561,21 +2835,22 @@ describe("fixed step and interpolation (Phase 2: DRIVE-5, PERF-R1, FEEL-LOOP1)",
             }
             assert.ok(checked > 0, "heat 4 spawned cops");
 
-            // Recycle: a car leaving the map on +x re-enters on -x.
+            // Recycle: a car that stood long enough jumps to another lane.
             const car = traffic[0];
-            const edge = CONFIG.map.size / 2 + 6;
             traffic.length = 1;
-            Object.assign(car, { axis: "x", direction: 1, lane: 0, x: edge - 0.05, z: 0, speed: 8, naturalSpeed: 8, pushVx: 0, pushVz: 0 });
-            savePose(car);
-            let wrapped = false;
-            for (let i = 0; i < 12 && !wrapped; i += 1) {
+            Object.assign(car, { speed: 0, naturalSpeed: 0 });
+            frame(game, 1 / 60, input);
+            car.standTime = 3.999;
+            const from = { x: car.x, z: car.z };
+            let recycled = false;
+            for (let i = 0; i < 12 && !recycled; i += 1) {
                 frame(game, 1 / 144, input);
-                wrapped = car.x < 0;
+                recycled = Math.hypot(car.x - from.x, car.z - from.z) > 20;
             }
-            assert.ok(wrapped, "the car wrapped");
-            assert.ok(Math.hypot(car.x - car.prevX, car.z - car.prevZ) < 1, "the recycle set prev = cur");
+            assert.ok(recycled, "the car was recycled");
+            assert.deepEqual([car.prevX, car.prevZ], [car.x, car.z], "the recycle set prev = cur");
             const before = { x: car.mesh.position.x, z: car.mesh.position.z };
-            assert.ok(Math.hypot(before.x - car.x, before.z - car.z) < 1, "drawn at the new spot, not lerped across the map");
+            assert.ok(Math.hypot(before.x - car.x, before.z - car.z) < 1e-6, "drawn at the new spot, not lerped across the map");
             frame(game, 1 / 144, input);
             const jump = Math.hypot(car.mesh.position.x - before.x, car.mesh.position.z - before.z);
             assert.ok(jump <= car.speed * PHYSICS_DT + 1e-6, `next frame moved ${jump.toFixed(3)} m`);
