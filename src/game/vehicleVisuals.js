@@ -1,3 +1,4 @@
+import { noseZ } from "../vehicleParts.js";
 import * as THREE from "three";
 import { PHYSICS_DT } from "../core/loop.js";
 import { inRun } from "../core/screens.js";
@@ -116,14 +117,15 @@ export function createVehicleVisuals(ctx) {
     }
 
     function updateNitroFlame(dt) {
-        const model = playerCar.userData.model;
+        const { exhaustL, exhaustR } = playerCar.userData.parts.anchors;
         const on = Boolean(state.player.nitroActive) && inRun(state.screen);
         const flicker = 0.75 + random() * 0.5;
         for (let i = 0; i < flames.length; i += 1) {
             const flame = flames[i];
             flame.visible = on;
             if (!on) continue;
-            flame.position.set(flame.userData.side * model.width * 0.3, -0.05, -model.length / 2 - 0.45 * flicker);
+            const pipe = flame.userData.side < 0 ? exhaustL : exhaustR;
+            flame.position.set(pipe[0], pipe[1], pipe[2] - 0.45 * flicker);
             flame.scale.set(1, 1, 1.4 * flicker);
             flame.rotation.y = Math.PI;
         }
@@ -406,7 +408,7 @@ export function createVehicleVisuals(ctx) {
         const model = playerCar.userData.model;
         const rotation = playerCar.rotation.y;
         const length = 13;
-        const ahead = model.length / 2 + length / 2 - 0.5;
+        const ahead = noseZ(playerCar.userData.parts.anchors) + length / 2 - 0.5;
         splats.push("headlight", playerCar.position.x + Math.sin(rotation) * ahead, playerCar.position.z + Math.cos(rotation) * ahead, rotation, 6.5, length, 1);
     }
 

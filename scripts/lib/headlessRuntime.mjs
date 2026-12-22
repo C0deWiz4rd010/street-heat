@@ -7,6 +7,7 @@
  *   game.stateHash();           // stable fingerprint of the simulation state
  */
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createStubElement, createStub2dContext, installDomStub } from "./domStub.mjs";
 
@@ -143,13 +144,20 @@ export function allocInFreshProcess(seed = HEADLESS_SEED, scenario = "drive") {
     return JSON.parse(output);
 }
 
+/** The committed model files as parseModels() takes them. */
+export async function readModelFiles() {
+    const { MODEL_FILES } = await import("../../src/render/models.js");
+    return Object.fromEntries(Object.entries(MODEL_FILES).map(([file, url]) => [file, readFileSync(fileURLToPath(url))]));
+}
+
 const round = (value) => (typeof value === "number" ? Number(value.toFixed(5)) : value);
 
 /**
- * Options: seed, tier, freshStorage (clear localStorage), fakeClock, and `audio`: a real audio director
+ * Options: seed, tier, freshStorage (clear localStorage), fakeClock, models (the Blender model files, read from
+ * disk; default: the game's own box shapes), and `audio`: a real audio director
  * (e.g. createAudioDirector() over the audio mock) instead of the counting proxy.
  */
-export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "high", freshStorage = true, fakeClock = true, audio: customAudio = null } = {}) {
+export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "high", freshStorage = true, fakeClock = true, audio: customAudio = null, models = false } = {}) {
     const dom = installDomStub();
     if (freshStorage) dom.storage.clear();
     const { installSeededRandom } = await import("../../src/core/rng.js");
@@ -163,6 +171,9 @@ export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "high
     const { createInitialState } = await import("../../src/state.js");
     const { createGameRuntime } = await import("../../src/systems.js");
     const { createFakeInput, weaveInput } = await import("../../src/core/fakeInput.js");
+    const { parseModels, setModels } = await import("../../src/render/models.js");
+    // Always set: a runtime without models must not inherit them from an earlier one in this process.
+    setModels(parseModels(models ? await readModelFiles() : {}));
 
     const { scene, camera } = createSceneAndCamera(16 / 9);
     const lights = createLights(scene);

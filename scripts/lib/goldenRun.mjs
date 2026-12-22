@@ -2,11 +2,11 @@
  * Golden run (Phase 6a): one seeded headless game driven through many code paths by a fixed script, so a pure
  * refactoring can be proven to behave exactly as before.
  *
- *   node scripts/lib/goldenRun.mjs <seed> [repoRoot] [--dump=<step>]
+ *   node scripts/lib/goldenRun.mjs <seed> [repoRoot] [--dump=<step>] [--models]
  *
  * prints {seed, steps, checkpoints: [[step, hash]], final, paths}. `repoRoot` points at another copy of the
  * sources (e.g. an untouched one of the previous commit): its runtime, src/ and test helpers are used, so both
- * must print the same. `--dump` prints the snapshot taken after that step instead (to find a difference).
+ * must print the same. `--models` builds from the Blender model files and adds their load status. `--dump` prints the snapshot taken after that step instead (to find a difference).
  * Needs a fresh process per seed (three.js draws object UUIDs from Math.random).
  *
  * Only public runtime handles are used. Status messages are left out: their priority rules may change.
@@ -18,13 +18,15 @@ import * as THREE from "three";
 const args = process.argv.slice(2);
 const dumpArg = args.find((arg) => arg.startsWith("--dump="));
 const dumpStep = dumpArg ? Number(dumpArg.slice(7)) : null;
+const withModels = args.includes("--models");
 const [seedArg, rootArg] = args.filter((arg) => !arg.startsWith("--"));
 const seed = Number(seedArg ?? 1337);
 const root = rootArg ? resolve(rootArg) : fileURLToPath(new URL("../../", import.meta.url));
 const load = (path) => import(pathToFileURL(resolve(root, path)).href);
 
 const { createHeadlessRuntime, fnv1a } = await load("scripts/lib/headlessRuntime.mjs");
-const game = await createHeadlessRuntime({ seed });
+const game = await createHeadlessRuntime({ seed, models: withModels });
+const models = withModels ? (await load("src/render/models.js")).getModels().status : undefined;
 const { POIS, UPGRADES, CAR_MODELS } = await load("src/config.js");
 const { LOOK_GROUPS } = await load("src/data/looks.js");
 const { state, runtime, world } = game;
@@ -538,5 +540,5 @@ runLoop();
 runtime.resetProfile();
 tick(30);
 const final = fnv1a(serialize(snapshot()));
-process.stdout.write(JSON.stringify({ seed, steps, checkpoints, final, paths }));
+process.stdout.write(JSON.stringify({ seed, steps, checkpoints, final, paths, models }));
 game.dispose();

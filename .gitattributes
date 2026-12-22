@@ -1,0 +1,4 @@
+# Model sources are hashed (manifest.json): LF everywhere, binaries untouched.
+tools/blender/** text eol=lf
+*.glb binary
+*.blend binary

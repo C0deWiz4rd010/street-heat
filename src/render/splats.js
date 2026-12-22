@@ -1,3 +1,4 @@
+import { noseZ } from "../vehicleParts.js";
 import * as THREE from "three";
 import { HEIGHTS } from "../world/heights.js";
 
@@ -362,7 +363,7 @@ export function createSplats(scene, capacity = SPLAT_CAPACITY) {
         if (i < 0) return;
         const c = Math.cos(mesh.rotation.y);
         const s = Math.sin(mesh.rotation.y);
-        const ahead = model.length / 2 + length / 2 - 0.5;
+        const ahead = noseZ(mesh.userData.parts.anchors) + length / 2 - 0.5;
         const e = layers.add.mesh.instanceMatrix.array;
         const m = i * 16;
         e.fill(0, m, m + 16);

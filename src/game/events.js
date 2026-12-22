@@ -1,10 +1,11 @@
 import * as THREE from "three";
-import { CAR_MODELS, EVENT_TUNING, RACE, REPUTATION_GAINS, WORLD_EVENTS, districtById } from "../config.js";
+import { EVENT_TUNING, RACE, REPUTATION_GAINS, WORLD_EVENTS, districtById } from "../config.js";
 import { markShared } from "../effects.js";
 import { savePose } from "../core/loop.js";
 import { districtBounds } from "../world/cityGen.js";
 import { clamp, distanceSq, axisYaw } from "../util/math.js";
 import { createCar, createMaterial } from "../vehicles.js";
+import { MISSION_VEHICLES } from "../data/vehicles.js";
 import { random } from "../core/rng.js";
 import { TAKEDOWN, stepTakedown } from "./takedown.js";
 import { promptKey, promptText } from "../inputGlyphs.js";
@@ -160,9 +161,7 @@ export function createEvents(ctx) {
                 x = axis === "x" ? pos : street;
                 z = axis === "z" ? pos : street;
             }
-            const model = event.id === "hotVan"
-                ? { ...CAR_MODELS[3], name: "Hot Van", color: "#ff6a4f", trim: "#2b1515" }
-                : { ...CAR_MODELS[2], name: "VIP", color: "#7fd6ff", trim: "#102534", roof: "sport" };
+            const model = event.id === "hotVan" ? MISSION_VEHICLES.hotVan : MISSION_VEHICLES.vip;
             // Headlights in the event colour (shared NPC headlight material per colour); LOD chosen per frame.
             const mesh = createCar(model, sharedMaterials, { bodyColor: model.color, trimColor: model.trim, headlightColor: event.color, lod: "low" });
             mesh.position.set(x, 0.36, z);

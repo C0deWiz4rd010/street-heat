@@ -143,12 +143,12 @@ export function createLightTrails(scene) {
 
     /** Adds the car's current tail to the slot's history; a jump over TELEPORT_DISTANCE starts over. */
     function sample(slot, car, speed, boost, dt, reduced) {
-        const model = car.userData.model;
         const base = slot * TRAIL.points;
         const s = Math.sin(car.rotation.y);
         const c = Math.cos(car.rotation.y);
-        const x = car.position.x - s * model.length * 0.5;
-        const z = car.position.z - c * model.length * 0.5;
+        const { trailL, trailR } = car.userData.parts.anchors;
+        const x = car.position.x + s * trailL[2];
+        const z = car.position.z + c * trailL[2];
         if (count[slot] > 0 && (x - px[base]) * (x - px[base]) + (z - pz[base]) * (z - pz[base]) > JUMP_SQ) count[slot] = 0;
         const limit = reduced ? TRAIL.reducedPoints : TRAIL.points;
         if (count[slot] === 0) {
@@ -170,8 +170,8 @@ export function createLightTrails(scene) {
         if (count[slot] > limit) count[slot] = limit;
         px[base] = x;
         pz[base] = z;
-        sx[base] = c * model.width * 0.3;
-        sz[base] = -s * model.width * 0.3;
+        sx[base] = c * trailR[0];
+        sz[base] = -s * trailR[0];
         const fast = Math.max(0, Math.min(1, (Math.abs(speed) - TRAIL.minSpeed) / (TRAIL.fullSpeed - TRAIL.minSpeed)));
         level[base] = fast * boost * (reduced ? TRAIL.reducedLevel : 1);
     }
@@ -180,7 +180,7 @@ export function createLightTrails(scene) {
     function build(slot, car) {
         const base = slot * TRAIL.points;
         const used = count[slot];
-        const y = car ? car.position.y + (car.userData.model.lift ?? 0) + 0.06 : 0;
+        const y = car ? car.position.y + (car.userData.model.lift ?? 0) + car.userData.parts.anchors.trailL[1] : 0;
         let lit = false;
         for (let k = 0; k < 2; k += 1) {
             const side = k === 0 ? -1 : 1;

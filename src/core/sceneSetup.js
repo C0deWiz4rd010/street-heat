@@ -1,3 +1,4 @@
+import { GLASS_COLOR } from "../data/vehicles.js";
 import * as THREE from "three";
 import { markShared } from "../effects.js";
 import { createMaterial } from "../vehicles.js";
@@ -37,9 +38,10 @@ export function createSharedMaterials() {
         sidewalk: new THREE.MeshStandardMaterial({ color: "#aaa89f", roughness: 0.72, metalness: 0.02 }),
         line: new THREE.MeshStandardMaterial({ color: "#eee9da", roughness: 0.5 }),
         grass: new THREE.MeshStandardMaterial({ color: "#2c5538", roughness: 0.84 }),
-        tire: new THREE.MeshStandardMaterial({ color: "#08090a", roughness: 0.9 }),
+        // Vertex colours: the baked shading of the model tyres (box wheels are white).
+        tire: new THREE.MeshStandardMaterial({ color: "#08090a", roughness: 0.9, vertexColors: true }),
         glass: markReflective(new THREE.MeshStandardMaterial({
-            color: "#a9d9ff",
+            color: GLASS_COLOR,
             roughness: 0.08,
             metalness: 0.55,
             transparent: true,

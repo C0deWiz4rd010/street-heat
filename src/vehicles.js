@@ -1,9 +1,11 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { CAR_MODELS } from "./config.js";
 import { FINISHES, lookKey } from "./data/looks.js";
-import { archetypeFor, archetypeId, sideContour, wheelLayout } from "./data/vehicles.js";
-import { LIGHT_STYLES, PARTS, RIM_STYLES, TIRE_STYLES, box, partContext } from "./vehicleParts.js";
+import { GLASS_COLOR, archetypeFor, archetypeId, sideContour, wheelLayout } from "./data/vehicles.js";
+import { LIGHT_STYLES, PARTS, RIM_STYLES, TIRE_STYLES, box, noseZ, partContext } from "./vehicleParts.js";
 import { markReflective, setFadeOpacity } from "./render/materials.js";
+import { getModels } from "./render/models.js";
 import { mulberry32, withRandomSource, random } from "./core/rng.js";
 
 // Car builder. Two kinds of cars share the cached geometry:
@@ -13,6 +15,8 @@ import { mulberry32, withRandomSource, random } from "./core/rng.js";
 // - NPC cars (traffic, police, rivals, convoys): shared materials only, details baked into one vertex-coloured
 //   mesh, static merged wheels, beacons in two shared phase groups. Full detail costs at most 9 draws
 //   (police 11); the LOD (`lod: "low"`, setCarLod) is one vertex-coloured body plus one emissive light mesh.
+// Shapes with a Blender model (render/models.js) take their geometry from it, all others are built from boxes;
+// both have the same meshes, materials and draws.
 
 export function createMaterial(color, options = {}) {
     return new THREE.MeshStandardMaterial({
@@ -23,6 +27,7 @@ export function createMaterial(color, options = {}) {
         emissiveIntensity: options.emissiveIntensity ?? 0,
         transparent: options.transparent ?? false,
         opacity: options.opacity ?? 1,
+        vertexColors: options.vertexColors ?? false,
     });
 }
 
@@ -215,7 +220,7 @@ function applyPaint(parts, model, job) {
     let mat = parts.bodyMat;
     const wantPhysical = Boolean(finish.physical);
     if (wantPhysical !== Boolean(mat.isMeshPhysicalMaterial)) {
-        const next = markReflective(wantPhysical ? new THREE.MeshPhysicalMaterial({ color: base }) : createMaterial(base));
+        const next = markReflective(wantPhysical ? new THREE.MeshPhysicalMaterial({ color: base, vertexColors: true }) : createMaterial(base, { vertexColors: true }));
         parts.meshes.paint.material = next;
         mat.dispose();
         parts.bodyMat = next;
@@ -243,7 +248,7 @@ function trimColorFor(parts, job) {
 
 function applyRims(parts, choice) {
     const style = choice.style ?? parts.rimStyle;
-    const geometry = solidWheelGeometry(parts.tireStyle, style, parts.tireColor);
+    const geometry = sourced(parts.models, (store) => solidWheelGeometry(parts.tireStyle, style, parts.tireColor, store));
     const material = solidWheelMaterial(style);
     for (const wheel of parts.wheels) {
         if (!wheel.mesh) continue;
@@ -338,8 +343,28 @@ function projectUVs(geometry, width, length) {
     geometry.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
 }
 
+/**
+ * The one vehicle geometry format: index, position, normal and a white `color` (the baked shading of the models
+ * later on); `uv` is only added to the merged paint by projectUVs(). mergeGeometries() returns null for mixed
+ * attribute sets and a paint material with vertexColors renders black without `color`. Set in place: a new
+ * geometry object would draw a uuid from the game's seeded stream.
+ */
+function toVehicleFormat(geometry) {
+    if (geometry.attributes.color) return geometry;
+    const count = geometry.attributes.position.count;
+    if (!geometry.index) {
+        const index = count > 65535 ? new Uint32Array(count) : new Uint16Array(count);
+        for (let i = 0; i < count; i += 1) index[i] = i;
+        geometry.setIndex(new THREE.BufferAttribute(index, 1));
+    }
+    geometry.deleteAttribute("uv");
+    geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(count * 3).fill(1), 3));
+    return geometry;
+}
+
 function mergeAll(list) {
     if (!list.length) return null;
+    list.forEach(toVehicleFormat);
     const merged = list.length === 1 ? list[0] : mergeGeometries(list, false);
     if (list.length > 1) for (const g of list) g.dispose();
     return merged;
@@ -348,37 +373,49 @@ function mergeAll(list) {
 const packMatrix = new THREE.Matrix4();
 const packNormal = new THREE.Matrix3();
 const packVector = new THREE.Vector3();
+const WHITE = Object.freeze({ r: 1, g: 1, b: 1 });
 
 /**
- * Concatenates geometries (build time only) into one non-indexed geometry with position and normal, optionally
- * a linear vertex colour per entry (`colors`) and one draw group per `group` index (`groups`).
- * Entries: { geometry, matrix?, color?, group? }. The source geometries are neither changed nor disposed.
+ * Concatenates geometries (build time only) into one geometry in the vehicle format (toVehicleFormat): the
+ * linear `color` of an entry (white without one) times the source's own, and with `groups` one draw group per
+ * `group`, counted in indices. Entries: { geometry, matrix?, color?, group? }. The sources are neither changed
+ * nor disposed.
  */
-function packGeometries(entries, { colors = false, groups = false } = {}) {
+function packGeometries(entries, { groups = false } = {}) {
     const list = entries.filter((entry) => entry.geometry);
     if (groups) list.sort((a, b) => (a.group ?? 0) - (b.group ?? 0));
-    const sources = list.map((entry) => (entry.geometry.index ? entry.geometry.toNonIndexed() : entry.geometry));
+    // Raw indexed primitives (the wheel sources) are expanded first, as they always were: that object's uuid comes
+    // from the game's stream when a look change builds a wheel.
+    const sources = list.map(({ geometry }) => (geometry.index && !geometry.attributes.color ? geometry.toNonIndexed() : geometry));
     let total = 0;
-    for (const source of sources) total += source.attributes.position.count;
+    let indexTotal = 0;
+    for (const source of sources) {
+        total += source.attributes.position.count;
+        indexTotal += source.index ? source.index.count : source.attributes.position.count;
+    }
     const position = new Float32Array(total * 3);
     const normal = new Float32Array(total * 3);
-    const color = colors ? new Float32Array(total * 3) : null;
+    const color = new Float32Array(total * 3);
+    const index = total > 65535 ? new Uint32Array(indexTotal) : new Uint16Array(indexTotal);
     const merged = new THREE.BufferGeometry();
     let offset = 0;
+    let indexOffset = 0;
     let groupIndex = null;
     let groupStart = 0;
-    list.forEach((entry, index) => {
-        const source = sources[index];
+    list.forEach((entry, n) => {
+        const source = sources[n];
         const pos = source.attributes.position;
         const nor = source.attributes.normal;
+        const shade = source.attributes.color;
+        const tint = entry.color ?? WHITE;
         if (entry.matrix) {
             packMatrix.copy(entry.matrix);
             packNormal.getNormalMatrix(packMatrix);
         }
         if (groups && groupIndex !== (entry.group ?? 0)) {
-            if (groupIndex !== null) merged.addGroup(groupStart, offset - groupStart, groupIndex);
+            if (groupIndex !== null) merged.addGroup(groupStart, indexOffset - groupStart, groupIndex);
             groupIndex = entry.group ?? 0;
-            groupStart = offset;
+            groupStart = indexOffset;
         }
         for (let v = 0; v < pos.count; v += 1) {
             const o = (offset + v) * 3;
@@ -394,62 +431,148 @@ function packGeometries(entries, { colors = false, groups = false } = {}) {
                 normal[o + 1] = packVector.y;
                 normal[o + 2] = packVector.z;
             }
-            if (color) {
-                color[o] = entry.color.r;
-                color[o + 1] = entry.color.g;
-                color[o + 2] = entry.color.b;
-            }
+            color[o] = tint.r * (shade ? shade.getX(v) : 1);
+            color[o + 1] = tint.g * (shade ? shade.getY(v) : 1);
+            color[o + 2] = tint.b * (shade ? shade.getZ(v) : 1);
         }
+        const count = source.index ? source.index.count : pos.count;
+        for (let i = 0; i < count; i += 1) index[indexOffset + i] = offset + (source.index ? source.index.getX(i) : i);
         offset += pos.count;
+        indexOffset += count;
         if (source !== entry.geometry) source.dispose();
     });
-    if (groups && groupIndex !== null) merged.addGroup(groupStart, offset - groupStart, groupIndex);
+    if (groups && groupIndex !== null) merged.addGroup(groupStart, indexOffset - groupStart, groupIndex);
     merged.setAttribute("position", new THREE.BufferAttribute(position, 3));
     merged.setAttribute("normal", new THREE.BufferAttribute(normal, 3));
-    if (color) merged.setAttribute("color", new THREE.BufferAttribute(color, 3));
+    merged.setAttribute("color", new THREE.BufferAttribute(color, 3));
+    merged.setIndex(new THREE.BufferAttribute(index, 1));
     merged.computeBoundingSphere();
     return merged;
 }
 
-/**
- * Every static part of a model, merged per material group (paint, trim, dark, accent, lights).
- * One cache entry per body shape and size; cars of the same model share the geometry.
- */
-const staticCache = new Map();
-function staticGeometry(model, archetype) {
-    const features = [...archetype.features, ...(model.features ?? [])];
-    const lightStyle = model.lights ?? archetype.lights ?? "default";
-    const key = `${archetype.id}:${model.length}:${model.width}:${model.height}:${features.join("+")}:${lightStyle}`;
-    let entry = staticCache.get(key);
-    if (entry) return entry;
-    const ctx = partContext(model, archetype);
-    const { L, W, H, cabin } = ctx;
-    const groups = { paint: [bodyGeometry(model, archetype)], trim: [], dark: [], accent: [], head: [], tail: [], glow: [], strip: [] };
+/** How much of the models' baked shading (ambient occlusion) reaches the car: 0 none, 1 as baked. */
+export const AO_STRENGTH = 0.55;
 
+/** The body shape a model file is looked up by (and the size the box geometry is cached for). */
+function shapeKey(model, archetype) {
+    return `${archetype.id}:${model.length}:${model.width}:${model.height}`;
+}
+
+// The models of the player shapes are built to the player's triangle budget (4000). Until 8b-2 brings NPC versions,
+// an NPC on such a shape (race rivals, NPC limit 2000) is built from boxes.
+const PLAYER_SHAPES = new Set(CAR_MODELS.map((model) => shapeKey(model, archetypeFor(model))));
+
+/**
+ * The store a car is built from, or null for box shapes: no body model, an NPC on a player shape, or
+ * options.models === false.
+ */
+function modelStore(model, archetype, options) {
+    if (options.models === false) return null;
+    const store = getModels();
+    const key = shapeKey(model, archetype);
+    if (!options.player && !options.headlightSpot && PLAYER_SHAPES.has(key)) return null;
+    return store.body(key, "full") && store.body(key, "lod") ? store : null;
+}
+
+const storeIds = new WeakMap();
+/** Part of every cache key: the source of the geometry. */
+function sourceKey(store) {
+    if (!store) return "box";
+    if (!storeIds.has(store)) storeIds.set(store, storeIds.size + 1);
+    return `model${storeIds.get(store)}`;
+}
+
+// The random rule (Phase 8b): three draws a uuid per geometry from Math.random, the game's seeded stream. The box
+// geometry is therefore always built as without models, and the model geometry on its own stream afterwards.
+const modelRandom = mulberry32(0x3d0de16);
+
+function sourced(store, build) {
+    const boxed = build(null);
+    return store ? withRandomSource(modelRandom, () => build(store)) : boxed;
+}
+
+/** A clone of a model template with its shading weakened to AO_STRENGTH; undefined for a part it does not have. */
+function fromTemplate(template) {
+    if (!template) return undefined;
+    const geometry = template.clone();
+    const shade = geometry.attributes.color.array;
+    for (let i = 0; i < shade.length; i += 1) shade[i] = 1 - (1 - shade[i]) * AO_STRENGTH;
+    return geometry;
+}
+
+const GROUP_NAMES = ["paint", "trim", "dark", "accent", "head", "tail", "glow", "strip"];
+
+function emptyGroups() {
+    return Object.fromEntries(GROUP_NAMES.map((name) => [name, []]));
+}
+
+function addGroups(groups, built) {
+    for (const [name, list] of Object.entries(built)) groups[name].push(...list);
+}
+
+/** Head and tail lights of boxes, with the light strips of Phase 8. */
+function addBoxLights(groups, ctx, style) {
+    addGroups(groups, (LIGHT_STYLES[style] ?? LIGHT_STYLES.default)(ctx));
+    const { W, front, rear } = ctx;
+    groups.head.push(box({ x: W * 0.7, y: 0.025, z: 0.05 }, { x: 0, y: -0.075, z: front + 0.05 }));
+    groups.tail.push(box({ x: W * 0.88, y: 0.025, z: 0.05 }, { x: 0, y: 0.145, z: rear - 0.045 }));
+}
+
+/** The box body: extruded profile, roof panel, bumpers, mirrors, lights and the player's waist lines. */
+function boxGroups(model, archetype, ctx, lightStyle) {
+    const { L, W, H, cabin } = ctx;
+    const groups = emptyGroups();
+    groups.paint.push(bodyGeometry(model, archetype));
     groups.trim.push(box({ x: W * 0.84, y: 0.07, z: ctx.roofLength }, { x: 0, y: ctx.roofY, z: ctx.roofZ }));
     groups.dark.push(box({ x: W * 1.02, y: 0.16, z: 0.22 }, { x: 0, y: -H / 2 + 0.12, z: L / 2 }));
     groups.dark.push(box({ x: W * 1.02, y: 0.16, z: 0.22 }, { x: 0, y: -H / 2 + 0.12, z: -L / 2 }));
     for (const side of [-1, 1]) {
         groups.paint.push(box({ x: 0.14, y: 0.1, z: 0.18 }, { x: side * (W * 0.5 + 0.08), y: H / 2 + 0.14, z: cabin.to * L - 0.1 }));
     }
+    addBoxLights(groups, ctx, lightStyle);
+    // Waist lines on the player car in its neon colour. No extra draw, no new silhouette.
+    for (const side of [-1, 1]) groups.strip.push(box({ x: 0.03, y: 0.03, z: L * 0.56 }, { x: side * (ctx.side + 0.012), y: H / 2 - 0.09, z: 0 }));
+    return { groups, glass: toVehicleFormat(cabinGeometry(model, archetype)) };
+}
 
-    const lights = (LIGHT_STYLES[lightStyle] ?? LIGHT_STYLES.default)(ctx);
-    for (const [group, list] of Object.entries(lights)) groups[group].push(...list);
-    // Light strips (Phase 8): thin bars in the existing head and tail meshes (so also in the LOD lights), and two
-    // waist lines on the player car in its neon colour. No extra draw, no new silhouette.
-    groups.head.push(box({ x: W * 0.7, y: 0.025, z: 0.05 }, { x: 0, y: -0.075, z: L / 2 + 0.05 }));
-    groups.tail.push(box({ x: W * 0.88, y: 0.025, z: 0.05 }, { x: 0, y: 0.145, z: -L / 2 - 0.045 }));
-    for (const side of [-1, 1]) groups.strip.push(box({ x: 0.03, y: 0.03, z: L * 0.56 }, { x: side * (W / 2 + 0.012), y: H / 2 - 0.09, z: 0 }));
+/** The same groups from the Blender body; a light layout without a model keeps its boxes. */
+function modelGroups(store, shape, level, ctx, lightStyle) {
+    const body = store.body(shape, level);
+    const lights = store.lights(lightStyle, shape, level);
+    const groups = emptyGroups();
+    for (const name of GROUP_NAMES) {
+        const part = fromTemplate(name === "head" || name === "tail" ? lights?.[name] : body[name]);
+        if (part) groups[name].push(part);
+    }
+    if (!lights) addBoxLights(groups, ctx, lightStyle);
+    return { groups, glass: fromTemplate(body.glass) };
+}
+
+/**
+ * Every static part of a model, merged per material group (paint, trim, dark, accent, lights).
+ * One cache entry per source, body shape and size; cars of the same model share the geometry. `store` selects the
+ * Blender body (`level` "full" | "lod"), without it the box shapes are built.
+ */
+const staticCache = new Map();
+export function staticGeometry(model, archetype, store = null, level = "full") {
+    const features = [...archetype.features, ...(model.features ?? [])];
+    const lightStyle = model.lights ?? archetype.lights ?? "default";
+    const shape = shapeKey(model, archetype);
+    const source = store ? `${sourceKey(store)}:${level}` : "box";
+    const key = `${source}:${shape}:${features.join("+")}:${lightStyle}`;
+    let entry = staticCache.get(key);
+    if (entry) return entry;
+    const ctx = partContext(model, archetype, store ? store.body(shape, level).anchors : null);
+    const { groups, glass } = store ? modelGroups(store, shape, level, ctx, lightStyle) : boxGroups(model, archetype, ctx, lightStyle);
     for (const name of features) {
         const built = PARTS[name]?.(ctx);
-        if (!built) continue;
-        for (const [group, list] of Object.entries(built)) groups[group].push(...list);
+        if (built) addGroups(groups, built);
     }
 
-    entry = { glass: cabinGeometry(model, archetype) };
+    entry = { glass };
     for (const [name, list] of Object.entries(groups)) entry[name] = mergeAll(list);
     for (const geometry of Object.values(entry)) if (geometry) geometry.userData.shared = true;
-    if (entry.paint) projectUVs(entry.paint, W, L);
+    if (entry.paint) projectUVs(entry.paint, ctx.W, ctx.L);
     entry.key = key;
     staticCache.set(key, entry);
     return entry;
@@ -512,32 +635,47 @@ export function updateSirenMaterials(seconds) {
 
 const beaconCache = new Map();
 
-/** Light bar geometry per style, merged per colour: { red, blue, base } (base = the bar housing, accent colour). */
-function beaconGeometry(model, archetype, style) {
-    const key = `beacons:${style}:${archetype.id}:${model.length}:${model.width}:${model.height}`;
-    let entry = beaconCache.get(key);
-    if (entry) return entry;
-    const { L, W, H, cabin } = partContext(model, archetype);
+/** The light bar of boxes: { red, blue, base } lists. */
+function boxBeacons(style, ctx) {
+    const { L, W, cabin, front, anchors } = ctx;
     const red = [];
     const blue = [];
     const base = [];
-    const barY = H / 2 + cabin.height + 0.12;
+    const [, top, barZ] = anchors.lightbar;
     if (style === "bar") {
-        base.push(box({ x: W * 0.75, y: 0.12, z: 0.46 }, { x: 0, y: barY, z: 0 }));
-        blue.push(box({ x: W * 0.35, y: 0.13, z: 0.4 }, { x: -W * 0.18, y: barY + 0.08, z: 0 }));
-        red.push(box({ x: W * 0.35, y: 0.13, z: 0.4 }, { x: W * 0.18, y: barY + 0.08, z: 0 }));
+        const barY = top + 0.065;
+        base.push(box({ x: W * 0.75, y: 0.12, z: 0.46 }, { x: 0, y: barY, z: barZ }));
+        blue.push(box({ x: W * 0.35, y: 0.13, z: 0.4 }, { x: -W * 0.18, y: barY + 0.08, z: barZ }));
+        red.push(box({ x: W * 0.35, y: 0.13, z: 0.4 }, { x: W * 0.18, y: barY + 0.08, z: barZ }));
     } else if (style === "dome") {
-        const y = H / 2 + cabin.height + 0.2;
-        red.push(new THREE.CylinderGeometry(0.2, 0.2, 0.16, 10, 1, false, 0, Math.PI).toNonIndexed().translate(0, y, 0.1));
-        blue.push(new THREE.CylinderGeometry(0.2, 0.2, 0.16, 10, 1, false, Math.PI, Math.PI).toNonIndexed().translate(0, y, 0.1));
+        const y = top + 0.145;
+        red.push(new THREE.CylinderGeometry(0.2, 0.2, 0.16, 10, 1, false, 0, Math.PI).toNonIndexed().translate(0, y, barZ + 0.1));
+        blue.push(new THREE.CylinderGeometry(0.2, 0.2, 0.16, 10, 1, false, Math.PI, Math.PI).toNonIndexed().translate(0, y, barZ + 0.1));
     } else {
         // grille: strobes on the nose and behind the rear window, no roof bar
         for (const [side, list] of [[-1, blue], [1, red]]) {
-            list.push(box({ x: 0.24, y: 0.08, z: 0.08 }, { x: side * W * 0.24, y: H / 2 - 0.1, z: L / 2 - 0.14 }));
-            list.push(box({ x: 0.3, y: 0.07, z: 0.07 }, { x: side * W * 0.2, y: H / 2 + cabin.height * 0.5, z: cabin.from * L + 0.22 }));
+            list.push(box({ x: 0.24, y: 0.08, z: 0.08 }, { x: side * W * 0.24, y: ctx.hoodY - 0.1, z: front - 0.14 }));
+            list.push(box({ x: 0.3, y: 0.07, z: 0.07 }, { x: side * W * 0.2, y: ctx.tailY + cabin.height * 0.5, z: cabin.from * L + 0.22 }));
         }
     }
-    entry = { red: mergeAll(red), blue: mergeAll(blue), base: mergeAll(base) };
+    return { red, blue, base };
+}
+
+/** The same from the Blender file, or null without a model for this style and shape. */
+function modelBeacons(store, style, shape, level) {
+    const node = store.beacons(style, shape, level);
+    if (!node) return null;
+    return Object.fromEntries(["red", "blue", "base"].map((name) => [name, node[name] ? [fromTemplate(node[name])] : []]));
+}
+
+/** Light bar geometry per source and style, merged per colour: { red, blue, base } (base = housing, accent colour). */
+function beaconGeometry(model, archetype, style, store = null, level = "full") {
+    const shape = shapeKey(model, archetype);
+    const key = `beacons:${store ? `${sourceKey(store)}:${level}` : "box"}:${style}:${shape}`;
+    let entry = beaconCache.get(key);
+    if (entry) return entry;
+    const lists = (store && modelBeacons(store, style, shape, level)) || boxBeacons(style, partContext(model, archetype, store?.body(shape, level).anchors));
+    entry = { red: mergeAll(lists.red), blue: mergeAll(lists.blue), base: mergeAll(lists.base) };
     for (const geometry of [entry.red, entry.blue, entry.base]) if (geometry) geometry.userData.shared = true;
     beaconCache.set(key, entry);
     return entry;
@@ -546,17 +684,22 @@ function beaconGeometry(model, archetype, style) {
 let rimMaterial = null;
 
 function rimMaterialFor(rimStyle) {
-    if (rimStyle === "neonRing") return sharedPart("rim:neon", () => new THREE.MeshBasicMaterial({ color: new THREE.Color(0.3, 2.2, 2.6) }));
+    if (rimStyle === "neonRing") return sharedPart("rim:neon", () => new THREE.MeshBasicMaterial({ color: new THREE.Color(0.3, 2.2, 2.6), vertexColors: true }));
     if (!rimMaterial) {
-        rimMaterial = markReflective(createMaterial("#c9d2dc", { roughness: 0.22, metalness: 0.85 }));
+        // Vertex colours carry the models' baked shading; the box wheels are white.
+        rimMaterial = markReflective(createMaterial("#c9d2dc", { roughness: 0.22, metalness: 0.85, vertexColors: true }));
         rimMaterial.userData.shared = true;
     }
     return rimMaterial;
 }
 
 /** Fresh tyre and rim geometries (axis = x), for packing; the caller disposes them. */
-function wheelSources(tireStyle, rimStyle) {
+function wheelSources(tireStyle, rimStyle, store = null, level = "full") {
+    // Most models name no tyre style: the standard one.
     const spec = TIRE_STYLES[tireStyle] ?? TIRE_STYLES.standard;
+    const tire = store?.tire(TIRE_STYLES[tireStyle] ? tireStyle : "standard", level);
+    const rim = store?.rim(RIM_STYLES[rimStyle] ? rimStyle : "disc", level);
+    if (tire && rim) return { tire: fromTemplate(tire.tire), rim: fromTemplate(rim.rim), radius: spec.radius };
     const rimBuilder = RIM_STYLES[rimStyle] ?? RIM_STYLES.disc;
     return {
         tire: new THREE.CylinderGeometry(spec.radius, spec.radius, spec.width, 14).rotateZ(Math.PI / 2),
@@ -566,15 +709,15 @@ function wheelSources(tireStyle, rimStyle) {
 }
 
 /**
- * One player wheel as a single draw: tyre and rim vertex-coloured in one geometry, cached per tyre, rim and
- * tyre colour. Metal rims share a reflective material with the tyre (the black tyre colour keeps the metal
+ * One player wheel as a single draw: tyre and rim vertex-coloured in one geometry, cached per source, tyre, rim
+ * and tyre colour. Metal rims share a reflective material with the tyre (the black tyre colour keeps the metal
  * term dark); the neon ring is unlit with an over-bright rim colour that blooms.
  */
-function solidWheelGeometry(tireStyle, rimStyle, tireColor) {
-    return cached(`wheelSolid:${tireStyle}:${rimStyle}:${tireColor.getHexString()}`, () => {
-        const { tire, rim } = wheelSources(tireStyle, rimStyle);
+function solidWheelGeometry(tireStyle, rimStyle, tireColor, store = null) {
+    return cached(`wheelSolid:${sourceKey(store)}:${tireStyle}:${rimStyle}:${tireColor.getHexString()}`, () => {
+        const { tire, rim } = wheelSources(tireStyle, rimStyle, store);
         const rimColor = rimStyle === "neonRing" ? LOD_RIM_NEON : LOD_RIM;
-        const geometry = packGeometries([{ geometry: tire, color: tireColor }, { geometry: rim, color: rimColor }], { colors: true });
+        const geometry = packGeometries([{ geometry: tire, color: tireColor }, { geometry: rim, color: rimColor }]);
         tire.dispose();
         rim.dispose();
         return geometry;
@@ -596,9 +739,9 @@ function wheelMatrix(spot) {
 }
 
 /** All wheels of an NPC merged in place (they do not spin or steer): 2 groups, tyres and rims. */
-function staticWheelsGeometry(archetype, W, L, tireStyle, rimStyle) {
-    return cached(`wheels:${archetype.id}:${W}:${L}:${tireStyle}:${rimStyle}`, () => {
-        const { tire, rim } = wheelSources(tireStyle, rimStyle);
+function staticWheelsGeometry(archetype, W, L, tireStyle, rimStyle, store = null) {
+    return cached(`wheels:${sourceKey(store)}:${archetype.id}:${W}:${L}:${tireStyle}:${rimStyle}`, () => {
+        const { tire, rim } = wheelSources(tireStyle, rimStyle, store);
         const entries = [];
         for (const spot of wheelLayout(archetype, W, L)) {
             const matrix = wheelMatrix(spot);
@@ -621,8 +764,7 @@ function detailsGeometry(fixed, beacons, colors) {
                 { geometry: fixed.dark, color: colors.dark },
                 { geometry: fixed.accent, color: colors.accent },
                 { geometry: beacons?.base, color: colors.accent },
-            ],
-            { colors: true }
+            ]
         )
     );
 }
@@ -632,10 +774,11 @@ function detailsMaterial() {
 }
 
 function npcPaintMaterial(color) {
-    return sharedPart(`paint:${color}`, () => markReflective(createMaterial(color, { roughness: 0.24, metalness: 0.36 })));
+    return sharedPart(`paint:${color}`, () => markReflective(createMaterial(color, { roughness: 0.24, metalness: 0.36, vertexColors: true })));
 }
 
-const LOD_GLASS = new THREE.Color("#a9d9ff").multiplyScalar(0.45);
+// The opaque far glass, as bright as the blended glass of the full car over a dark interior.
+const LOD_GLASS = new THREE.Color(GLASS_COLOR).multiplyScalar(0.7);
 const LOD_RIM = new THREE.Color("#c9d2dc");
 const LOD_RIM_NEON = new THREE.Color(0.3, 2.2, 2.6);
 const LOD_TAIL = new THREE.Color("#ff394b").multiplyScalar(0.9);
@@ -656,8 +799,8 @@ function npcColors(model, options, sharedMaterials) {
 }
 
 /** LOD body: paint, glass, details and wheels in one vertex-coloured geometry, cached per archetype and look. */
-function lodBodyGeometry(model, archetype, options, colors, beacons, rimStyle, tireStyle) {
-    const fixed = staticGeometry(model, archetype);
+function lodBodyGeometry(model, archetype, options, colors, beacons, rimStyle, tireStyle, store = null) {
+    const fixed = staticGeometry(model, archetype, store, "lod");
     const lift = model.lift ?? 0;
     const key = `lod:${fixed.key}:${colors.paint.getHexString()}:${colors.trim.getHexString()}:${colors.dark.getHexString()}:${colors.accent.getHexString()}:${colors.tire.getHexString()}:${rimStyle}:${tireStyle}:${lift}:${beacons?.base ? beacons.base.uuid : ""}`;
     return cached(key, () => {
@@ -670,13 +813,13 @@ function lodBodyGeometry(model, archetype, options, colors, beacons, rimStyle, t
             { geometry: fixed.accent, matrix: chassis, color: colors.accent },
             { geometry: beacons?.base, matrix: chassis, color: colors.accent },
         ];
-        const { tire, rim } = wheelSources(tireStyle, rimStyle);
+        const { tire, rim } = wheelSources(tireStyle, rimStyle, store, "lod");
         const rimColor = rimStyle === "neonRing" ? LOD_RIM_NEON : LOD_RIM;
         for (const spot of wheelLayout(archetype, model.width, model.length)) {
             const matrix = wheelMatrix(spot);
             entries.push({ geometry: tire, matrix, color: colors.tire }, { geometry: rim, matrix, color: rimColor });
         }
-        const geometry = packGeometries(entries, { colors: true });
+        const geometry = packGeometries(entries);
         tire.dispose();
         rim.dispose();
         return geometry;
@@ -684,8 +827,8 @@ function lodBodyGeometry(model, archetype, options, colors, beacons, rimStyle, t
 }
 
 /** LOD lights: head, tail, neon strips and (once revealed) the beacons, unlit and vertex-coloured past the bloom threshold. */
-function lodLightGeometry(model, archetype, colors, beacons, revealed) {
-    const fixed = staticGeometry(model, archetype);
+function lodLightGeometry(model, archetype, colors, beacons, revealed, store = null) {
+    const fixed = staticGeometry(model, archetype, store, "lod");
     const lift = model.lift ?? 0;
     const showBeacons = Boolean(beacons) && revealed;
     const key = `lodLights:${fixed.key}:${colors.head.getHexString()}:${lift}:${showBeacons && beacons ? beacons.red?.uuid : ""}`;
@@ -698,8 +841,7 @@ function lodLightGeometry(model, archetype, colors, beacons, revealed) {
                 { geometry: fixed.glow, matrix: chassis, color: LOD_GLOW },
                 { geometry: showBeacons ? beacons.red : null, matrix: chassis, color: LOD_BEACON.red },
                 { geometry: showBeacons ? beacons.blue : null, matrix: chassis, color: LOD_BEACON.blue },
-            ],
-            { colors: true }
+            ]
         );
     });
 }
@@ -739,8 +881,7 @@ function playerLightsGeometry(fixed, headHex, neonHex) {
                 { geometry: fixed.head, color: new THREE.Color(headHex).multiplyScalar(PLAYER_HEAD_BOOST) },
                 { geometry: fixed.glow, color: glowColor(neonHex, 2.4) },
                 { geometry: fixed.strip, color: glowColor(neonHex, 1.8) },
-            ],
-            { colors: true }
+            ]
         )
     );
 }
@@ -749,11 +890,20 @@ function playerLightsMaterial() {
     return sharedPart("lights:player", () => new THREE.MeshBasicMaterial({ vertexColors: true }));
 }
 
+function playerDetails(parts, trimHex, store) {
+    const fixed = staticGeometry(parts.model, archetypeFor(parts.model), store);
+    return detailsGeometry(fixed, null, playerDetailColors(parts, trimHex));
+}
+
+function playerLights(parts, headHex, neonHex, store) {
+    return playerLightsGeometry(staticGeometry(parts.model, archetypeFor(parts.model), store), headHex, neonHex);
+}
+
 /** Points the player's details and lights meshes at the geometry for these colours (look changes only). */
 function setPlayerColors(parts, { trim, head, neon }) {
-    const { fixed, meshes } = parts;
-    if (meshes.details) meshes.details.geometry = detailsGeometry(fixed, null, playerDetailColors(parts, trim));
-    if (meshes.lights) meshes.lights.geometry = playerLightsGeometry(fixed, head, neon);
+    const { meshes, models } = parts;
+    if (meshes.details) meshes.details.geometry = sourced(models, (store) => playerDetails(parts, trim, store));
+    if (meshes.lights) meshes.lights.geometry = sourced(models, (store) => playerLights(parts, head, neon, store));
 }
 
 /**
@@ -762,28 +912,28 @@ function setPlayerColors(parts, { trim, head, neon }) {
  * and neon strips), the tail lights (brake swap) and four single-draw spinning wheels.
  */
 function buildPlayerFull(car, parts) {
-    const { model, sharedMaterials, options } = parts;
+    const { model, sharedMaterials, options, models } = parts;
     const archetype = archetypeFor(model);
     const chassis = new THREE.Group();
     chassis.position.y = model.lift ?? 0;
     car.add(chassis);
-    const fixed = staticGeometry(model, archetype);
-    const bodyMat = markReflective(createMaterial(options.bodyColor ?? model.color, { roughness: 0.24, metalness: 0.36 }));
+    const fixed = sourced(models, (store) => staticGeometry(model, archetype, store));
+    const bodyMat = markReflective(createMaterial(options.bodyColor ?? model.color, { roughness: 0.24, metalness: 0.36, vertexColors: true }));
     const trimColor = options.trimColor ?? model.trim;
     const meshes = {};
     // Shadows only from paint and glass (GPU-R10): trim, bumpers and accents sit inside the silhouette.
     addMesh(chassis, fixed.paint, bodyMat, true, true, "paint", meshes);
     addMesh(chassis, fixed.glass, sharedMaterials.glass, true, false, "glass", meshes);
-    addMesh(chassis, detailsGeometry(fixed, null, playerDetailColors(parts, trimColor)), detailsMaterial(), false, true, "details", meshes);
+    addMesh(chassis, sourced(models, (store) => playerDetails(parts, trimColor, store)), detailsMaterial(), false, true, "details", meshes);
     // Head lights and neon strips glow beyond the bloom threshold.
-    addMesh(chassis, playerLightsGeometry(fixed, PLAYER_HEAD_COLOR, NEON_CYAN), playerLightsMaterial(), false, false, "lights", meshes);
+    addMesh(chassis, sourced(models, (store) => playerLights(parts, PLAYER_HEAD_COLOR, NEON_CYAN, store)), playerLightsMaterial(), false, false, "lights", meshes);
     addMesh(chassis, fixed.tail, tailMaterial(false), false, false, "tail", meshes);
 
     // Wheels: pivot (steering) > spin (rolling) > one single-draw mesh (tyre and rim vertex-coloured).
     const rimStyle = options.wheelStyle ?? model.wheelStyle ?? archetype.wheelStyle;
     const tireStyle = model.tireStyle ?? archetype.tireStyle;
     const tireColor = wheelTireColor(sharedMaterials);
-    const geometry = solidWheelGeometry(tireStyle, rimStyle, tireColor);
+    const geometry = sourced(models, (store) => solidWheelGeometry(tireStyle, rimStyle, tireColor, store));
     const material = solidWheelMaterial(rimStyle);
     const wheels = [];
     const objects = [chassis];
@@ -811,19 +961,24 @@ function buildPlayerFull(car, parts) {
 
 /** NPC full detail: at most 9 draws (police 11), shared materials only, static parts frozen. */
 function buildNpcFull(car, parts) {
-    const { model, sharedMaterials, options } = parts;
+    const { model, sharedMaterials, options, models } = parts;
     const archetype = archetypeFor(model);
     const chassis = new THREE.Group();
     chassis.position.y = model.lift ?? 0;
     car.add(chassis);
-    const fixed = staticGeometry(model, archetype);
+    const fixed = sourced(models, (store) => staticGeometry(model, archetype, store));
     const colors = npcColors(model, options, sharedMaterials);
-    const beacons = options.police ? beaconGeometry(model, archetype, options.lightbar ?? "bar") : null;
+    const beacons = options.police ? sourced(models, (store) => beaconGeometry(model, archetype, options.lightbar ?? "bar", store)) : null;
     const meshes = {};
     // NPCs cast shadows from the paint only (GPU-R10), and only on tiers with npcShadows.
     npcCaster(addMesh(chassis, fixed.paint, npcPaintMaterial(options.bodyColor ?? model.color), true, true, "paint", meshes));
     addMesh(chassis, fixed.glass, sharedMaterials.glass, false, false, "glass", meshes);
-    addMesh(chassis, detailsGeometry(fixed, beacons, colors), detailsMaterial(), false, true, "details", meshes);
+    const details = sourced(models, (store) => detailsGeometry(
+        staticGeometry(model, archetype, store),
+        options.police ? beaconGeometry(model, archetype, options.lightbar ?? "bar", store) : null,
+        colors
+    ));
+    addMesh(chassis, details, detailsMaterial(), false, true, "details", meshes);
     addMesh(chassis, fixed.head, npcHeadlightMaterial(options.headlightColor), false, false, "head", meshes);
     addMesh(chassis, fixed.tail, tailMaterial(false), false, false, "tail", meshes);
     addMesh(chassis, fixed.glow, sharedPart("glow:cyan", () => new THREE.MeshBasicMaterial({ color: new THREE.Color(0.3, 2, 2.4) })), false, false, "glow", meshes);
@@ -840,7 +995,8 @@ function buildNpcFull(car, parts) {
 
     const rimStyle = options.wheelStyle ?? model.wheelStyle ?? archetype.wheelStyle;
     const tireStyle = model.tireStyle ?? archetype.tireStyle;
-    const wheelsMesh = new THREE.Mesh(staticWheelsGeometry(archetype, model.width, model.length, tireStyle, rimStyle), [sharedMaterials.tire, rimMaterialFor(rimStyle)]);
+    const wheels = sourced(models, (store) => staticWheelsGeometry(archetype, model.width, model.length, tireStyle, rimStyle, store));
+    const wheelsMesh = new THREE.Mesh(wheels, [sharedMaterials.tire, rimMaterialFor(rimStyle)]);
     wheelsMesh.name = "wheels";
     car.add(freeze(wheelsMesh));
     const spots = wheelLayout(archetype, model.width, model.length);
@@ -864,15 +1020,16 @@ function buildFull(car) {
         const spot = new THREE.SpotLight("#fff1c4", 0, 42, 0.5, 0.6, 1.2);
         // Mobile has no real headlight (light count 2, GPU-R3); render.js flips existing spots on tier changes.
         spot.visible = headlightSpotEnabled;
-        spot.position.set(0, 0.3, model.length / 2);
-        spot.target.position.set(0, -1.2, model.length / 2 + 14);
+        const front = noseZ(parts.anchors);
+        spot.position.set(0, 0.3, front);
+        spot.target.position.set(0, -1.2, front + 14);
         parts.chassis.add(spot);
         parts.chassis.add(spot.target);
         parts.spot = spot;
     } else {
         // NPC cars light the road ahead with a soft additive decal instead of a real light.
         const beam = new THREE.Mesh(getBeamGeometry(model.width), getBeamMaterial());
-        beam.position.set(0, -0.3, model.length / 2 + 3.6);
+        beam.position.set(0, -0.3, noseZ(parts.anchors) + 3.6);
         beam.renderOrder = 1;
         car.add(beam);
         if (!parts.player) freeze(beam);
@@ -881,28 +1038,43 @@ function buildFull(car) {
     }
 }
 
+/** The LOD body of one source. */
+function lowBody(parts, colors, store) {
+    const { model, options } = parts;
+    const archetype = archetypeFor(model);
+    const beacons = options.police ? beaconGeometry(model, archetype, options.lightbar ?? "bar", store, "lod") : null;
+    const rimStyle = options.wheelStyle ?? model.wheelStyle ?? archetype.wheelStyle;
+    const tireStyle = model.tireStyle ?? archetype.tireStyle;
+    return lodBodyGeometry(model, archetype, options, colors, beacons, rimStyle, tireStyle, store);
+}
+
+/** The LOD lights of the car in its present beacon state. */
+function lowLights(parts, colors) {
+    const { model, options } = parts;
+    const archetype = archetypeFor(model);
+    return sourced(parts.models, (store) => {
+        const beacons = options.police ? beaconGeometry(model, archetype, options.lightbar ?? "bar", store, "lod") : null;
+        return lodLightGeometry(model, archetype, colors, beacons, parts.revealed, store);
+    });
+}
+
 function buildLow(car) {
     const parts = car.userData.parts;
     const { model, sharedMaterials, options } = parts;
-    const archetype = archetypeFor(model);
     const colors = npcColors(model, options, sharedMaterials);
-    const beacons = options.police ? beaconGeometry(model, archetype, options.lightbar ?? "bar") : null;
-    const rimStyle = options.wheelStyle ?? model.wheelStyle ?? archetype.wheelStyle;
-    const tireStyle = model.tireStyle ?? archetype.tireStyle;
     const low = new THREE.Group();
     low.name = "lod";
     const body = new THREE.Mesh(
-        lodBodyGeometry(model, archetype, options, colors, beacons, rimStyle, tireStyle),
+        sourced(parts.models, (store) => lowBody(parts, colors, store)),
         sharedPart("lod:body", () => new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.4, metalness: 0.3 }))
     );
     npcCaster(body);
-    const lights = new THREE.Mesh(lodLightGeometry(model, archetype, colors, beacons, parts.revealed), sharedPart("lod:lights", () => new THREE.MeshBasicMaterial({ vertexColors: true })));
+    const lights = new THREE.Mesh(lowLights(parts, colors), sharedPart("lod:lights", () => new THREE.MeshBasicMaterial({ vertexColors: true })));
     low.add(freeze(body), freeze(lights));
     car.add(freeze(low));
     parts.low = low;
     parts.lowLights = lights;
     parts.lowColors = colors;
-    parts.lowBeacons = beacons;
 }
 
 function setVisible(objects, visible) {
@@ -942,8 +1114,7 @@ function revealParts(parts) {
     if (parts.beacons) for (const mesh of parts.beacons) mesh.visible = true;
     if (parts.lowLights) {
         // Only a car that has its LOD built (tier and distance dependent) builds this geometry: own stream too.
-        const archetype = archetypeFor(parts.model);
-        parts.lowLights.geometry = withRandomSource(lodBuildRandom, () => lodLightGeometry(parts.model, archetype, parts.lowColors, parts.lowBeacons, true));
+        parts.lowLights.geometry = withRandomSource(lodBuildRandom, () => lowLights(parts, parts.lowColors));
     }
 }
 
@@ -963,8 +1134,7 @@ export function resetNpcCar(car) {
     parts.revealed = !parts.options.hidden;
     if (parts.beacons) for (const mesh of parts.beacons) mesh.visible = parts.revealed;
     if (parts.lowLights) {
-        const archetype = archetypeFor(parts.model);
-        parts.lowLights.geometry = withRandomSource(lodBuildRandom, () => lodLightGeometry(parts.model, archetype, parts.lowColors, parts.lowBeacons, parts.revealed));
+        parts.lowLights.geometry = withRandomSource(lodBuildRandom, () => lowLights(parts, parts.lowColors));
     }
     if (parts.meshes?.tail) parts.meshes.tail.material = tailMaterial(false);
     setCarLod(car, "low");
@@ -972,18 +1142,23 @@ export function resetNpcCar(car) {
 
 /**
  * Builds a car. Options: player (per-car paint, spinning wheels), headlightSpot (player: real SpotLight),
- * police + lightbar + hidden, bodyColor, trimColor, wheelStyle, headlightColor (NPC), lod ("full" | "low", NPC only).
+ * police + lightbar + hidden, bodyColor, trimColor, wheelStyle, headlightColor (NPC), lod ("full" | "low", NPC only),
+ * models (false forces the box shapes). parts.anchors: where attachments, lights and effects hang.
  */
 export function createCar(model, sharedMaterials, options = {}) {
     const group = new THREE.Group();
     const archetype = archetypeFor(model);
     const player = Boolean(options.player || options.headlightSpot);
+    const models = modelStore(model, archetype, options);
+    const anchors = models ? models.body(shapeKey(model, archetype), "full").anchors : partContext(model, archetype).anchors;
     const parts = {
         model,
         sharedMaterials,
         options,
         player,
         archetype: archetype.id,
+        models,
+        anchors,
         lod: null,
         low: null,
         lowLights: null,
@@ -1045,19 +1220,27 @@ export function applyTuning(car, upgrades = {}, neon = Boolean(upgrades.neon)) {
         });
     }
     const tune = new THREE.Group();
-    const L = model.length;
-    const W = model.width;
-    const H = model.height;
+    const ctx = partContext(model, archetypeFor(model), parts.models ? parts.anchors : null);
+    const { L, W, hoodY, tailY, sill, side: half, front, sink, foot } = ctx;
     const dark = createMaterial("#0c1016", { roughness: 0.4, metalness: 0.4 });
+    // Model bodies taper to the nose and drop to the tail: some upgrade parts sit differently on them.
+    const modelled = Boolean(parts.models);
+    // Every bar is one BoxGeometry, as before: the same draws from the game's stream with and without models.
+    const bar = (size, position) => toVehicleFormat(addBox(tune, size, position, dark, false).geometry);
     if (grip >= 1) {
-        for (const side of [-1, 1]) addBox(tune, { x: 0.1, y: 0.1, z: L * 0.42 }, { x: side * (W / 2 + 0.04), y: -H / 2 + 0.1, z: 0 }, dark, false);
+        for (const side of [-1, 1]) bar({ x: 0.1 + sink, y: 0.1, z: L * 0.42 }, { x: side * (half + 0.04 - sink / 2), y: sill + 0.1, z: 0 });
     }
     if (engine >= 2) {
-        addBox(tune, { x: W * 1.0, y: 0.07, z: 0.4 }, { x: 0, y: H / 2 + 0.52, z: -L * 0.5 }, dark, false);
-        for (const side of [-1, 1]) addBox(tune, { x: 0.07, y: 0.4, z: 0.3 }, { x: side * W * 0.42, y: H / 2 + 0.3, z: -L * 0.5 }, dark, false);
+        const wingY = tailY + (modelled ? 0.3 : 0.52);
+        bar({ x: W * 1.0, y: 0.07, z: 0.4 }, { x: 0, y: wingY, z: -L * 0.5 });
+        const bottom = foot(tailY + 0.1);
+        const top = wingY - 0.02;
+        for (const side of [-1, 1]) bar({ x: 0.07, y: top - bottom, z: 0.3 }, { x: side * W * 0.42, y: (bottom + top) / 2, z: -L * 0.5 });
     }
     if (engine >= 3) {
-        addBox(tune, { x: W * 0.3, y: 0.14, z: L * 0.2 }, { x: 0, y: H / 2 + 0.07, z: L * 0.24 }, dark, false);
+        // On a model lower and smaller than the box scoop, so the modelled hood stays visible around it.
+        const [width, height, length] = modelled ? [W * 0.2, 0.08, L * 0.11] : [W * 0.3, 0.14, L * 0.2];
+        bar({ x: width, y: height + sink, z: length }, { x: 0, y: hoodY + height / 2 - sink / 2, z: L * 0.24 });
     }
     if (nitro >= 1 || glow) {
         const underglow = new THREE.Mesh(
@@ -1068,7 +1251,8 @@ export function applyTuning(car, upgrades = {}, neon = Boolean(upgrades.neon)) {
         tune.add(underglow);
     }
     if (armor >= 2) {
-        addBox(tune, { x: W * 1.06, y: 0.24, z: 0.3 }, { x: 0, y: -H / 2 + 0.16, z: L / 2 + 0.1 }, dark, false);
+        const [width, depth, z] = modelled ? [W * 0.9, 0.16, parts.anchors.frontBumper[2]] : [W * 1.06, 0.3, front + 0.1];
+        bar({ x: width, y: 0.24, z: depth }, { x: 0, y: sill + 0.16, z });
     }
     parts.tune = tune;
     parts.chassis.add(tune);

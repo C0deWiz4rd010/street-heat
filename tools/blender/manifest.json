@@ -1,0 +1,91 @@
+{
+  "blender": "4.5.10",
+  "outputs": {
+    "cars.glb": {
+      "sha256": "a4712dcc84b8d46e8595028dae5d8c594c25b0ab519831449c965287a17953c4",
+      "bytes": 106864,
+      "gzip": 33950,
+      "inputs": {
+        "tools/blender/build.mjs": "fb615106eab37c3041fbd2cf4e655f97b10bebf7903b44a07f8e797f533f8c31",
+        "tools/blender/cars/common.py": "5ad84d594589ebacd5192430107d30d1638887d4a1ed851612ac542bcefe6341",
+        "tools/blender/cars/coupe.py": "a1b17c00e96c0688b330def60db25b93c118e1496d17a13080030e56546c1998",
+        "tools/blender/cars/sedan.py": "a5a173e838a8beb27b8ae96e8174405c51b5e940a801053fac28a4803dfb66c4",
+        "tools/blender/cars/sport.py": "507c68a7c3d9f61579894599abbd5a2d13b4be3764d0a9ed9ae4a44611b6dfc3",
+        "tools/blender/lib/bake.py": "351c178050025c9f148a94b0e4646eeccc970be01dc29cb25113d68b5dfe5f5d",
+        "tools/blender/lib/check.py": "8f3cf4050456c05e89623ecab378de3827ef056f2fce735ed314f6e1631db174",
+        "tools/blender/lib/glb.py": "a677a6560012c6e4ee449ad2fe0496baca2c616c386c6630cb91144022965062",
+        "tools/blender/lib/main.py": "82eacbe9052c0f3f8c58249c4ff1f03ebe6ebc7da369a0b7daf615accb1776c8",
+        "tools/blender/lib/mesh.py": "79fd29d1a7f532733d3d53876650c4d7b1aa7f475d0d0f95af8d17d14e092efd",
+        "tools/blender/lib/overrides.py": "e24bb0fdc89a778f961a208c52afd851dd716ef8f0500a5c46918c300ed8c858",
+        "tools/blender/lib/sheet.py": "6f10f1efc21fed17517675b3bb66c817bca5332e562ac8f0047e9ce24f6534e8",
+        "tools/blender/lib/sheetData.mjs": "febec57ed56c4239fb6a1af9baf3422999450b36746b441cc530acea4c24271d",
+        "tools/blender/parts.py": "4a3eb9568eac67de0d10eeb8ee782bc8eca97f34e06ab11fbca666ddd7351517",
+        "tools/blender/spec.mjs": "c31c915ef2916ef11c0a67fa234e6e084ab0260dd54df75f80ab7912b09348c3"
+      },
+      "spec": "ad4f6238dceea2e1e72afb91ede6730a3d9da6c0fb738c36019291fc849c0f70",
+      "triangles": {
+        "body/coupe:4.2:2:0.72/full": 2232,
+        "lights/default/coupe:4.2:2:0.72/full": 96,
+        "lights/ledBar/coupe:4.2:2:0.72/full": 76,
+        "lights/quad/coupe:4.2:2:0.72/full": 176,
+        "lights/slit/coupe:4.2:2:0.72/full": 76,
+        "body/coupe:4.2:2:0.72/lod": 122,
+        "lights/default/coupe:4.2:2:0.72/lod": 16,
+        "lights/ledBar/coupe:4.2:2:0.72/lod": 12,
+        "lights/quad/coupe:4.2:2:0.72/lod": 32,
+        "lights/slit/coupe:4.2:2:0.72/lod": 12
+      }
+    },
+    "traffic.glb": {
+      "sha256": "a8d24b2a715729e016cc0551c955556807989ac82795bc2a0e0a8af4f2324a2b",
+      "bytes": 138324,
+      "gzip": 39391,
+      "inputs": {
+        "tools/blender/build.mjs": "fb615106eab37c3041fbd2cf4e655f97b10bebf7903b44a07f8e797f533f8c31",
+        "tools/blender/cars/common.py": "5ad84d594589ebacd5192430107d30d1638887d4a1ed851612ac542bcefe6341",
+        "tools/blender/cars/coupe.py": "a1b17c00e96c0688b330def60db25b93c118e1496d17a13080030e56546c1998",
+        "tools/blender/cars/sedan.py": "a5a173e838a8beb27b8ae96e8174405c51b5e940a801053fac28a4803dfb66c4",
+        "tools/blender/cars/sport.py": "507c68a7c3d9f61579894599abbd5a2d13b4be3764d0a9ed9ae4a44611b6dfc3",
+        "tools/blender/lib/bake.py": "351c178050025c9f148a94b0e4646eeccc970be01dc29cb25113d68b5dfe5f5d",
+        "tools/blender/lib/check.py": "8f3cf4050456c05e89623ecab378de3827ef056f2fce735ed314f6e1631db174",
+        "tools/blender/lib/glb.py": "a677a6560012c6e4ee449ad2fe0496baca2c616c386c6630cb91144022965062",
+        "tools/blender/lib/main.py": "82eacbe9052c0f3f8c58249c4ff1f03ebe6ebc7da369a0b7daf615accb1776c8",
+        "tools/blender/lib/mesh.py": "79fd29d1a7f532733d3d53876650c4d7b1aa7f475d0d0f95af8d17d14e092efd",
+        "tools/blender/lib/overrides.py": "e24bb0fdc89a778f961a208c52afd851dd716ef8f0500a5c46918c300ed8c858",
+        "tools/blender/lib/sheet.py": "6f10f1efc21fed17517675b3bb66c817bca5332e562ac8f0047e9ce24f6534e8",
+        "tools/blender/lib/sheetData.mjs": "febec57ed56c4239fb6a1af9baf3422999450b36746b441cc530acea4c24271d",
+        "tools/blender/parts.py": "4a3eb9568eac67de0d10eeb8ee782bc8eca97f34e06ab11fbca666ddd7351517",
+        "tools/blender/spec.mjs": "c31c915ef2916ef11c0a67fa234e6e084ab0260dd54df75f80ab7912b09348c3"
+      },
+      "spec": "ad4f6238dceea2e1e72afb91ede6730a3d9da6c0fb738c36019291fc849c0f70",
+      "triangles": {
+        "tire/standard/full": 120,
+        "tire/fat/full": 120,
+        "rim/disc/full": 100,
+        "rim/turbine/full": 112,
+        "rim/fiveSpoke/full": 124,
+        "rim/neonRing/full": 124,
+        "tire/standard/lod": 48,
+        "tire/fat/lod": 48,
+        "rim/disc/lod": 16,
+        "rim/turbine/lod": 16,
+        "rim/fiveSpoke/lod": 16,
+        "rim/neonRing/lod": 32,
+        "body/sedan:4.6:1.9:0.74/full": 892,
+        "lights/default/sedan:4.6:1.9:0.74/full": 96,
+        "lights/slit/sedan:4.6:1.9:0.74/full": 76,
+        "beacons/bar/sedan:4.6:1.9:0.74/full": 40,
+        "body/sedan:4.6:1.9:0.74/lod": 142,
+        "lights/default/sedan:4.6:1.9:0.74/lod": 16,
+        "lights/slit/sedan:4.6:1.9:0.74/lod": 12,
+        "beacons/bar/sedan:4.6:1.9:0.74/lod": 30,
+        "body/sport:4.3:1.9:0.62/full": 930,
+        "lights/slit/sport:4.3:1.9:0.62/full": 76,
+        "beacons/grille/sport:4.3:1.9:0.62/full": 40,
+        "body/sport:4.3:1.9:0.62/lod": 122,
+        "lights/slit/sport:4.3:1.9:0.62/lod": 12,
+        "beacons/grille/sport:4.3:1.9:0.62/lod": 40
+      }
+    }
+  }
+}

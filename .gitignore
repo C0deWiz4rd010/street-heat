@@ -12,3 +12,5 @@ vite-start.err.log
 styles/
 Topdown GTA Klon mit Three.js.html
 ultimate-angular-agent.md
+tools/blender/out/
+__pycache__/

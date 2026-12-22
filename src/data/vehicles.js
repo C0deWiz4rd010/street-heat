@@ -4,7 +4,7 @@
 // Coordinates: x = across the car, y = up, z = along the car (+z is the front). Fractions are relative to the
 // model's length (L) or width (W); `height` values are metres above the body's top edge.
 
-import { canonicalDistrictId } from "../config.js";
+import { CAR_MODELS, canonicalDistrictId } from "../config.js";
 import { random } from "../core/rng.js";
 
 export const BODY_ARCHETYPES = {
@@ -166,6 +166,9 @@ Object.assign(BODY_ARCHETYPES, {
 });
 
 export const DEFAULT_ARCHETYPE = "coupe";
+
+/** Window glass of every car (full detail and LOD): dark enough to stand out from the paint around it. */
+export const GLASS_COLOR = "#4f7394";
 
 /** Archetype id of a car model. `roof` is the legacy name of the same field. */
 export function archetypeId(model) {
@@ -363,6 +366,16 @@ function policeModel(unitType, look, color) {
         features: [...(look.features ?? [])],
     };
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Job and event targets: player bodies in their own colours.
+
+export const MISSION_VEHICLES = {
+    convoy: { ...CAR_MODELS[2], name: "Konvoi-Wagen", color: "#7fd6ff", trim: "#102534", roof: "sport" },
+    armored: { ...CAR_MODELS[3], name: "APC Van", color: "#626b76", trim: "#171b21", width: 2.38, length: 5.3 },
+    hotVan: { ...CAR_MODELS[3], name: "Hot Van", color: "#ff6a4f", trim: "#2b1515" },
+    vip: { ...CAR_MODELS[2], name: "VIP", color: "#7fd6ff", trim: "#102534", roof: "sport" },
+};
 
 // ---------------------------------------------------------------------------------------------------
 // Race rivals: the field should look like different cars, not like the same car in two colours.

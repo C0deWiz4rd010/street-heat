@@ -1,11 +1,14 @@
 import * as THREE from "three";
 import { CAR_MODELS } from "./config.js";
-import { CIVILIAN_TYPES, POLICE_LOOKS, SHOWCASE_OVERRIDES, buildCivilian } from "./data/vehicles.js";
-import { createCar, setHeadlightBeamLevel, updateCarVisuals, updateSirenMaterials } from "./vehicles.js";
+import { CIVILIAN_TYPES, POLICE_LOOKS, RIVAL_STYLES, SHOWCASE_OVERRIDES, buildCivilian } from "./data/vehicles.js";
+import { applyTuning, createCar, setCarLod, setHeadlightBeamLevel, updateCarVisuals, updateSirenMaterials } from "./vehicles.js";
 
 /**
  * Dev-only vehicle gallery (open the game with `?gallery`). Shows every model in a grid so shapes, paints and
  * parts can be reviewed without driving around. Drag to orbit, wheel to zoom, N night, T top-down, Space spin.
+ * With Blender models loaded it opens on the comparison (V switches): every shape that has a model, the box car in
+ * front and the model behind it, near (upper half) and from the game camera (lower half). L shows the far models,
+ * U the upgrade parts.
  */
 const GALLERY_VISUALS = Object.freeze({ speed: 4 });
 
@@ -18,7 +21,8 @@ export function createGallery({ renderer, sharedMaterials }) {
     scene.add(hemi, sun);
     const floor = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.MeshStandardMaterial({ color: "#2a2f36", roughness: 0.9 }));
     floor.rotation.x = -Math.PI / 2;
-    scene.add(floor, new THREE.GridHelper(200, 100, "#3b4452", "#272d36"));
+    const grid = new THREE.GridHelper(200, 100, "#3b4452", "#272d36");
+    scene.add(floor, grid);
 
     const rows = [
         { label: "Basis", models: CAR_MODELS.map((model) => ({ model, options: {} })) },
@@ -64,12 +68,21 @@ export function createGallery({ renderer, sharedMaterials }) {
         });
     });
 
+    // Old against new: one column per model car, the box car in front (z = 0) and the model behind it.
+    const compare = buildComparison(sharedMaterials);
+    const compareScene = new THREE.Scene();
+    compareScene.add(compare.group);
+
     const overlay = document.createElement("div");
     overlay.style.cssText = "position:fixed;left:12px;top:12px;z-index:200;font:12px/1.5 monospace;color:#dfe8f5;background:rgba(8,12,18,.78);padding:8px 10px;border-radius:6px;pointer-events:none";
-    overlay.innerHTML = "GALERIE<br>Ziehen: drehen · Rad: Zoom<br>N Nacht · T Draufsicht · Leertaste Drehung · [ ] Reihe wechseln";
+    overlay.innerHTML = "GALERIE<br>Ziehen: drehen · Rad: Zoom<br>N Nacht · T Draufsicht · Leertaste Drehung · [ ] Reihe wechseln<br>V Vergleich alt/neu · L Fernmodelle · U Upgrade-Teile";
     document.body.appendChild(overlay);
 
     const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.3, 400);
+    // The game camera: 24 m above the road, looking down at 62 degrees.
+    // Half the height of the screen, so the field of view is halved: cars come out as big as in the game.
+    const gameCamera = new THREE.PerspectiveCamera(THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(28)) / 2)), 1, 0.5, 200);
+    let comparing = compare.count > 0;
     const view = { yaw: 0.6, pitch: 0.55, distance: 42, targetZ: 18 };
     let spin = true;
     let night = false;
@@ -79,6 +92,7 @@ export function createGallery({ renderer, sharedMaterials }) {
         hemi.intensity = night ? 0.45 : 1.3;
         sun.intensity = night ? 0.5 : 3.2;
         scene.background.set(night ? "#05080d" : "#10151d");
+        compareScene.background = scene.background;
         setHeadlightBeamLevel(night ? 1 : 0);
     }
 
@@ -101,6 +115,13 @@ export function createGallery({ renderer, sharedMaterials }) {
         if (key === "n") {
             night = !night;
             applyNight();
+        } else if (key === "v" && compare.count > 0) {
+            comparing = !comparing;
+            (comparing ? compareScene : scene).add(hemi, sun, floor, grid);
+        } else if (key === "l") {
+            compare.toggleLod();
+        } else if (key === "u") {
+            compare.toggleTuning();
         } else if (key === "t") {
             view.pitch = 1.45;
         } else if (key === " ") {
@@ -116,7 +137,43 @@ export function createGallery({ renderer, sharedMaterials }) {
         camera.updateProjectionMatrix();
     });
 
+    /** Upper half near (orbit and zoom apply), lower half from the game camera. */
+    function renderComparison(dt) {
+        const width = window.innerWidth;
+        const half = Math.floor(window.innerHeight / 2);
+        compare.update(dt, spin);
+        updateSirenMaterials(performance.now() / 1000);
+        // view.distance and view.pitch are the orbit of the grid; the comparison starts closer.
+        // A long lens, so the front row does not tower over the row behind it.
+        const distance = view.distance * 0.75;
+        const yaw = view.yaw - 0.6;
+        const pitch = Math.min(1.5, view.pitch + 0.15);
+        camera.fov = 24;
+        camera.position.set(Math.sin(yaw) * Math.cos(pitch) * distance, Math.sin(pitch) * distance, COMPARE_GAP / 2 - Math.cos(yaw) * Math.cos(pitch) * distance);
+        camera.lookAt(0, 0, COMPARE_GAP / 2);
+        const tilt = THREE.MathUtils.degToRad(62);
+        gameCamera.position.set(0, 24, COMPARE_GAP / 2 - 24 / Math.tan(tilt));
+        gameCamera.lookAt(0, 0, COMPARE_GAP / 2);
+        renderer.setScissorTest(true);
+        for (const [view3d, bottom] of [[camera, window.innerHeight - half], [gameCamera, 0]]) {
+            view3d.aspect = width / half;
+            view3d.updateProjectionMatrix();
+            renderer.setViewport(0, bottom, width, half);
+            renderer.setScissor(0, bottom, width, half);
+            renderer.render(compareScene, view3d);
+        }
+        renderer.setScissorTest(false);
+        renderer.setViewport(0, 0, width, window.innerHeight);
+    }
+
+    if (comparing) compareScene.add(hemi, sun, floor, grid);
+    applyNight();
+
     function render(dt) {
+        if (comparing) return renderComparison(dt);
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.fov = 48;
+        camera.updateProjectionMatrix();
         if (spin) for (const car of cars) car.rotation.y += dt * 0.5;
         for (const car of cars) updateCarVisuals(car, dt, GALLERY_VISUALS);
         updateSirenMaterials(performance.now() / 1000);
@@ -130,4 +187,71 @@ export function createGallery({ renderer, sharedMaterials }) {
     }
 
     return { render, labels };
+}
+
+const COMPARE_GAP = 6;
+const COMPARE_SPACING = 3.9;
+const COMPARE_CARS = [
+    ["Comet", CAR_MODELS[0], { player: true }],
+    ["Comet Rivale GT", { ...CAR_MODELS[0], ...RIVAL_STYLES[1] }, {}],
+    ["Limousine", { ...CIVILIAN_TYPES.sedan, color: "#8e1f2c", trim: "#1f0709", lights: "default" }, {}],
+    ["Taxi", { ...CIVILIAN_TYPES.taxi, color: "#ffc23e", trim: "#38290d" }, {}],
+    ["Patrol Cruiser", POLICE_LOOKS.patrol[0], { police: true, lightbar: "bar" }],
+    ["Interceptor", POLICE_LOOKS.patrol[1], { police: true, lightbar: "grille" }],
+];
+
+/** A text label that faces every camera. */
+function labelSprite(text) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 384;
+    canvas.height = 64;
+    const context = canvas.getContext("2d");
+    context.font = "600 34px monospace";
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    context.fillStyle = "#e8f0ff";
+    context.fillText(text, 192, 32);
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas), depthTest: false }));
+    sprite.scale.set(3.6, 0.6, 1);
+    return sprite;
+}
+
+/** Old and new side by side for every car that comes from a model; `count` 0 without the files. */
+function buildComparison(sharedMaterials) {
+    const group = new THREE.Group();
+    const cars = [];
+    let lod = false;
+    let tuned = false;
+    const columns = COMPARE_CARS.filter(([, model, options]) => createCar(model, sharedMaterials, options).userData.parts.models);
+    columns.forEach(([name, model, options], index) => {
+        const x = ((columns.length - 1) / 2 - index) * COMPARE_SPACING;
+        for (const models of [false, true]) {
+            const car = createCar(model, sharedMaterials, { ...options, models });
+            car.position.set(x, 0.38, models ? COMPARE_GAP : 0);
+            car.rotation.y = 0.5;
+            const label = labelSprite(`${name} ${models ? "neu" : "alt"}`);
+            label.position.set(x, 0.2, models ? COMPARE_GAP + 2.9 : -2.9);
+            group.add(car, label);
+            cars.push({ car, player: Boolean(options.player) });
+        }
+    });
+    return {
+        group,
+        count: columns.length,
+        update(dt, spin) {
+            for (const { car } of cars) {
+                if (spin) car.rotation.y += dt * 0.5;
+                updateCarVisuals(car, dt, GALLERY_VISUALS);
+            }
+        },
+        toggleLod() {
+            lod = !lod;
+            for (const { car, player } of cars) if (!player) setCarLod(car, lod ? "low" : "full");
+        },
+        toggleTuning() {
+            tuned = !tuned;
+            const upgrades = tuned ? { engine: 3, grip: 1, nitro: 1, armor: 2 } : {};
+            for (const { car, player } of cars) if (player) applyTuning(car, upgrades, tuned);
+        },
+    };
 }

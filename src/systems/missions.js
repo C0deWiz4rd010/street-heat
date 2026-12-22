@@ -8,6 +8,7 @@ import { districtBounds } from "../world/cityGen.js";
 import { anchorsOfKind } from "../world/anchors.js";
 import { axisYaw, clamp, distanceSq } from "../util/math.js";
 import { createCar } from "../vehicles.js";
+import { MISSION_VEHICLES } from "../data/vehicles.js";
 import { savePose } from "../core/loop.js";
 import { currentSeed, mulberry32, random } from "../core/rng.js";
 import { routeLength } from "../game/jobPath.js";
@@ -328,7 +329,7 @@ export function createMissionSystem({
             mission.phase = "hit";
             mission.target = TAKEDOWN.hits;
             jobSites(known, () => [roadSite(district)]);
-            spawnVehicle(district, known.sites[0], { ...CAR_MODELS[2], name: "Konvoi-Wagen", color: "#7fd6ff", trim: "#102534", roof: "sport" }, "#7fd6ff", 6.2);
+            spawnVehicle(district, known.sites[0], MISSION_VEHICLES.convoy, "#7fd6ff", 6.2);
             notify("Konvoi gesichtet. Ramm ihn dreimal.", { duration: 2.4, key: "mission-step" });
         } else if (type === "order") {
             spawnParkedCar(config.from);
@@ -337,7 +338,7 @@ export function createMissionSystem({
             mission.target = 100;
             // Amber escort headlights through the shared NPC headlight material; LOD chosen per frame.
             jobSites(known, () => [roadSite(district)]);
-            spawnVehicle(district, known.sites[0], { ...CAR_MODELS[3], name: "APC Van", color: "#626b76", trim: "#171b21", width: 2.38, length: 5.3 }, "#ffc64d", 6.8);
+            spawnVehicle(district, known.sites[0], MISSION_VEHICLES.armored, "#ffc64d", 6.8);
             notify("Boss-Dispatch: Gepanzerter Transporter gesichtet.", { priority: "critical", duration: 2.4, key: "boss" });
         } else if (type === "bossHeli") {
             mission.phase = "survive";

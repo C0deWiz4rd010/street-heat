@@ -5,7 +5,7 @@ import { mean, percentile, profiler } from "./profiler.js";
 import { installSeededRandom, mulberry32, withRandomSource } from "./rng.js";
 
 /**
- * In-browser benchmark (?bench=<menu|core|docks>&mode=<poses|flight>).
+ * In-browser benchmark (?bench=<menu|core|docks|oldtown>&mode=<poses|flight>).
  * poses:  8 fixed poses; before each one the sim runs headless steps with scripted input, then one frame
  *         is rendered and renderer.info (main/shadow calls, triangles) is recorded. Deterministic, seconds.
  * flight: 60 s of real-time driving with scripted input; frame ms p50/p95 (only meaningful on real hardware).
@@ -40,10 +40,23 @@ const DOCKS_POSES = [
     { x: -225, z: -100, rotation: Math.PI },
 ];
 
+// Old Town (x, z > 0 outside the core), where most of the houses stand.
+const OLDTOWN_POSES = [
+    { x: 225, z: 200, rotation: 0 },
+    { x: 260, z: 225, rotation: Math.PI / 2 },
+    { x: 150, z: 260, rotation: Math.PI },
+    { x: 200, z: 150, rotation: -Math.PI / 2 },
+    { x: 225, z: 225, rotation: Math.PI / 4 },
+    { x: 75, z: 225, rotation: Math.PI / 2 },
+    { x: 225, z: 75, rotation: 0 },
+    { x: 75, z: 170, rotation: Math.PI },
+];
+
 export const BENCH_SCENE_SETUP = {
     menu: { menu: true, heat: 0, weather: "clear", poses: Array.from({ length: 8 }, (_, i) => ({ orbit: (i * Math.PI) / 4 })) },
     core: { menu: false, heat: 5, weather: "clear", poses: CORE_POSES },
     docks: { menu: false, heat: 2, weather: "rain", poses: DOCKS_POSES },
+    oldtown: { menu: false, heat: 3, weather: "clear", poses: OLDTOWN_POSES },
 };
 
 function prepareScene({ runtime, state }, setup, seed) {
@@ -153,6 +166,7 @@ export function runPoseBench(context, { scene: sceneName, seed }) {
         mainCalls: summarize(poses.map((pose) => pose.mainCalls)),
         shadowCalls: summarize(poses.map((pose) => pose.shadowCalls)),
         triangles: summarize(poses.map((pose) => pose.triangles)),
+        shadowTriangles: summarize(poses.map((pose) => pose.shadowTriangles)),
         drawables: summarize(poses.map((pose) => pose.drawables ?? 0)),
     };
     return { scene: sceneName, mode: "poses", seed, tier: post.getQuality(), poses, totals, wallMs: Math.round(performance.now() - started) };

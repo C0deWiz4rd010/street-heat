@@ -791,3 +791,98 @@ Das Pane rendert in Software: keine Frame-Zeiten. Stärke von Spiegelung, Lichtk
 ### Build (`npm run build`)
 
 `index-*.js` 499,20 kB (gzip 184,96; Phase 7: 461,88 / 170,71), `three-*.js` 516,17 kB (131,40), `bench-*.js` 3,40 kB (1,61), `index-*.css` 29,43 kB (6,56).
+
+## Phase 8b (Blender-Modelle)
+
+### Ausgangsstand Phase 8 (`39d1d4d`), vor dem ersten Umbau
+
+Gemessen am 2026-12-22. Gegenüber `39d1d4d` war nur die Messung ergänzt (Szene `oldtown`, `shadowTriangles` in den Bench-Summen, die Marke `street:ready`).
+
+Bench-Posen im Browser-Pane (`?bench=…&mode=poses&seed=1337&dynres=0&audiotest&tier=…`, 1280×720). Dreiecke = Maximum über die 8 Posen, Schatten-Dreiecke = Anteil des Schattenpasses.
+
+| Szene / Tier | Haupt-Calls Ø / max | Schatten max | Dreiecke max | Schatten-Dreiecke max |
+|---|---|---|---|---|
+| menu high | 167,25 / 172 | 35 | 47 618 | 3 464 |
+| menu low | 153,25 / 158 | 8 | 44 508 | 368 |
+| menu mobile | 130 / 136 | 0 | 35 670 | 0 |
+| core high | 178,5 / 209 | 54 | 62 076 | 13 428 |
+| core low | 152,75 / 177 | 9 | 52 536 | 840 |
+| core mobile | 123,5 / 146 | 0 | 41 074 | 0 |
+| docks high | 135,125 / 165 | 34 | 39 634 | 8 028 |
+| docks low | 112 / 136 | 11 | 34 452 | 1 476 |
+| docks mobile | 86,75 / 106 | 0 | 24 230 | 0 |
+| oldtown high | 137,25 / 154 | 37 | 49 150 | 6 884 |
+| oldtown low | 119,75 / 136 | 10 | 46 048 | 2 292 |
+| oldtown mobile | 94,625 / 109 | 0 | 35 898 | 0 |
+
+Menü, Core und Docks entsprechen der Tabelle von Phase 8.
+
+Geometriespeicher (Attribute und Index, `node scripts/lib/geometryBytes.mjs`):
+
+| Gruppe | Bytes | Geometrien | Inhalt |
+|---|---|---|---|
+| Autos | 3 220 932 | 250 | fester Katalog: 10 Spielerautos, alle Verkehrstypen und Polizei-Looks, NPCs voll und als LOD |
+| Straßenobjekte | 42 636 | 25 | instanzierte Meshes aus `createWorld()` |
+| Stadt | 11 981 236 | 486 | alle übrigen Meshes aus `createWorld()` |
+
+Zeit bis zum ersten Bild (`performance`-Marke `street:ready`, Ladebildschirm weg), Vite-Dev-Server mit warmem Cache, ohne Drosselung, drei Ladevorgänge je Stufe:
+
+| Stufe | Werte (ms) | Median |
+|---|---|---|
+| high | 1549, 1106, 1959 | 1549 |
+| low | 1641, 1652, 1053 | 1641 |
+| mobile | 1729, 1910, 2050 | 1910 |
+
+Das Pane meldet als Renderer `ANGLE (NVIDIA GeForce GTX 1050 Ti, Direct3D11)`, also nicht Software-Rendering wie in den früheren Notizen. Die Zeiten streuen stark und taugen nur als grober Vergleichswert.
+
+Nachtrag zur Tabelle oben: Sie wurde auf dem Ursprung `localhost:5173` mit dem dort gespeicherten Spielstand gemessen. Mit leerem Speicher (frischer Ursprung) kommen andere Werte heraus, weil Spielstand und Einstellungen in den Lauf eingehen. Für Vergleiche in 8b ist deshalb die folgende Messung mit leerem Speicher maßgeblich.
+
+### 8b-1, ein Geometrieformat: Vorher und nachher mit leerem Speicher
+
+Gemessen am 2026-12-22, zwei Produktions-Builds (`vite preview`, je ein eigener Port, `localStorage` leer): `39d1d4d` plus Bench-Szene gegen den Stand mit dem neuen Format. Sonst gleiche URL-Parameter und 1280×720.
+
+| Szene / Tier | Haupt-Calls Ø / max (vorher → nachher) | Schatten max | Dreiecke max | Schatten-Dreiecke max |
+|---|---|---|---|---|
+| menu high | 156,75 / 165 → gleich | 29 | 45 048 | 3 056 |
+| menu low | 142,75 / 151 → gleich | 8 | 42 348 | 368 |
+| menu mobile | 125,75 / 134 → gleich | 0 | 33 502 | 0 |
+| core high | 176,25 / 205 → gleich | 55 | 66 734 → 66 728 und 66 740 (zwei Läufe) | 13 472 |
+| core low | 151,25 / 176 → gleich | 10 | 53 070 → 53 076 | 740 |
+| core mobile | 122,5 / 147 → gleich | 0 | 42 294 → 42 300 | 0 |
+| docks high | 133,75 / 162 → gleich | 33 | 44 442 | 8 148 |
+| docks low | 111 / 133 → gleich | 11 | 37 716 | 1 476 |
+| docks mobile | 87,125 / 106 → gleich | 0 | 26 930 | 0 |
+| oldtown high | 144,625 / 172 → 145 / 175 (erster Lauf) | 46 | 53 898 | 9 284 |
+| oldtown low | 125,25 / 154 → 125,375 / 155 (erster Lauf) | 10 | 48 572 | 2 292 |
+| oldtown mobile | 101,125 / 122 → gleich | 0 | 38 282 | 0 |
+
+- In `oldtown` schwankt die achte Pose von Lauf zu Lauf desselben Builds (High, Haupt-Calls: vorher 171 und 177, nachher 168 und 174); die Posen 1 bis 7 sind in beiden Builds gleich. Die Ursache der Schwankung ist nicht untersucht.
+- Die 6 Dreiecke Unterschied in `core` sind nicht geklärt.
+- Draw Calls je Auto und die Zahl der Zufallszüge beim Bauen, Umlackieren und Tunen sind headless mit `39d1d4d` verglichen und identisch. Die Farbpuffer aller 486 Stadt-Meshes sind unverändert.
+- Geometriespeicher nachher: Autos 3 843 240 Bytes (+19 %, durch Index und `color`), Straßenobjekte und Stadt unverändert.
+
+### 8b-1, Pilotmodelle im Spiel
+
+Gemessen am 2026-12-22, Produktions-Build mit Comet, Limousine (auch Taxi und Patrol Cruiser) und Interceptor aus Blender, `vite preview` auf eigenem Port, `localStorage` leer, 1280×720, dieselben URL-Parameter. Jeder Lauf meldete für beide Dateien `geladen`. Verglichen mit der Spalte „nachher" bzw. „vorher" oben.
+
+| Szene / Tier | Haupt-Calls Ø / max | Schatten max | Dreiecke max (Teil 1 → Modelle) | Schatten-Dreiecke max (Teil 1 → Modelle) |
+|---|---|---|---|---|
+| menu high | 156,75 / 165 | 29 | 45 048 → 49 742 | 3 056 → 4 494 |
+| menu low | 142,75 / 151 | 8 | 42 348 → 45 072 | 368 → 1 342 |
+| menu mobile | 125,75 / 134 | 0 | 33 502 → 35 252 | 0 |
+| core high | 176,125 / 204 | 55 | 66 734 → 71 740 | 13 472 → 14 748 |
+| core low | 151,125 / 176 | 10 | 53 070 → 56 302 | 740 → 1 714 |
+| core mobile | 122,375 / 147 | 0 | 42 294 → 43 060 | 0 |
+| docks high | 133,625 / 162 | 33 | 44 442 → 55 476 | 8 148 → 10 020 |
+| docks low | 111 / 133 | 11 | 37 716 → 42 604 | 1 476 → 2 450 |
+| docks mobile | 87,125 / 106 | 0 | 26 930 → 27 864 | 0 |
+| oldtown high | 145 / 177 | 46 | 53 898 → 62 234 | 9 284 → 11 198 |
+| oldtown low | 125,25 / 154 | 10 | 48 572 → 52 802 | 2 292 → 3 266 |
+| oldtown mobile | 100,5 / 117 | 0 | 38 282 → 40 032 | 0 |
+
+- Draw Calls und Schatten-Draws steigen nirgends. `core` high liegt in Pose 5 um 1 Call tiefer als derselbe Build mit `?models=0` (204 statt 205); die Draws je Auto sind gleich, die Ursache ist nicht untersucht. `oldtown` mobile schwankt wie oben in der achten Pose.
+- Dreiecke und Schatten-Dreiecke bleiben weit unter den Grenzen aus Abschnitt 5 des 8b-Plans.
+- Geometriespeicher der Autos (fester Katalog, headless): 3 878 664 Bytes (Quader 3 843 240), also +20 % gegenüber Phase 8. Straßenobjekte und Stadt unverändert.
+- Dreiecke je Auto im Spiel mit Rädern und Quader-Anbauteilen: Spielerauto höchstens rund 3 300, NPC nah 1 840 bis 1 990, NPC fern 400 bis 500.
+
+- Nachtrag: Nach der Prüfung wurden Comet (Neonlinien auf der Schulterkante, Diffusor), Interceptor (Diffusor), alle Fernmodelle (höhere Stoßfänger, bei der Limousine Spiegel) und der Neonring (ohne Schattierung) geändert; Rennfahrer auf Spielerformen bauen aus Quadern. Die Bench-Werte oben stammen von davor und sind nicht neu gemessen. Geometriespeicher der Autos danach: 3 886 728 Bytes (headless).

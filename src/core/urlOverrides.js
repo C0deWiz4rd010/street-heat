@@ -1,6 +1,6 @@
 import { DEFAULT_SEED } from "./rng.js";
 
-export const BENCH_SCENES = ["menu", "core", "docks"];
+export const BENCH_SCENES = ["menu", "core", "docks", "oldtown"];
 export const BENCH_MODES = ["poses", "flight"];
 export const SCENARIO_NAMES = ["boxin"];
 // The quality tiers of render/quality.js (Phase 3); "auto" is a settings choice, not a measurable tier.
@@ -8,8 +8,9 @@ const BENCH_TIERS = ["high", "low", "mobile"];
 
 /**
  * Developer URL switches. Nothing here is saved:
- * ?seed=<n>  seeded Math.random      ?bench=<menu|core|docks>&mode=<poses|flight>
+ * ?seed=<n>  seeded Math.random      ?bench=<menu|core|docks|oldtown>&mode=<poses|flight>
  * ?tier=<high|low|mobile>    ?dynres=0      ?audiotest (master volume 0, audio keeps running)
+ * ?models=0  no Blender models, the game's own box shapes (to compare)
  * ?scenario=boxin  a prepared scene (core/scenario.js), seeded like a bench, never saved
  * ?simdt=<hz|mix>  DEV only: every frame advances a fixed 1/hz s (10..1000), or alternates 1/144 and 1/60
  *                  ("mix"), instead of the clock delta, to see the step histogram of another refresh rate
@@ -36,6 +37,7 @@ export function readUrlOverrides(search = "") {
         tierRequested: tierRaw,
         dynres: params.get("dynres") === "0" ? false : null,
         audiotest: params.has("audiotest"),
+        models: params.get("models") !== "0",
         simdt,
     };
 }

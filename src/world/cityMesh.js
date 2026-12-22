@@ -385,6 +385,8 @@ function mergePieces(pieces, vertexSurface) {
         const t = geometry.attributes.uv;
         // A piece may carry its own vertex colours (batched windows and neon): they replace the piece colour.
         const c = geometry.attributes.color;
+        // Baked shading of the models: it darkens the colour (the piece's or the own one) instead of replacing it.
+        const ao = geometry.attributes.ao;
         for (let i = 0; i < p.count; i += 1) {
             const o = v + i;
             position[o * 3] = p.getX(i);
@@ -409,6 +411,12 @@ function mergePieces(pieces, vertexSurface) {
                 color[o * 3] = piece.color.r;
                 color[o * 3 + 1] = piece.color.g;
                 color[o * 3 + 2] = piece.color.b;
+            }
+            if (ao) {
+                const shade = ao.getX(i);
+                color[o * 3] *= shade;
+                color[o * 3 + 1] *= shade;
+                color[o * 3 + 2] *= shade;
             }
             if (vertexSurface) {
                 emissive[o * 3] = piece.emissive.r;
