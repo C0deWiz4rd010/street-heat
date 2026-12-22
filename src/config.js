@@ -23,9 +23,21 @@ export const CONFIG = {
     },
     police: {
         maxCount: 16,
+        // Cars that stay on the streets at heat 0 and cruise their lanes (POL-8).
+        patrolUnits: 2,
+        // Cops appear this far from the player (m), never on screen, at most one per spawnInterval seconds.
         spawnDistance: 34,
-        // Reinforcements that are not spawned "near" arrive from this far off (was 45 % of the old 128 m map).
         farSpawnDistance: 70,
+        spawnInterval: 0.7,
+        // Wait before the next try when no spawn spot is valid (s).
+        spawnRetry: 0.2,
+        // Retired cops drive off and vanish after this long off screen (s).
+        despawnAfter: 1.5,
+        // A broken fence blinds the cops around it for this long (s).
+        blindSeconds: 1.6,
+        // Pressure waves during the heat decay: extra units on top of the heat tier, for bonusSeconds.
+        maxBonusUnits: 2,
+        bonusSeconds: 12,
         searchDistance: 38,
         collisionRadius: 2.35,
         decayDelay: 7,

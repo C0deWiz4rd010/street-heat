@@ -1,3 +1,4 @@
+import { createHelicopterState } from "./ai/helicopter.js";
 import { CAR_MODELS, CONTRACTS, DISTRICTS, UPGRADES, WEATHER_MODES } from "./config.js";
 import { SAVE_VERSION, emptyUpgrades, loadProfile } from "./save.js";
 import { SETTINGS_VERSION } from "./settings.js";
@@ -143,6 +144,11 @@ export function createInitialState() {
             decay: 0,
             tier: "CLEAR",
             emp: 0,
+            // Pressure wave units on top of the heat tier, and how long they stay (s).
+            bonusUnits: 0,
+            bonusTimer: 0,
+            // Where a cop last saw the player, shared by all cops; t is the police clock, -1 = never.
+            lastSeen: { x: 0, z: 0, vx: 0, vz: 0, t: -1 },
         },
         mission: {
             failed: false,
@@ -218,14 +224,7 @@ export function createInitialState() {
             unlocked: [],
             breakdown: { drift: 0, nearMiss: 0, pickups: 0, props: 0, missions: 0, events: 0, escape: 0, other: 0 },
         },
-        helicopter: {
-            active: false,
-            x: 0,
-            z: 0,
-            angle: 0,
-            pressure: 0,
-            cooldown: 0,
-        },
+        helicopter: createHelicopterState(),
         district: DISTRICTS[0],
         weather: {
             mode: "clear",
@@ -268,6 +267,7 @@ export function createInitialState() {
         roadblockCooldown: 0,
         lastTurnInput: 0,
         nearMiss: { count: 0, timer: 0, streak: 0, streakTimer: 0 },
+        // Nearest audible cop (pickSirenTargets: no unrevealed, leaving or patrolling ones), for siren and Doppler.
         nearestPoliceDistance: Infinity,
         // Radial closing speed of the nearest cop (m/s, + = closer) and its id, both from the fixed step (AUD-3).
         nearestPoliceClosing: 0,
@@ -296,7 +296,6 @@ export function createInitialState() {
             label: "",
         },
         // Phase 5.3: police role assignments keyed by agent id
-        policeAssignments: {},
         policeAssignmentTimer: 0,
     };
     return defineCarAccessors(applyProfile(state, profile));

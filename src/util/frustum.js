@@ -42,3 +42,25 @@ export function sphereInFrustum(planes, x, y, z, radius) {
     }
     return true;
 }
+
+/**
+ * The camera's planes, computed on first use after invalidate() and shared by everyone who asks in one step
+ * (traffic recycling, police spawn and retirement). sees(): whether a body at road height touches the view.
+ */
+export function createViewFrustum(camera) {
+    const planes = new Float64Array(24);
+    let fresh = false;
+    return {
+        invalidate() {
+            fresh = false;
+        },
+        sees(x, z, radius) {
+            if (!fresh) {
+                camera.updateMatrixWorld();
+                frustumPlanes(camera.projectionMatrix.elements, camera.matrixWorldInverse.elements, planes);
+                fresh = true;
+            }
+            return sphereInFrustum(planes, x, 1, z, radius + 1);
+        },
+    };
+}

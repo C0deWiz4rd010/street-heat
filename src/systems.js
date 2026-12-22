@@ -15,6 +15,8 @@ import { createTagSystem } from "./systems/tags.js";
 import { createWeatherSystem } from "./systems/weather.js";
 import { advanceNight, resetNight } from "./systems/night.js";
 import { buildRoadGraph } from "./ai/police.js";
+import { HELI_LIGHT_RADIUS, activateHelicopter, blindHelicopter, resetHelicopter, stepHelicopter } from "./ai/helicopter.js";
+import { pickSirenTargets } from "./ai/policeRoles.js";
 import { clearProfile, createDefaultProfile, saveProfile } from "./save.js";
 import { hideGameOver, renderHud } from "./ui.js";
 import { domCounter } from "./ui/dom.js";
@@ -28,11 +30,12 @@ import {
 import { createSplats } from "./render/splats.js";
 import { createPickupMeshes } from "./systems/pickupMeshes.js";
 import { LAMP_POOL } from "./world/props.js";
-import { markSmallCaster, npcLodLevel } from "./render/quality.js";
+import { NPC_LOD_HYSTERESIS, markSmallCaster, npcLodLevel } from "./render/quality.js";
 import { buildingsNear, obstaclesNear } from "./world/collision.js";
-import { coverAt, insideBuilding, snapStreet, snapToRoad } from "./world/spatial.js";
+import { coverAt, insideBuilding, nearestStreet, snapToRoad } from "./world/spatial.js";
+import { createViewFrustum } from "./util/frustum.js";
 import { districtBounds, districtIdAt } from "./world/cityGen.js";
-import { harborWaterAt } from "./world/heights.js";
+import { harborWaterAt, roadSurfaceAt } from "./world/heights.js";
 import { nudgePlayer, obbsNear } from "./world/collision.js";
 import { profiler } from "./core/profiler.js";
 import { currentSeed, skipRandom, withPrivateRandom } from "./core/rng.js";
@@ -52,8 +55,40 @@ const PICKUP_MESH_SEED = 0x91c4;
 const BLOB_SHADOW_RADIUS = 48;
 // Escape cover: within this squared distance (7.2 m) of a crane or a dock container stack.
 const CRANE_COVER_RADIUS_SQ = 7.2 * 7.2;
-// A roadblock snapped onto a crossing keeps at least this distance (m) to the player.
-const ROADBLOCK_MIN_DISTANCE = 20;
+// A roadblock at least this far (m) may stand in view.
+const ROADBLOCK_MIN_DISTANCE = 55;
+// Roadblocks (HAZ-1): searched from here on along the travel direction, off screen if possible.
+const ROADBLOCK_OFFSCREEN_DISTANCE = 30;
+const ROADBLOCK_SEARCH_MAX = 140;
+const ROADBLOCK_SEARCH_STEP = 6;
+const ROADBLOCK_VIEW_RADIUS = 4;
+// Off the road's middle by this much, so one side stays passable.
+const ROADBLOCK_SIDE_OFFSET = 1.6;
+// Hit box of a barrier: half depth (along the road) and half span (across), both widened by the car.
+const ROADBLOCK_HALF_DEPTH = 1;
+const ROADBLOCK_HALF_SPAN = 4.7;
+const ROADBLOCK_BUILD_SECONDS = 0.6;
+const ROADBLOCK_MIN_SCALE = 0.05;
+// Spike strips (HAZ-1).
+const SPIKE_WARN = 2.4;
+const SPIKE_WARN_OPACITY = 0.42;
+const SPIKE_MIN_AHEAD = 30;
+const SPIKE_MAX_AHEAD = 70;
+const SPIKE_NODE_REACH = 12;
+const SPIKE_LINE_WIDTH = 7;
+const SPIKE_ARM_DISTANCE = 8;
+const HELI_HEIGHT = 17;
+const HELI_MESH_SEED = 0x4e11;
+// The helicopter's former built-in cone (geometry, material, mesh: three uuids) drew this many random numbers.
+const HELI_LEGACY_DRAWS = 12;
+const HELI_DISC_HEIGHT = 0.3;
+// A ground sighting this far (m) from the helicopter's own moves a lost helicopter's search there.
+const HELI_RELOCATE_DISTANCE = 8;
+// Roadblock meshes kept for reuse (PERF-R13); more than this many at once get their own and leave the scene.
+const ROADBLOCK_POOL = 4;
+const ROADBLOCK_PREWARM_SEED = 0x7c0c;
+// Cars the NPC detail ranking can hold (traffic and police); the slot after them carries the threshold.
+const FULL_REACH = 64;
 // Lamp pools are drawn for lamps within LAMP_POOL.radius of the drawn player (squared once, not per frame).
 const LAMP_POOL_RADIUS_SQ = LAMP_POOL.radius * LAMP_POOL.radius;
 // NPC skid marks: a cop turning harder than this lateral acceleration (m/s^2) above SKID_MIN_SPEED leaves marks,
@@ -93,6 +128,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     // Ground decals: police glow (all tiers), blob shadows and the headlight pool (tiers without shadows/spot).
     const splats = createSplats(scene);
     const helicopter = createHelicopterMesh();
+    // On a private random stream (object uuids draw from Math.random), so seeded runs stay the measured ones.
+    const heliLight = withPrivateRandom(HELI_MESH_SEED, createHeliLight);
     // What the HUD draws on the minimap (stable array references, built once).
     const hudView = { world, traffic, police, roadblocks, eventPickups, hazards, helicopter };
     const pickupGeo = new THREE.OctahedronGeometry(0.55, 0);
@@ -113,9 +150,12 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     const occlusionOptions = { active: false, instant: false };
     const weatherFx = createWeatherSystem({ state, scene, renderer, lights, post, audio, world, effects });
     const debugClock = { frames: 0, timer: 0 };
+    const freeRoadblocks = [];
+    let roadblockParts = null;
     let scannerCharge = 0;
     let activeScannerZoneId = null;
     let profileDirty = false;
+    let savingDisabled = false;
     let lastProfileFlush = 0;
     window.addEventListener("pagehide", () => flushProfile());
     document.addEventListener("visibilitychange", () => setHidden(document.hidden));
@@ -123,7 +163,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     playerCar.position.set(0, 0.38, 0);
     scene.add(playerCar);
     scene.add(helicopter);
+    scene.add(heliLight);
     helicopter.visible = false;
+    heliLight.visible = false;
     // Fixed 60 Hz steps with render interpolation (src/core/loop.js). state.renderPose is the player's drawn
     // pose, shared by the camera, the audio listener and the shadow follow.
     const loop = createFixedLoop({ step: stepPhysics, savePrev: savePrevPoses });
@@ -165,7 +207,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         state.nearestPoliceId = null;
         state.provoke = { cooldown: 0, active: 0, fxTimer: 0 };
         state.cleanEscape = { elapsed: 0, active: false, crashes: 0 };
-        state.policeAssignments = {};
         state.policeAssignmentTimer = 0;
         state.miniPursuitTimer = 0;
         state.wallSlide = 0;
@@ -206,10 +247,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
         state.contract.completed = false;
         raceSystem.end(true);
-        state.helicopter.active = false;
-        state.helicopter.pressure = 0;
-        state.helicopter.cooldown = 0;
+        resetHelicopter(state.helicopter);
         helicopter.visible = false;
+        heliLight.visible = false;
         state.garageCooldown = 0;
         state.safehouseCooldown = 0;
         state.safehouseBribeCooldown = 0;
@@ -245,7 +285,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         occlusion.reset();
 
         pickups.length = 0;
-        clearEntities(police);
+        policeSystem.reset();
         clearEntities(traffic);
         clearEntities(roadblocks);
         clearEntities(hazards);
@@ -622,7 +662,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     function updateScannerZones(dt) {
         if (!world.scannerZones?.length) return;
         let insideZone = null;
-        for (const zone of world.scannerZones) {
+        for (let i = 0; i < world.scannerZones.length; i += 1) {
+            const zone = world.scannerZones[i];
             zone.pulse += dt * 2;
             if (zone.ring?.material) zone.ring.material.opacity = 0.3 + Math.sin(zone.pulse) * 0.08;
             const d2 = distanceSq(state.player.x, state.player.z, zone.x, zone.z);
@@ -666,8 +707,13 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             block.life -= dt;
             block.cooldown = Math.max(0, block.cooldown - dt);
             block.mesh.position.y = 0.12 + Math.sin(block.life * 5) * 0.015;
+            // Builds up instead of popping in (HAZ-1).
+            if (block.age < ROADBLOCK_BUILD_SECONDS) {
+                block.age += dt;
+                block.mesh.scale.y = Math.max(ROADBLOCK_MIN_SCALE, Math.min(1, block.age / ROADBLOCK_BUILD_SECONDS));
+            }
 
-            if (distanceSq(state.player.x, state.player.z, block.x, block.z) < (block.radius + (state.player.radius ?? CONFIG.player.radius)) ** 2 && block.cooldown <= 0) {
+            if (block.cooldown <= 0 && touchesRoadblock(block)) {
                 block.cooldown = 1.4;
                 playerSystem.damage(6 + Math.abs(state.player.speed) * 0.38, "hazard");
                 applySpeedFactor(state.player, 0.32);
@@ -690,9 +736,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             roadblocks.length < CONFIG.police.roadblockMax &&
             state.roadblockCooldown <= 0
         ) {
-            if (state.wanted.level >= 4 && Math.random() < 0.45) spawnSpikeStrip();
-            else spawnRoadblock({ tactical: true });
-            state.roadblockCooldown = Math.max(3.5, CONFIG.police.roadblockCooldown - state.wanted.level * 0.55);
+            const placed = state.wanted.level >= 4 && Math.random() < 0.45 ? spawnSpikeStrip() : spawnRoadblock({ tactical: true });
+            // Without a fair spot it tries again shortly.
+            state.roadblockCooldown = placed ? Math.max(3.5, CONFIG.police.roadblockCooldown - state.wanted.level * 0.55) : 1;
         }
     }
 
@@ -704,9 +750,16 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         for (let index = hazards.length - 1; index >= 0; index -= 1) {
             const hazard = hazards[index];
             if (hazard.warn > 0) {
-                // Announced on the minimap first; the strip becomes real once the warning ends.
+                // Announced first (minimap; spike strips also half transparent); real once the warning ends.
                 hazard.warn -= dt;
-                if (hazard.warn <= 0) hazard.mesh.visible = true;
+                if (hazard.kind === "spike") {
+                    hazard.mesh.material.opacity = SPIKE_WARN_OPACITY + Math.sin(hazard.warn * 12) * 0.12;
+                    // Armed only while the player is still far enough in front of it: never under the car.
+                    if (hazard.warn <= 0 && (hazard.x - state.player.x) * hazard.dirX + (hazard.z - state.player.z) * hazard.dirZ < SPIKE_ARM_DISTANCE) {
+                        removeMesh(hazard.mesh);
+                        hazards.splice(index, 1);
+                    }
+                } else if (hazard.warn <= 0) hazard.mesh.visible = true;
                 continue;
             }
             hazard.life -= dt;
@@ -789,40 +842,53 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         player.speedMag = Math.sqrt(player.vx * player.vx + player.vz * player.vz);
     }
 
+    /** HELI-1: the light circle detects, the ground units hear of it, a long enough sweep over the car hurts. */
     function updateHelicopter(dt) {
+        const heli = state.helicopter;
         const shouldBeActive = state.wanted.level >= 5 && state.running;
-        state.helicopter.active = shouldBeActive;
         helicopter.visible = shouldBeActive;
+        heliLight.visible = shouldBeActive;
         if (!shouldBeActive) {
-            state.helicopter.pressure = Math.max(0, state.helicopter.pressure - dt * 0.8);
+            if (heli.active) resetHelicopter(heli);
             return;
         }
-
-        state.helicopter.angle += dt * 0.85;
-        state.helicopter.x += (state.player.x + Math.cos(state.helicopter.angle) * 13 - state.helicopter.x) * dt * 1.2;
-        state.helicopter.z += (state.player.z + Math.sin(state.helicopter.angle) * 13 - state.helicopter.z) * dt * 1.2;
-        helicopter.position.set(state.helicopter.x, 17, state.helicopter.z);
-        helicopter.rotation.y = state.helicopter.angle + Math.PI * 0.5;
+        const player = state.player;
+        if (!heli.active) activateHelicopter(heli, player);
+        if (heli.mode === "lost") hearGroundUnits(heli);
+        stepHelicopter(heli, dt, player, isInEscapeCover(player.x, player.z));
+        helicopter.position.set(heli.x, HELI_HEIGHT, heli.z);
+        helicopter.rotation.y = heli.heading;
         helicopter.userData.rotor.rotation.y += dt * 18;
+        heliLight.userData.aim(heli);
+        if (heli.detected) policeSystem.report(player);
 
-        const inCone = distanceSq(state.player.x, state.player.z, state.helicopter.x, state.helicopter.z) < 15 * 15;
-        const heliCoverFactor = getHeliCoverFactor();
         // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
         const searchlightPressure = state.time.phase === "night" ? 0.4 : 0.28;
-        state.helicopter.pressure = clamp(
-            state.helicopter.pressure + (inCone ? dt * searchlightPressure * heliCoverFactor : -dt * (heliCoverFactor < 0.8 ? 0.26 : 0.18)),
-            0,
-            1
-        );
-        state.helicopter.cooldown = Math.max(0, state.helicopter.cooldown - dt);
-        if (state.helicopter.pressure >= 1 && state.helicopter.cooldown <= 0) {
-            state.helicopter.cooldown = 3.4;
-            state.helicopter.pressure = 0.38;
+        heli.pressure = clamp(heli.pressure + (heli.detected ? dt * searchlightPressure * getHeliCoverFactor() : -dt * 0.22), 0, 1);
+        heli.cooldown = Math.max(0, heli.cooldown - dt);
+        if (heli.pressure >= 1 && heli.cooldown <= 0) {
+            heli.cooldown = 3.4;
+            heli.pressure = 0.38;
             playerSystem.damage(9, "air");
-            updateWanted(5);
             state.cameraShake = Math.max(state.cameraShake, 0.25);
-            spawnParticle(state.player.x, state.player.z, "#f7fbff", 18);
+            spawnParticle(player.x, player.z, "#f7fbff", 18);
             setStatus("Helikopter-Suchlicht: Deckung suchen oder EMP sammeln.", 1.8);
+        }
+    }
+
+    /** A lost helicopter flies to where the ground units see the player now (HELI-1). */
+    function hearGroundUnits(heli) {
+        const seen = state.wanted.lastSeen;
+        const movedX = seen.x - heli.seenX;
+        const movedZ = seen.z - heli.seenZ;
+        if (movedX * movedX + movedZ * movedZ < HELI_RELOCATE_DISTANCE * HELI_RELOCATE_DISTANCE) return;
+        for (let i = 0; i < police.length; i += 1) {
+            if (police[i].state !== "chase" || police[i].leaving) continue;
+            heli.seenX = seen.x;
+            heli.seenZ = seen.z;
+            // The search circle starts over at the new sighting.
+            heli.lostTime = 0;
+            return;
         }
     }
 
@@ -922,8 +988,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         isInsideShortcutZone, getNitroMax, getMaxHealth, getDistrictAt,
         spawnParticle, addScore, spawnPopup, destroyObstacle, crashFx, setStatus, persistProfile, flushProfile, updateWanted,
     });
+    // One set of view planes per step for traffic recycling and police spawns.
+    const view = createViewFrustum(camera);
     const trafficSystem = createTrafficSystem({
-        traffic, police, state, world, camera, scene, sharedMaterials, isSpotBlocked: isTrafficSpotBlocked,
+        traffic, police, state, world, camera, view, scene, sharedMaterials, isSpotBlocked: isTrafficSpotBlocked,
+        roadblocks,
         triggerNearMiss: playerSystem.nearMiss, damagePlayer: playerSystem.damage, crashFx, spawnParticle, registerTrafficCrash,
     });
     // Events and the boss mission place their convoys on the same districts' streets.
@@ -935,9 +1004,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         getNitroMax, getPoi, anchors: world.anchors, createPickupAt, createRoadblockMesh, spawnParticle, removeMesh,
     });
     const policeSystem = createPoliceSystem({
-        police, traffic, state, world, scene, sharedMaterials, roadGraph,
+        police, traffic, state, world, scene, sharedMaterials, roadGraph, getDistrictAt,
         distanceTo, getHeatTier, refreshProgress, completeMission: missionSystem.complete, addScore, addCash, spawnRoadblock,
-        spawnPopup, damagePlayer: playerSystem.damage, crashFx, spawnParticle, setStatus, removeMesh, isInEscapeCover, updateWanted,
+        spawnPopup, damagePlayer: playerSystem.damage, crashFx, spawnParticle, setStatus, isInEscapeCover, updateWanted,
+        view, isSpotBlocked: isTrafficSpotBlocked,
         isScannerActive: () => Boolean(activeScannerZoneId),
     });
 
@@ -1315,21 +1385,26 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         return entries[0]?.[0] ?? "cash";
     }
 
+    /** Returns whether a block was set; there is none when no spot is fair right now (HAZ-1). */
     function spawnRoadblock(options = {}) {
+        // A van's barrier counts against the same limit as dispatch blocks.
+        if (options.sourceAgent && roadblocks.length >= CONFIG.police.roadblockMax) return false;
         const target = getRoadblockPlacementTarget(options);
+        if (!target) return false;
         const axis = target.axis;
-        let x = target.x;
-        let z = target.z;
-        x = clamp(x, -CONFIG.map.size / 2, CONFIG.map.size / 2);
-        z = clamp(z, -CONFIG.map.size / 2, CONFIG.map.size / 2);
+        const x = clamp(target.x, -CONFIG.map.size / 2, CONFIG.map.size / 2);
+        const z = clamp(target.z, -CONFIG.map.size / 2, CONFIG.map.size / 2);
 
         const mesh = createRoadblockMesh(axis);
         mesh.position.set(x, 0.12, z);
+        mesh.scale.y = ROADBLOCK_MIN_SCALE;
         scene.add(mesh);
         roadblocks.push({
             mesh,
             x,
             z,
+            axis,
+            age: 0,
             radius: 3.9,
             life: 16 + state.wanted.level * 2,
             cooldown: 0,
@@ -1337,18 +1412,55 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         });
         audio?.warning("roadblock");
         setStatus(options.sourceAgent?.unitType === "van" ? "Police Van: Sperre auf deiner Linie." : "Dispatch: Roadblock voraus.", 1.7);
+        return true;
     }
 
+    /** Travel direction of the player: the velocity, or the heading while (nearly) standing. */
+    function travelDirection() {
+        const player = state.player;
+        const speed = Math.hypot(player.vx, player.vz);
+        if (speed > 3) return { x: player.vx / speed, z: player.vz / speed, speed };
+        return { x: Math.sin(player.rotation), z: Math.cos(player.rotation), speed };
+    }
+
+    /** A road graph node ahead on the travel line between min and max, the one closest to `wanted` (m). */
+    function nodeAhead(dir, wanted, min, max) {
+        const player = state.player;
+        let best = null;
+        let bestError = Infinity;
+        for (const node of roadGraph.nodes) {
+            const dx = node.x - player.x;
+            const dz = node.z - player.z;
+            const along = dx * dir.x + dz * dir.z;
+            if (along < min || along > max || Math.abs(dz * dir.x - dx * dir.z) > SPIKE_LINE_WIDTH) continue;
+            if (Math.abs(along - wanted) < bestError) {
+                bestError = Math.abs(along - wanted);
+                best = node;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * HAZ-1: the strip lies far enough ahead that it is still in front when the warning ends, visible half
+     * transparent while it warns.
+     */
     function spawnSpikeStrip() {
-        const forwardX = Math.sin(state.player.rotation);
-        const forwardZ = Math.cos(state.player.rotation);
-        const dist = 24 + Math.random() * 18;
-        let x = state.player.x + forwardX * dist;
-        let z = state.player.z + forwardZ * dist;
-        if (Math.abs(forwardX) > Math.abs(forwardZ)) z = snapStreet(z);
-        else x = snapStreet(x);
-        x = clamp(x, -CONFIG.map.size / 2, CONFIG.map.size / 2);
-        z = clamp(z, -CONFIG.map.size / 2, CONFIG.map.size / 2);
+        const dir = travelDirection();
+        const player = state.player;
+        const dist = clamp(dir.speed * (SPIKE_WARN + 1.2), SPIKE_MIN_AHEAD, SPIKE_MAX_AHEAD);
+        const alongX = Math.abs(dir.x) > Math.abs(dir.z);
+        const node = nodeAhead(dir, dist, Math.max(SPIKE_MIN_AHEAD, dist - SPIKE_NODE_REACH), Math.min(SPIKE_MAX_AHEAD, dist + SPIKE_NODE_REACH));
+        let x = node ? node.x : player.x + dir.x * dist;
+        let z = node ? node.z : player.z + dir.z * dist;
+        // Without a junction in reach: on the road the player is driving on.
+        if (!node) {
+            if (alongX) z = nearestStreet(player.z);
+            else x = nearestStreet(player.x);
+        }
+        const half = CONFIG.map.size / 2;
+        const along = (x - player.x) * dir.x + (z - player.z) * dir.z;
+        if (Math.abs(x) > half || Math.abs(z) > half || along < SPIKE_MIN_AHEAD - 6 || !roadSurfaceAt(x, z)) return false;
 
         const mesh = new THREE.Mesh(hazardGeo, createMaterial("#f7fbff", {
             roughness: 0.18,
@@ -1356,37 +1468,68 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             emissive: "#63c8ff",
             emissiveIntensity: 0.28,
             transparent: true,
-            opacity: 0.82,
+            opacity: SPIKE_WARN_OPACITY,
         }));
         mesh.position.set(x, 0.16, z);
-        mesh.rotation.y = Math.abs(forwardX) > Math.abs(forwardZ) ? Math.PI / 2 : 0;
+        mesh.rotation.y = alongX ? Math.PI / 2 : 0;
         scene.add(mesh);
-        mesh.visible = false;
-        hazards.push({ mesh, x, z, radius: 3.2, life: 12, maxLife: 12, warn: 2.4, kind: "spike" });
+        hazards.push({ mesh, x, z, radius: 3.2, life: 12, maxLife: 12, warn: SPIKE_WARN, kind: "spike", dirX: dir.x, dirZ: dir.z });
         audio?.warning("spike");
-        setStatus("Warnung: Spike-Strip voraus! Siehe Minimap.", 2.2);
+        setStatus("Warnung: Spike-Strip voraus!", 2.2);
+        return true;
     }
 
+    /** A roadblock mesh turned for the road axis: pooled, else new (geometry and materials are shared). */
     function createRoadblockMesh(axis) {
-        const group = new THREE.Group();
-        const barrierMat = createMaterial("#f47d3f", { roughness: 0.42, metalness: 0.18, emissive: "#8a2f13", emissiveIntensity: 0.1 });
-        const stripeMat = createMaterial("#f7fbff", { roughness: 0.28, metalness: 0.16 });
-        const coneMat = createMaterial("#ff9c45", { roughness: 0.48, metalness: 0.08, emissive: "#ff7c2f", emissiveIntensity: 0.18 });
+        const group = freeRoadblocks.pop() ?? buildRoadblockMesh();
+        group.visible = true;
+        // A pooled mesh may have been released while still building up.
+        group.scale.y = 1;
+        group.rotation.y = axis === "x" ? Math.PI / 2 : 0;
+        return group;
+    }
 
-        const main = new THREE.Mesh(new THREE.BoxGeometry(6.2, 0.54, 0.48), barrierMat);
+    /** Hides a roadblock mesh and keeps it (in the scene, so tier changes reach it) for the next one. */
+    function releaseRoadblockMesh(mesh) {
+        if (freeRoadblocks.includes(mesh)) return;
+        mesh.visible = false;
+        if (freeRoadblocks.length < ROADBLOCK_POOL) freeRoadblocks.push(mesh);
+        else scene.remove(mesh);
+    }
+
+    function createRoadblockParts() {
+        const parts = {
+            barrierMat: createMaterial("#f47d3f", { roughness: 0.42, metalness: 0.18, emissive: "#8a2f13", emissiveIntensity: 0.1 }),
+            stripeMat: createMaterial("#f7fbff", { roughness: 0.28, metalness: 0.16 }),
+            coneMat: createMaterial("#ff9c45", { roughness: 0.48, metalness: 0.08, emissive: "#ff7c2f", emissiveIntensity: 0.18 }),
+            main: new THREE.BoxGeometry(6.2, 0.54, 0.48),
+            stripe: new THREE.BoxGeometry(0.74, 0.6, 0.5),
+            cone: new THREE.ConeGeometry(0.36, 0.9, 12),
+        };
+        markShared(...Object.values(parts));
+        return parts;
+    }
+
+    function buildRoadblockMesh() {
+        roadblockParts ??= createRoadblockParts();
+        const { barrierMat, stripeMat, coneMat } = roadblockParts;
+        const group = new THREE.Group();
+        group.userData.roadblock = true;
+
+        const main = new THREE.Mesh(roadblockParts.main, barrierMat);
         main.position.y = 0.34;
         tierCaster(main);
         group.add(main);
 
         for (const offset of [-2.2, 0, 2.2]) {
-            const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.6, 0.5), stripeMat);
+            const stripe = new THREE.Mesh(roadblockParts.stripe, stripeMat);
             stripe.position.set(offset, 0.38, 0.02);
             tierCaster(stripe);
             group.add(stripe);
         }
 
         for (const offset of [-3.6, 3.6]) {
-            const cone = new THREE.Mesh(new THREE.ConeGeometry(0.36, 0.9, 12), coneMat);
+            const cone = new THREE.Mesh(roadblockParts.cone, coneMat);
             cone.position.set(offset, 0.46, 0.95);
             tierCaster(cone);
             group.add(cone);
@@ -1394,8 +1537,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             coneBack.position.z = -0.95;
             group.add(coneBack);
         }
-
-        group.rotation.y = axis === "x" ? Math.PI / 2 : 0;
         return group;
     }
 
@@ -1403,7 +1544,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         const group = new THREE.Group();
         const bodyMat = createMaterial("#10151c", { roughness: 0.38, metalness: 0.38 });
         const glassMat = createMaterial("#8fd8ff", { roughness: 0.12, metalness: 0.48, emissive: "#285a78", emissiveIntensity: 0.32 });
-        const lightMat = createMaterial("#f7fbff", { emissive: "#f7fbff", emissiveIntensity: 0.65, transparent: true, opacity: 0.55 });
 
         const body = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.7, 4.2), bodyMat);
         body.castShadow = true;
@@ -1419,10 +1559,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         tail.castShadow = true;
         group.add(tail);
 
-        const cone = new THREE.Mesh(new THREE.ConeGeometry(2.2, 6.8, 28, 1, true), lightMat);
-        cone.rotation.x = Math.PI;
-        cone.position.y = -3.7;
-        group.add(cone);
+        skipRandom(HELI_LEGACY_DRAWS);
 
         const rotor = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.08, 0.34), createMaterial("#f7fbff", { roughness: 0.3, metalness: 0.44 }));
         rotor.position.y = 0.62;
@@ -1433,18 +1570,38 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         return group;
     }
 
+    /**
+     * The searchlight as its own object: a beam from the helicopter to a disc on the ground that covers exactly the
+     * detecting circle (ai/helicopter.js). userData.aim(heli) places it.
+     */
+    function createHeliLight() {
+        const group = new THREE.Group();
+        const material = (opacity) => new THREE.MeshBasicMaterial({ color: "#dff1ff", transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide });
+        // Unit cone: apex at +0.5, base of radius 1 at -0.5.
+        const beam = new THREE.Mesh(new THREE.ConeGeometry(1, 1, 28, 1, true), material(0.09));
+        const disc = new THREE.Mesh(new THREE.CircleGeometry(1, 40), material(0.16));
+        disc.rotation.x = -Math.PI / 2;
+        disc.scale.setScalar(HELI_LIGHT_RADIUS);
+        group.add(beam, disc);
+        const up = new THREE.Vector3(0, 1, 0);
+        const axis = new THREE.Vector3();
+        group.userData.disc = disc;
+        group.userData.aim = (heli) => {
+            disc.position.set(heli.lightX, HELI_DISC_HEIGHT, heli.lightZ);
+            axis.set(heli.x - heli.lightX, HELI_HEIGHT - HELI_DISC_HEIGHT, heli.z - heli.lightZ);
+            const length = axis.length();
+            beam.quaternion.setFromUnitVectors(up, axis.divideScalar(length));
+            beam.scale.set(HELI_LIGHT_RADIUS, length, HELI_LIGHT_RADIUS);
+            beam.position.set((heli.x + heli.lightX) / 2, (HELI_HEIGHT + HELI_DISC_HEIGHT) / 2, (heli.z + heli.lightZ) / 2);
+        };
+        return group;
+    }
+
     function triggerEmp(x, z) {
         audio?.emp();
         let disabled = 0;
         // Frozen spawns (bench/steady-state measurements) also freeze removals, like police.update does.
-        for (let index = police.length - 1; index >= 0 && !state.spawnsFrozen; index -= 1) {
-            const agent = police[index];
-            if (distanceSq(x, z, agent.x, agent.z) < 34 * 34) {
-                removeMesh(agent.mesh);
-                police.splice(index, 1);
-                disabled += 1;
-            }
-        }
+        if (!state.spawnsFrozen) disabled = policeSystem.disable(x, z, 34);
         for (let index = hazards.length - 1; index >= 0; index -= 1) {
             const hazard = hazards[index];
             if (distanceSq(x, z, hazard.x, hazard.z) < 34 * 34) {
@@ -1455,6 +1612,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (state.helicopter.active) {
             state.helicopter.pressure = 0;
             state.helicopter.cooldown = 8;
+            blindHelicopter(state.helicopter);
         }
         state.wanted.emp = 5;
         scannerCharge = 0;
@@ -1783,7 +1941,14 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
 
     // Saves are throttled: callers only mark the profile dirty, the actual localStorage
     // write happens at most every PROFILE_FLUSH_MS (plus on tab hide / close).
+    /** Developer scenarios (?scenario) play on the loaded profile but never write it. */
+    function disableSaving() {
+        savingDisabled = true;
+        profileDirty = false;
+    }
+
     function persistProfile() {
+        if (savingDisabled) return;
         state.bestScore = Math.max(state.bestScore, Math.round(state.score));
         profileDirty = true;
         if (performance.now() - lastProfileFlush >= PROFILE_FLUSH_MS) flushProfile();
@@ -1864,7 +2029,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         const model = playerCar.userData.model;
         const on = Boolean(state.player.nitroActive) && state.screen === "playing";
         const flicker = 0.75 + Math.random() * 0.5;
-        for (const flame of flames) {
+        for (let i = 0; i < flames.length; i += 1) {
+            const flame = flames[i];
             flame.visible = on;
             if (!on) continue;
             flame.position.set(flame.userData.side * model.width * 0.3, -0.05, -model.length / 2 - 0.45 * flicker);
@@ -1885,6 +2051,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     const visualOpts = { speed: 0, steer: 0, turn: 0, braking: false, night: 0, tilt: false, accel: null };
     let tunedParts = null;
     let tunedVersion = -1;
+    const glowTargets = [];
+    const nearestRanks = new Float64Array(16);
+    const npcRanks = new Float64Array(FULL_REACH + 1);
 
     /**
      * Per frame: wheel spin, steering, body roll/pitch, brake lights, the beacon flash, NPC LOD by distance
@@ -1928,9 +2097,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (blobs) pushBlobShadow(playerCar);
         if (!q.playerSpot) pushHeadlightPool();
         const lodDist = q.npcLodDist;
+        rankNearestCars(q.maxFullNpc);
         for (let i = 0; i < traffic.length; i += 1) {
             const car = traffic[i];
-            visualizeNpc(car.mesh, dt, car.speed ?? 0, car.speed < (car.naturalSpeed ?? 0) * 0.6, lodDist, blobs);
+            const reach = npcRanks[i] <= npcRanks[FULL_REACH] ? lodDist : 0;
+            visualizeNpc(car.mesh, dt, car.speed ?? 0, car.speed < (car.naturalSpeed ?? 0) * 0.6, reach, blobs);
         }
         const racers = state.race?.racers;
         // A finished rival is parked at the finish: no wheel spin from its last cruise speed.
@@ -1943,12 +2114,37 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (boss) visualizeNpc(boss.mesh, dt, boss.speed ?? 0, false, lodDist, blobs);
         for (let i = 0; i < police.length; i += 1) {
             const agent = police[i];
-            const distance = visualizeNpc(agent.mesh, dt, agent.speed ?? 0, (agent.speed ?? 0) < 1.5, lodDist, blobs);
-            pushPoliceGlow(agent.mesh, distance, seconds);
+            const reach = npcRanks[traffic.length + i] <= npcRanks[FULL_REACH] ? lodDist : 0;
+            visualizeNpc(agent.mesh, dt, agent.speed ?? 0, (agent.speed ?? 0) < 1.5, reach, blobs);
         }
+        pushPoliceGlows(seconds);
         // Last: a full layer drops lamp pools before police glow.
         pushLampPools();
         splats.end();
+    }
+
+    /**
+     * Ranks traffic, then police, by distance to the drawn player into npcRanks (a car already in full detail
+     * counts as a bit nearer, so it does not flicker) and puts the rank of the `count`-th nearest at FULL_REACH:
+     * only cars up to it may be drawn in full. No doubles pass through calls, so nothing is boxed per frame.
+     */
+    function rankNearestCars(count) {
+        const total = Math.min(traffic.length + police.length, FULL_REACH);
+        nearestRanks.fill(Infinity);
+        for (let i = 0; i < total; i += 1) {
+            const mesh = (i < traffic.length ? traffic[i] : police[i - traffic.length]).mesh;
+            const dx = mesh.position.x - renderPose.x;
+            const dz = mesh.position.z - renderPose.z;
+            npcRanks[i] = Math.sqrt(dx * dx + dz * dz) - (mesh.userData.parts?.lod === "full" ? NPC_LOD_HYSTERESIS : 0);
+            if (!(count > 0) || npcRanks[i] >= nearestRanks[count - 1]) continue;
+            let at = count - 1;
+            while (at > 0 && nearestRanks[at - 1] > npcRanks[i]) {
+                nearestRanks[at] = nearestRanks[at - 1];
+                at -= 1;
+            }
+            nearestRanks[at] = npcRanks[i];
+        }
+        npcRanks[FULL_REACH] = count > 0 ? nearestRanks[count - 1] : -Infinity;
     }
 
     /**
@@ -1967,10 +2163,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             pushIdleBlobs(police);
         }
         if (!q.playerSpot) pushHeadlightPool();
-        for (let i = 0; i < police.length; i += 1) {
-            const mesh = police[i].mesh;
-            pushPoliceGlow(mesh, Math.hypot(mesh.position.x - renderPose.x, mesh.position.z - renderPose.z), seconds);
-        }
+        pushPoliceGlows(seconds);
         pushLampPools();
         splats.end();
     }
@@ -2020,6 +2213,17 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         const length = 13;
         const ahead = model.length / 2 + length / 2 - 0.5;
         splats.push("headlight", playerCar.position.x + Math.sin(rotation) * ahead, playerCar.position.z + Math.cos(rotation) * ahead, rotation, 6.5, length, 1);
+    }
+
+    /** The glow of the same cops the siren follows (no unrevealed, leaving or patrolling ones), nearest first. */
+    function pushPoliceGlows(seconds) {
+        const count = pickSirenTargets(police, renderPose, glowTargets);
+        for (let i = 0; i < count; i += 1) {
+            const mesh = glowTargets[i].mesh;
+            const dx = mesh.position.x - renderPose.x;
+            const dz = mesh.position.z - renderPose.z;
+            pushPoliceGlow(mesh, Math.sqrt(dx * dx + dz * dz), seconds);
+        }
     }
 
     /** Red/blue ground glow under every revealed cop near the player, flashing with its beacon phase group. */
@@ -2083,6 +2287,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     }
 
     function removeMesh(mesh) {
+        if (mesh.userData?.roadblock) return releaseRoadblockMesh(mesh);
         scene.remove(mesh);
         disposeObject(mesh);
     }
@@ -2095,51 +2300,83 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     }
 
     /** A point of interest by id: the city anchor (world/anchors.js), with its road access. */
+    // A loop: a find callback would be a new closure on every call, three times per step (PERF-2).
     function getPoi(id) {
-        return world.anchors.pois.find((poi) => poi.id === id);
+        const pois = world.anchors.pois;
+        for (let i = 0; i < pois.length; i += 1) if (pois[i].id === id) return pois[i];
+        return undefined;
     }
 
     function distanceTo(x, z) {
         return Math.sqrt(distanceSq(state.player.x, state.player.z, x, z));
     }
+    // How far ahead of the player a police van's barrier stands (m).
+    const VAN_BLOCK_AHEAD = 30;
+    const VAN_LINE_REACH = 7;
+
     function getRoadblockPlacementTarget(options = {}) {
-        const missionTarget = missionSystem.getNavigationTarget();
         if (options.sourceAgent) {
-            const axis = Math.abs(Math.sin(options.sourceAgent.rotation)) > Math.abs(Math.cos(options.sourceAgent.rotation)) ? "x" : "z";
-            return snapRoadblockTarget(options.sourceAgent.x, options.sourceAgent.z, axis);
+            // A van's barrier goes on the player's line, ahead of him (POL-5); it builds up while the van sets it.
+            const player = state.player;
+            const speed = Math.hypot(player.vx, player.vz);
+            const dirX = speed > 0.5 ? player.vx / speed : Math.sin(player.rotation);
+            const dirZ = speed > 0.5 ? player.vz / speed : Math.cos(player.rotation);
+            const axis = Math.abs(dirX) > Math.abs(dirZ) ? "x" : "z";
+            const spot = blockSpot(player.x + dirX * VAN_BLOCK_AHEAD, player.z + dirZ * VAN_BLOCK_AHEAD, axis);
+            // No road there, or only one far beside his line (off road, driving diagonally): no barrier.
+            if (!spot || Math.abs((spot.x - player.x) * dirZ - (spot.z - player.z) * dirX) > VAN_LINE_REACH) return null;
+            return spot;
         }
+        view.invalidate();
+        const missionTarget = missionSystem.getNavigationTarget();
         if (options.tactical && missionTarget && Math.random() < 0.45) {
             const axis = Math.abs(state.player.x - missionTarget.x) > Math.abs(state.player.z - missionTarget.z) ? "x" : "z";
-            return snapRoadblockTarget(missionTarget.x, missionTarget.z, axis);
+            const spot = blockSpot(missionTarget.x, missionTarget.z, axis);
+            if (spot && isFairBlockSpot(spot, ROADBLOCK_OFFSCREEN_DISTANCE)) return spot;
         }
-        const forwardX = Math.sin(state.player.rotation);
-        const forwardZ = Math.cos(state.player.rotation);
-        const dist = 28 + Math.random() * 22;
-        const rawX = state.player.x + forwardX * dist;
-        const rawZ = state.player.z + forwardZ * dist;
-        const axis = Math.abs(forwardX) > Math.abs(forwardZ) ? "x" : "z";
-        return snapRoadblockTarget(rawX, rawZ, axis);
-    }
-
-    function snapRoadblockTarget(x, z, axis) {
-        let nextX = x;
-        let nextZ = z;
-        if (axis === "x") nextZ = snapStreet(z);
-        else nextX = snapStreet(x);
-        if (Math.random() < 0.45) {
-            // Also onto a crossing, but only if that stays well ahead: the road spacing (75 m) could else put
-            // the block on or behind the player.
-            const crossX = axis === "x" ? snapStreet(nextX) : nextX;
-            const crossZ = axis === "x" ? nextZ : snapStreet(nextZ);
-            const dx = crossX - state.player.x;
-            const dz = crossZ - state.player.z;
-            const ahead = dx * Math.sin(state.player.rotation) + dz * Math.cos(state.player.rotation);
-            if (ahead > 0 && dx * dx + dz * dz >= ROADBLOCK_MIN_DISTANCE ** 2) {
-                nextX = crossX;
-                nextZ = crossZ;
+        const dir = travelDirection();
+        const axis = Math.abs(dir.x) > Math.abs(dir.z) ? "x" : "z";
+        const jitter = Math.random() * ROADBLOCK_SEARCH_STEP;
+        // First choice: off screen; else anywhere far enough away.
+        for (let pass = 0; pass < 2; pass += 1) {
+            for (let d = ROADBLOCK_OFFSCREEN_DISTANCE + jitter; d <= ROADBLOCK_SEARCH_MAX; d += ROADBLOCK_SEARCH_STEP) {
+                const spot = blockSpot(state.player.x + dir.x * d, state.player.z + dir.z * d, axis);
+                if (!spot) continue;
+                if (pass === 0 ? isFairBlockSpot(spot, ROADBLOCK_OFFSCREEN_DISTANCE) && !view.sees(spot.x, spot.z, ROADBLOCK_VIEW_RADIUS)
+                    : isFairBlockSpot(spot, ROADBLOCK_MIN_DISTANCE)) return spot;
             }
         }
-        return { x: nextX, z: nextZ, axis };
+        return null;
+    }
+
+    /**
+     * The block's spot on the road line nearest to (x, z): off the middle to one side, so one side of the road
+     * stays open. Null when there is no road there.
+     */
+    function blockSpot(x, z, axis) {
+        const side = Math.random() < 0.5 ? -ROADBLOCK_SIDE_OFFSET : ROADBLOCK_SIDE_OFFSET;
+        const spotX = axis === "x" ? x : nearestStreet(x) + side;
+        const spotZ = axis === "x" ? nearestStreet(z) + side : z;
+        const half = CONFIG.map.size / 2;
+        if (Math.abs(spotX) > half || Math.abs(spotZ) > half || !roadSurfaceAt(spotX, spotZ)) return null;
+        return { x: spotX, z: spotZ, axis };
+    }
+
+    /** At least `distance` m from the player, and far enough or out of the frustum (HAZ-1). */
+    function isFairBlockSpot(spot, distance) {
+        const d2 = distanceSq(state.player.x, state.player.z, spot.x, spot.z);
+        if (d2 < distance * distance) return false;
+        return d2 >= ROADBLOCK_MIN_DISTANCE * ROADBLOCK_MIN_DISTANCE || !view.sees(spot.x, spot.z, ROADBLOCK_VIEW_RADIUS);
+    }
+
+    /** Whether the player touches the barrier: a box for dispatch blocks, the circle for boss blockers. */
+    function touchesRoadblock(block) {
+        const player = state.player;
+        const radius = player.radius ?? CONFIG.player.radius;
+        if (!block.axis) return distanceSq(player.x, player.z, block.x, block.z) < (block.radius + radius) ** 2;
+        const along = block.axis === "x" ? player.x - block.x : player.z - block.z;
+        const across = block.axis === "x" ? player.z - block.z : player.x - block.x;
+        return Math.abs(along) < ROADBLOCK_HALF_DEPTH + radius && Math.abs(across) < ROADBLOCK_HALF_SPAN;
     }
 
     function isInEscapeCover(x, z) {
@@ -2148,7 +2385,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (coverAt(world, x, z)) return true;
         const district = getDistrictAt(x, z);
         if (district.id !== "core" && district.id !== "foundry" && district.id !== "oldtown") return false;
-        for (const building of buildingsNear(world, x, z)) {
+        const near = buildingsNear(world, x, z);
+        for (let i = 0; i < near.length; i += 1) {
+            const building = near[i];
             if ((building.h ?? 0) < 12) continue;
             const edgeDx = Math.max(0, Math.abs(x - building.x) - building.hw);
             const edgeDz = Math.max(0, Math.abs(z - building.z) - building.hd);
@@ -2399,12 +2638,52 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
     }
 
+    /**
+     * Builds every police look and the roadblocks into their pools and compiles their shaders (PERF-R4, PERF-R13),
+     * for the render target the post pipeline draws the scene into. Resolves when done; never rejects, so a
+     * failed or missing compileAsync cannot block the start.
+     */
+    function prewarm() {
+        try {
+            // Built on a private stream like the police cars: object uuids must not shift the seeded game stream.
+            const { group, blocks } = withPrivateRandom(ROADBLOCK_PREWARM_SEED, () => {
+                const root = new THREE.Group();
+                const built = Array.from({ length: ROADBLOCK_POOL - freeRoadblocks.length }, () => buildRoadblockMesh());
+                for (const block of built) root.add(block);
+                return { group: root, blocks: built };
+            });
+            const compiled = policeSystem.prewarm(group, (cars) => {
+                const previous = renderer.getRenderTarget?.() ?? null;
+                renderer.setRenderTarget?.(post.getSceneTarget?.() ?? null);
+                try {
+                    return renderer.compileAsync?.(cars, camera, scene);
+                } finally {
+                    renderer.setRenderTarget?.(previous);
+                }
+            });
+            for (const block of blocks) {
+                scene.add(block);
+                releaseRoadblockMesh(block);
+            }
+            return Promise.resolve(compiled).then(() => true, (error) => {
+                console.warn("[prewarm] shader compile failed", error);
+                return false;
+            });
+        } catch (error) {
+            console.warn("[prewarm] failed", error);
+            return Promise.resolve(false);
+        }
+    }
+
     return {
         reset,
         update,
+        prewarm,
+        police: policeSystem,
         switchCar: switchCarByKey,
         setHidden,
         startRun,
+        disableSaving,
         openMenu,
         openGarage,
         closeGarage,
@@ -2418,6 +2697,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         setHeat,
         setWeather,
         spawnRoadblock,
+        spawnSpikeStrip,
+        heliLight,
         damagePlayer: playerSystem.damage,
         perfSnapshot,
         entityCounts,

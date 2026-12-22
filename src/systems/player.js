@@ -434,13 +434,14 @@ export function createPlayerSystem({
         effects.spawnSmoke(x, z);
     }
 
-    function nearMiss() {
+    /** A clean pass of a traffic car; `closeness` 0..1 (1 = almost touching) scales the reward. */
+    function nearMiss(closeness = 0.5) {
         const nearMiss = state.nearMiss;
         nearMiss.count += 1;
         nearMiss.streak += 1;
         nearMiss.timer = 8;
         nearMiss.streakTimer = 6;
-        const earned = Math.round(80 + state.combo.chain * 5);
+        const earned = Math.round((80 + state.combo.chain * 5) * (0.5 + closeness));
         addScore(earned, false, "nearMiss");
         spawnParticle(state.player.x, state.player.z, "#ffc64d", 6);
         spawnPopup(`CLOSE! +${earned}`, "nearMiss");

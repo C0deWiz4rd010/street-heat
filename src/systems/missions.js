@@ -694,9 +694,11 @@ export function createMissionSystem({
         if (missionBoss.mesh) removeMesh(missionBoss.mesh);
         if (missionBoss.blockers) {
             for (const blocker of missionBoss.blockers) {
-                removeMesh(blocker.mesh);
+                // An expired blocker already gave its mesh back to the pool, which may have reissued it.
                 const roadblockIndex = roadblocks.indexOf(blocker);
-                if (roadblockIndex >= 0) roadblocks.splice(roadblockIndex, 1);
+                if (roadblockIndex < 0) continue;
+                removeMesh(blocker.mesh);
+                roadblocks.splice(roadblockIndex, 1);
             }
         }
         missionBoss = null;

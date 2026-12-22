@@ -620,6 +620,8 @@ export function createRenderPipeline({ renderer, scene, camera, sun, dynres: dyn
             dynres.configure(dynresConfig(config()));
         },
         getFrameBudget: () => frameBudget,
+        /** The target the scene is drawn into (null = default framebuffer): shader prewarm must compile for it. */
+        getSceneTarget: () => composer?.readBuffer ?? null,
         /** The current post chain plan ({ composer, passes, targetType, samples, fxaa }). */
         getPostChain: () => chain,
         /** Draw calls and triangles of the shadow pass in the last rendered frame. */

@@ -19,6 +19,8 @@ export function buildRoadGraph(source = CONFIG.map.streets) {
     graph.search = createSearchState(graph.nodes);
     graph.buckets = createNodeBuckets(graph.nodes);
     graph.waypoint = { x: 0, z: 0 };
+    // [x, z] of the point after the last waypoint of nextWaypoint (used to brake before a bend).
+    graph.after = new Float64Array(2);
     graph.covers = Array.isArray(source) ? [] : (source.garages ?? []).map((cover) => ({ cover, node: nearestNode(graph, cover.x, cover.z) }));
     return graph;
 }
@@ -327,14 +329,17 @@ function distance(dx, dz) {
     return Math.sqrt(dx * dx + dz * dz);
 }
 
-/** Samples the segment against buildings and container stacks; true when nothing blocks the view. */
-export function hasLineOfSight(world, ax, az, bx, bz, step = 2.5) {
+/**
+ * Samples the segment against buildings and container stacks; true when nothing blocks the view. With a
+ * `halfWidth` (a car instead of a sight line) every sample needs that much room.
+ */
+export function hasLineOfSight(world, ax, az, bx, bz, step = 2.5, halfWidth = 0.2) {
     const dx = bx - ax;
     const dz = bz - az;
     const samples = Math.ceil(distance(dx, dz) / step);
     for (let i = 1; i < samples; i += 1) {
         const t = i / samples;
-        if (insideBuilding(world, ax + dx * t, az + dz * t, 0.2)) return false;
+        if (insideBuilding(world, ax + dx * t, az + dz * t, halfWidth)) return false;
     }
     return true;
 }
@@ -348,14 +353,63 @@ export function seesTarget(world, ax, az, bx, bz, cover = null) {
     return hasLineOfSight(world, ax, az, bx, bz);
 }
 
+// A point this close (m) to the line between two linked nodes is on that road segment.
+const SEGMENT_REACH = 7;
+
+/**
+ * The node ahead of a car that drives along a road segment, mid-way between two linked nodes (both farther than
+ * `reachRadius`); null near a node, off the segments or heading across them.
+ */
+function nodeAhead(graph, x, z, heading, reachRadius) {
+    const node = nearestNode(graph, x, z);
+    const hx = Math.sin(heading);
+    const hz = Math.cos(heading);
+    let best = null;
+    let bestAcross = SEGMENT_REACH;
+    for (let i = 0; i < node.links.length; i += 1) {
+        const other = node.links[i];
+        const ex = other.x - node.x;
+        const ez = other.z - node.z;
+        const length = distance(ex, ez);
+        if (length < 1e-6) continue;
+        const along = ((x - node.x) * ex + (z - node.z) * ez) / length;
+        if (along <= reachRadius || along >= length - reachRadius) continue;
+        const across = Math.abs((x - node.x) * ez - (z - node.z) * ex) / length;
+        const facing = (hx * ex + hz * ez) / length;
+        if (across >= bestAcross || Math.abs(facing) < 0.5) continue;
+        bestAcross = across;
+        best = facing > 0 ? other : node;
+    }
+    return best;
+}
+
 /**
  * Next point a cop should steer to when it has no clear line to `target`: the first graph node on the
- * A* route that is not already reached. Falls back to the target itself on the same block. Writes {x, z} into
- * `out` (by default the graph's shared waypoint, so read it before the next call) and allocates nothing.
+ * A* route that is not already reached. Falls back to the target itself on the same block. With the car's
+ * `heading`, a cop mid-way on a road never gets the node behind it (POL-6). Writes {x, z} into
+ * `out` (by default the graph's shared waypoint, so read it before the next call), the point after it into
+ * `graph.after`, and allocates nothing.
  */
-export function nextWaypoint(graph, fromX, fromZ, targetX, targetZ, reachRadius = 5, out = graph.waypoint) {
-    const start = nearestNode(graph, fromX, fromZ);
+export function nextWaypoint(graph, fromX, fromZ, targetX, targetZ, reachRadius = 5, out = graph.waypoint, heading = NaN) {
     const goal = nearestNode(graph, targetX, targetZ);
+    const ahead = Number.isNaN(heading) ? null : nodeAhead(graph, fromX, fromZ, heading, reachRadius);
+    if (ahead) {
+        const found = searchPath(graph, ahead, goal);
+        const hx = ahead.x - fromX;
+        const hz = ahead.z - fromZ;
+        const length = distance(hx, hz) || 1;
+        const along = ((targetX - fromX) * hx + (targetZ - fromZ) * hz) / length;
+        const across = Math.abs((targetX - fromX) * hz - (targetZ - fromZ) * hx) / length;
+        // The target itself lies on the way to that node.
+        const direct = along > 0 && along < length && across < SEGMENT_REACH;
+        const after = !direct && found > 1 ? graph.nodes[graph.search.path[1]] : null;
+        out.x = direct ? targetX : ahead.x;
+        out.z = direct ? targetZ : ahead.z;
+        graph.after[0] = after ? after.x : targetX;
+        graph.after[1] = after ? after.z : targetZ;
+        return out;
+    }
+    const start = nearestNode(graph, fromX, fromZ);
     const count = searchPath(graph, start, goal);
     const { path, x, z } = graph.search;
     const reach2 = reachRadius * reachRadius;
@@ -384,10 +438,20 @@ export function nextWaypoint(graph, fromX, fromZ, targetX, targetZ, reachRadius 
         if (dx * dx + dz * dz > reach2) {
             out.x = x[index];
             out.z = z[index];
+            // Plain branches: a ternary mixing a typed-array read and an argument would box the number.
+            if (i + 1 < count) {
+                graph.after[0] = x[path[i + 1]];
+                graph.after[1] = z[path[i + 1]];
+            } else {
+                graph.after[0] = targetX;
+                graph.after[1] = targetZ;
+            }
             return out;
         }
     }
     out.x = targetX;
     out.z = targetZ;
+    graph.after[0] = targetX;
+    graph.after[1] = targetZ;
     return out;
 }

@@ -75,8 +75,8 @@ export function obstacleAt(world, x, z, radius) {
     return null;
 }
 
-/** The nearest road line coordinate to `value`, jittered across the lane (spawns on the line grid). */
-export function snapStreet(value) {
+/** The nearest road line coordinate to `value` (its middle). */
+export function nearestStreet(value) {
     let best = CONFIG.map.streets[0];
     let bestDist = Infinity;
     for (const street of CONFIG.map.streets) {
@@ -86,6 +86,12 @@ export function snapStreet(value) {
             best = street;
         }
     }
+    return best;
+}
+
+/** The nearest road line coordinate to `value`, jittered across the lane (spawns on the line grid). */
+export function snapStreet(value) {
+    const best = nearestStreet(value);
     return best + (Math.random() - 0.5) * lineWidth(best) * 0.55;
 }
 

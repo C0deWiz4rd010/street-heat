@@ -1,7 +1,7 @@
 import { CAR_MODELS, CONFIG, DISTRICTS, districtById } from "../config.js";
 import { districtBounds, districtIdAt } from "../world/cityGen.js";
 import { distanceSq, wrapAngle } from "../util/math.js";
-import { frustumPlanes, sphereInFrustum } from "../util/frustum.js";
+import { createViewFrustum } from "../util/frustum.js";
 import { buildLaneGraph, chooseNextEdge, movementsConflict, nearestLane, turnControl, turnDot } from "../world/lanes.js";
 import { pickCivilian } from "../data/vehicles.js";
 import { addCollisionSpin, vehicleRadius } from "../physics/vehicle.js";
@@ -9,6 +9,8 @@ import { createCar } from "../vehicles.js";
 import { pushOutBuildings } from "../world/spatial.js";
 import { createBodyContact, nudgePlayer, resolveBodies } from "../world/collision.js";
 import { savePose } from "../core/loop.js";
+import { createZoneVisit, stepZoneVisit, zoneCloseness } from "../scoring.js";
+import { ROAD_CLASSES } from "../world/cityGen.js";
 
 // A junction is asked for this far before the end of the lane.
 const JUNCTION_REACH = 9;
@@ -21,6 +23,8 @@ const CORRIDOR = 2.1;
 const NEAR_SQ = (LOOK_RANGE + 2) ** 2;
 // Police (at most CONFIG.police.maxCount) and the player.
 const MAX_OBSTACLES = CONFIG.police.maxCount + 8;
+// x, z, radius, vx, vz, siren (1: a chasing cop with its siren on).
+const OBSTACLE_STRIDE = 6;
 const STANDING_SPEED = 0.6;
 // Ground a car has to cover to count as driving again (STANDING_SPEED over the recycle time).
 const STAND_RADIUS = 2.4;
@@ -32,6 +36,18 @@ const FORCE_SPEED = 2.5;
 // Sideways spring back into the lane (share per second, at most SPRING_MAX m/s).
 const SPRING_RATE = 1.5;
 const SPRING_MAX = 3;
+// Near miss (TRAF-3): the zone reaches this far beyond contact, and the pass pays once this far again.
+const NEAR_MISS_BAND = 2.8;
+const NEAR_MISS_EXIT = 3.5;
+// Giving way: a chasing cop this close behind (and this close to the side) sends the car to the road edge.
+const YIELD_RANGE = 20;
+const YIELD_WIDTH = 6;
+const YIELD_HOLD = 1.2;
+const YIELD_SPEED = 2.5;
+const YIELD_RATE = 2.5;
+const YIELD_MAX = 3;
+// A roadblock within this of the car's path (half its width with cones) stops it.
+const ROADBLOCK_HALF = 4.2;
 /** Recycling (TRAF-2): a car that stood this long, or is this far away and off screen, moves near the player. */
 export const RECYCLE_STAND_SECONDS = 4;
 /** A car the player can see only vanishes after standing this long (a real jam). */
@@ -54,7 +70,9 @@ export function createTrafficSystem({
     police,
     state,
     world,
+    roadblocks = [],
     camera,
+    view = createViewFrustum(camera),
     isSpotBlocked,
     triggerNearMiss,
     damagePlayer,
@@ -67,13 +85,12 @@ export function createTrafficSystem({
     const graph = buildLaneGraph(world.city);
     const { edges, samples } = graph;
     const candidates = new Int32Array(samples.count);
-    const planes = new Float64Array(24);
-    let planesFresh = false;
-    const obstacles = new Float64Array(MAX_OBSTACLES * 5);
+    const obstacles = new Float64Array(MAX_OBSTACLES * OBSTACLE_STRIDE);
     let obstacleCount = 0;
     // Scratch objects (no object per car and step, PERF-2).
     const trafficPos = { x: 0, z: 0 };
     const control = { cx: 0, cz: 0 };
+    const zone = { enter: 0.5, exit: 0.5 };
 
     // ---- Path: a lane (piece 0) or the curve through a junction (piece 1) ----
 
@@ -157,6 +174,9 @@ export function createTrafficSystem({
         car.wallContact = false;
         car.cooldown = 0;
         car.nearMissCooldown = 0;
+        car.visit.inside = false;
+        car.yield = 0;
+        car.yieldHold = 0;
         car.skidX = Infinity;
         car.skidZ = Infinity;
         samplePath(car);
@@ -252,7 +272,7 @@ export function createTrafficSystem({
     }
 
     /**
-     * Police and player copied into flat rows (x, z, radius, vx, vz) once per step: 18 cars reading a dozen agent
+     * Police and player copied into flat rows (see OBSTACLE_STRIDE) once per step: 18 cars reading a dozen agent
      * objects of changing shapes each would cost far more than one pass over them.
      */
     function readObstacles(playerRadiusNow) {
@@ -260,24 +280,27 @@ export function createTrafficSystem({
         for (let i = 0; i < police.length && obstacleCount < MAX_OBSTACLES - 1; i += 1) {
             const agent = police[i];
             const speed = agent.speed ?? 0;
+            const siren = agent.state === "chase" && !agent.leaving && agent.revealed !== false;
             writeObstacle(agent, agent.radius ?? 1.8, Math.sin(agent.rotation) * speed, Math.cos(agent.rotation) * speed);
+            obstacles[obstacleCount * OBSTACLE_STRIDE - 1] = siren ? 1 : 0;
         }
         writeObstacle(state.player, playerRadiusNow, state.player.vx ?? 0, state.player.vz ?? 0);
     }
 
     function writeObstacle(body, radius, vx, vz) {
-        const at = obstacleCount * 5;
+        const at = obstacleCount * OBSTACLE_STRIDE;
         obstacles[at] = body.x;
         obstacles[at + 1] = body.z;
         obstacles[at + 2] = radius;
         obstacles[at + 3] = vx;
         obstacles[at + 4] = vz;
+        obstacles[at + 5] = 0;
         obstacleCount += 1;
     }
 
     /** The same for police and the player: traffic never forces its way past them. */
     function lookAtObstacles(car) {
-        for (let at = 0; at < obstacleCount * 5; at += 5) {
+        for (let at = 0; at < obstacleCount * OBSTACLE_STRIDE; at += OBSTACLE_STRIDE) {
             const dx = obstacles[at] - car.x;
             const dz = obstacles[at + 1] - car.z;
             if (dx * dx + dz * dz >= NEAR_SQ) continue;
@@ -293,6 +316,47 @@ export function createTrafficSystem({
         }
     }
 
+    /** Cars queue in front of a roadblock across their path (HAZ-1). */
+    function lookAtRoadblocks(car) {
+        for (let i = 0; i < roadblocks.length; i += 1) {
+            const block = roadblocks[i];
+            const dx = block.x - car.x;
+            const dz = block.z - car.z;
+            const ahead = dx * car.hx + dz * car.hz;
+            if (ahead <= 0 || ahead > LOOK_RANGE || Math.abs(dz * car.hx - dx * car.hz) > ROADBLOCK_HALF) continue;
+            const gap = ahead - car.radius - 1;
+            const limit = gap > 0.8 ? (gap - 0.8) * 1.6 : 0;
+            if (limit < look[0]) {
+                look[0] = limit;
+                car.crossBlocked = false;
+            }
+        }
+    }
+
+    /** Whether a chasing cop with its siren on comes up from behind (same direction). */
+    function sirenBehind(car) {
+        for (let at = 0; at < obstacleCount * OBSTACLE_STRIDE; at += OBSTACLE_STRIDE) {
+            if (obstacles[at + 5] !== 1) continue;
+            const dx = obstacles[at] - car.x;
+            const dz = obstacles[at + 1] - car.z;
+            if (dx * dx + dz * dz > YIELD_RANGE * YIELD_RANGE) continue;
+            if (dx * car.hx + dz * car.hz >= 0 || Math.abs(dz * car.hx - dx * car.hz) > YIELD_WIDTH) continue;
+            if (obstacles[at + 3] * car.hx + obstacles[at + 4] * car.hz > 1) return true;
+        }
+        return false;
+    }
+
+    /** Moves the lane offset toward the road edge while a siren is behind, and back afterwards. */
+    function stepYield(car, dt, behind) {
+        car.yieldHold = behind ? YIELD_HOLD : Math.max(0, car.yieldHold - dt);
+        const edge = edges[car.edge];
+        const room = ROAD_CLASSES[edge.roadClass].width / 2 - edge.offset - 0.8;
+        const target = car.yieldHold > 0 && car.piece === 0 && room > 0 ? (room < YIELD_MAX ? room : YIELD_MAX) : 0;
+        const step = YIELD_RATE * dt;
+        const missing = target - car.yield;
+        if (missing !== 0) car.yield = missing > step ? car.yield + step : missing < -step ? car.yield - step : target;
+    }
+
     /**
      * Writes the speed the car wants this step into look[0]: cruise speed, slower in turns, stopping at a junction
      * it may not enter and behind whatever is in the way (traffic, police, the player).
@@ -303,6 +367,8 @@ export function createTrafficSystem({
         car.crossBlocked = false;
         lookAtTraffic(car, index, forced);
         lookAtObstacles(car);
+        lookAtRoadblocks(car);
+        if (car.yieldHold > 0) look[0] = Math.min(look[0], YIELD_SPEED);
 
         const edge = edges[car.edge];
         const toEnd = edge.drive - car.s;
@@ -412,6 +478,11 @@ export function createTrafficSystem({
         car.pushVz *= pushDecay;
         advance(car, car.speed * dt);
         samplePath(car);
+        // Right of the heading (hx, hz) is (-hz, hx).
+        if (car.yield > 0) {
+            car.tx -= car.hz * car.yield;
+            car.tz += car.hx * car.yield;
+        }
 
         const offset = Math.sqrt(ox * ox + oz * oz);
         if (offset > 1e-4 && Math.abs(car.pushVz * car.hx - car.pushVx * car.hz) < 0.5) {
@@ -449,10 +520,9 @@ export function createTrafficSystem({
     function update(dt) {
         const playerModel = CAR_MODELS[state.playerModelIndex];
         const playerMass = playerModel.mass ?? 1.0;
-        const playerSpeedMag = state.player.speedMag ?? Math.abs(state.player.speed);
         const playerRadiusNow = state.player.radius ?? CONFIG.player.radius;
         const pushDecay = Math.max(0, 1 - dt * 5.5);
-        planesFresh = false;
+        view.invalidate();
         readObstacles(playerRadiusNow);
 
         for (let iCar = 0; iCar < traffic.length; iCar += 1) {
@@ -461,6 +531,8 @@ export function createTrafficSystem({
             car.nearMissCooldown = Math.max(0, car.nearMissCooldown - dt);
             car.forceTime = Math.max(0, car.forceTime - dt);
 
+            const behind = sirenBehind(car);
+            if (behind || car.yieldHold > 0 || car.yield > 0) stepYield(car, dt, behind);
             planSpeed(car, iCar);
             car.speed = car.speed < look[0] ? Math.min(look[0], car.speed + dt * ACCELERATION) : Math.max(look[0], car.speed - dt * BRAKING);
 
@@ -470,26 +542,30 @@ export function createTrafficSystem({
             // Contact distance follows the footprint: a scooter is hit later than a bus (0.91 keeps the old feel for cars).
             const hitDist = (car.radius + playerRadiusNow) * 0.91;
 
-            // Near-miss
-            if (distToPlayer > hitDist && distToPlayer < hitDist + 2.8 && playerSpeedMag > 8) {
-                if (car.nearMissCooldown <= 0) {
-                    car.nearMissCooldown = 2.2;
-                    triggerNearMiss();
-                }
-            }
-
             // Player <-> traffic: bodies separate every step (DRIVE-12); the cooldown only gates the impulse,
             // damage and effects. The normal points from the traffic car toward the player.
             const trafficMass = car.model?.mass ?? 1.0;
-            const contact = resolveBodies(car, state.player, trafficMass, playerMass, hitDist, bodyContact);
-            if (contact.hit && car.cooldown <= 0) {
+            // The call (and the boxing of its double arguments) only for cars that are close enough (PERF-2).
+            const touching = distToPlayer < hitDist && resolveBodies(car, state.player, trafficMass, playerMass, hitDist, bodyContact).hit;
+            if (touching && car.cooldown <= 0) {
                 car.cooldown = 0.75;
-                bumpPlayer(car, contact.nx, contact.nz, trafficMass, playerMass);
+                bumpPlayer(car, bodyContact.nx, bodyContact.nz, trafficMass, playerMass);
             }
-            if (contact.hit) {
-                car.x += contact.ax;
-                car.z += contact.az;
-                nudgePlayer(world, state.player, contact.bx, contact.bz);
+            if (touching) {
+                car.x += bodyContact.ax;
+                car.z += bodyContact.az;
+                nudgePlayer(world, state.player, bodyContact.bx, bodyContact.bz);
+            }
+
+            // Near miss: paid on leaving the zone after a clean, fast, sideways pass (TRAF-3, GP-NM1).
+            if (car.visit.inside || distToPlayer < hitDist + NEAR_MISS_BAND) {
+                zone.enter = hitDist + NEAR_MISS_BAND;
+                zone.exit = hitDist + NEAR_MISS_EXIT;
+                const closest = stepZoneVisit(car.visit, zone, state.player, car.x - state.player.x, car.z - state.player.z, car.vx, car.vz, touching);
+                if (closest >= 0 && car.nearMissCooldown <= 0) {
+                    car.nearMissCooldown = 2.2;
+                    triggerNearMiss(zoneCloseness(closest, hitDist, zone.enter));
+                }
             }
 
             // Standing: less than STAND_RADIUS of ground covered since the anchor. A car pinned against the player
@@ -519,12 +595,7 @@ export function createTrafficSystem({
 
     /** Whether a car at (x, z) is on screen (camera frustum, with a margin for its body). */
     function isOnScreen(x, z, radius) {
-        if (!planesFresh) {
-            camera.updateMatrixWorld();
-            frustumPlanes(camera.projectionMatrix.elements, camera.matrixWorldInverse.elements, planes);
-            planesFresh = true;
-        }
-        return sphereInFrustum(planes, x, 1, z, radius + 1);
+        return view.sees(x, z, radius);
     }
 
     function isFree(x, z, radius, self) {
@@ -613,6 +684,7 @@ export function createTrafficSystem({
             vx: 0, vz: 0, pushVx: 0, pushVz: 0, edge: 0, next: 0, piece: 0, s: 0, tx: 0, tz: 0, hx: 0, hz: 1,
             cx: 0, cz: 0, turnLength: 1, holdNode: -1, standTime: 0, anchorX: 0, anchorZ: 0, blockedTime: 0, forceTime: 0, retry: 0,
             crossBlocked: false, wallContact: false, cooldown: 0, nearMissCooldown: 0, skidX: Infinity, skidZ: Infinity,
+            visit: createZoneVisit(), yield: 0, yieldHold: 0,
         };
         placeOnEdge(car, samples.edge[spot], samples.s[spot]);
         traffic.push(car);

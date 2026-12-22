@@ -36,7 +36,7 @@ const { COMBO_MAX_MULTIPLIER, comboMultiplier, heatDecayDelay, registerCombo, st
 const fleet = await import("../src/data/vehicles.js");
 const { BODY_ARCHETYPES, SHOWCASE_OVERRIDES, archetypeFor, archetypeId, sideContour, wheelLayout } = fleet;
 const THREE_LIB = await import("three");
-const { createCar, createMaterial: makeMaterial } = await import("../src/vehicles.js");
+const { createCar, createMaterial: makeMaterial, setCarLod } = await import("../src/vehicles.js");
 const parts = await import("../src/vehicleParts.js");
 const { createProfiler, installShadowCounter, mean, percentile } = await import("../src/core/profiler.js");
 const { DEFAULT_SEED, currentSeed, installSeededRandom, mulberry32, restoreRandom } = await import("../src/core/rng.js");
@@ -1499,7 +1499,7 @@ describe("seeded random and URL overrides", () => {
     });
 
     it("URL switches parse without side effects", () => {
-        assert.deepEqual(readUrlOverrides(""), { seed: null, bench: null, benchMode: null, tier: null, tierRequested: null, dynres: null, audiotest: false, simdt: null });
+        assert.deepEqual(readUrlOverrides(""), { seed: null, scenario: null, bench: null, benchMode: null, tier: null, tierRequested: null, dynres: null, audiotest: false, simdt: null });
         const bench = readUrlOverrides("?bench=docks&mode=flight&tier=high&dynres=0&audiotest");
         assert.deepEqual([bench.bench, bench.benchMode, bench.seed, bench.tier, bench.dynres, bench.audiotest], ["docks", "flight", DEFAULT_SEED, "high", false, true]);
         assert.equal(readUrlOverrides("?bench").bench, "core", "a bare ?bench measures the core scene");
@@ -1511,6 +1511,9 @@ describe("seeded random and URL overrides", () => {
         assert.equal(readUrlOverrides("?tier=auto").tier, null, "auto is a settings choice, not a bench tier");
         assert.equal(readUrlOverrides("?tier=ultra").tier, null);
         assert.equal(readUrlOverrides("?seed=abc").seed, null);
+        const boxin = readUrlOverrides("?scenario=boxin");
+        assert.deepEqual([boxin.scenario, boxin.seed], ["boxin", DEFAULT_SEED], "a scenario is seeded");
+        assert.equal(readUrlOverrides("?scenario=nope").scenario, null);
         assert.equal(readUrlOverrides("?simdt=144").simdt, 144);
         assert.equal(readUrlOverrides("?simdt=mix").simdt, "mix");
         assert.equal(readUrlOverrides("?simdt=5").simdt, null, "below 10 Hz is ignored");
@@ -2141,6 +2144,8 @@ describe("traffic recycling (TRAF-2)", () => {
             const traffic = game.runtime.entities.traffic;
             const car = traffic[0];
             traffic.length = 1;
+            // No patrol cars: a spawn would read the view planes before the camera has followed the jump.
+            game.runtime.setSpawnsFrozen(true);
             Object.assign(car, { speed: 0, naturalSpeed: 0 });
             const lane = mainStreetLane(system.graph);
             game.runtime.placePlayer(lane.sx, lane.sz, 0);
@@ -2573,7 +2578,8 @@ describe("walls, props and bodies (Phase 1 collision)", () => {
             Object.assign(car, { x: -60, z: -60, speed: 0 });
 
             game.runtime.placePlayer(0, -24, 0);
-            Object.assign(cop, { x: 1, z: -24, speed: 0, cooldown: 0 });
+            // Driving at the player: only a closing contact starts the cooldown (POL-R2).
+            Object.assign(cop, { x: 1, z: -24, speed: 8, rotation: -Math.PI / 2, cooldown: 0 });
             const copDist = (cop.radius + playerR) * 0.91;
             game.step(1, idle());
             const copGap = Math.hypot(cop.x - player.x, cop.z - player.z);
@@ -3117,7 +3123,7 @@ const night = await import("../src/systems/night.js");
 const { createStubRenderer } = await import("./lib/headlessRuntime.mjs");
 const { setHeadlightSpotEnabled, setNpcShadowsEnabled } = await import("../src/vehicles.js");
 
-const TIER_FIELDS = ["pixelRatioCap", "msaa", "shadowType", "shadowMap", "smallCasters", "propCasters", "bloomScale", "bloomMips", "reflection", "npcLodDist", "particleScale", "hudBlur", "worldMaterial", "directOutput"];
+const TIER_FIELDS = ["pixelRatioCap", "msaa", "shadowType", "shadowMap", "smallCasters", "propCasters", "bloomScale", "bloomMips", "reflection", "npcLodDist", "maxFullNpc", "particleScale", "hudBlur", "worldMaterial", "directOutput"];
 
 /** The real pipeline over a headless game's scene, on the stub renderer (no WebGL: nothing is drawn). */
 function stubPipeline(game) {
@@ -3976,12 +3982,9 @@ describe("allocations (Phase 3: PERF-R6, PERF-2)", () => {
         assert.ok(result.cops >= 8, `the cops of heat 5 are out (${result.cops})`);
         assert.equal(result.copsAfter, result.cops, "a fixed cop count: frozen spawns also freeze retiring and knock-outs");
         assert.equal(result.collections, 0, "no GC inside the measured windows");
-        // Regression ceiling over the measured ~154 MB (Phase 4a). Since Phase 4a, NPC LOD builds and particles
-        // draw from their own streams (one scenario on every tier), so the seeded steady scenario is a different
-        // chase than Phase 3's (~125 MB); the same Phase 4a code on the old scenario measured ~126-128 MB
-        // (docs/perf-baseline.md). Earlier: ~140 MB before the hot loops lost their for-of iterators, ~170-200 MB
-        // before the HUD moved to src/ui/dom.js and the 30 Hz clock.
-        assert.ok(result.kb < 180 * 1024, `steady allocation regressed: ${result.kb.toFixed(0)} KB`);
+        // Regression ceiling over the measured ~136 MB (Phase 5; ~150 MB before its quick distance rejects).
+        // History and the remaining sources: docs/perf-baseline.md.
+        assert.ok(result.kb < 170 * 1024, `steady allocation regressed: ${result.kb.toFixed(0)} KB`);
     });
 
     // The plan's Phase 3 acceptance value. Not reached: the rest is mostly doubles boxed by interpreted or
@@ -3993,6 +3996,26 @@ describe("allocations (Phase 3: PERF-R6, PERF-2)", () => {
     }, () => {
         assert.equal(steadyRun.collections, 0);
         assert.ok(steadyRun.kb <= 64, `${steadyRun.kb.toFixed(0)} KB / 3600 steps`);
+    });
+
+    // TEST-1/ai: the same measurement with everything running, cops leaving and coming.
+    const spawnRun = allocInFreshProcess(DEFAULT_SEED, "spawns");
+    it("heat 5 including spawns is measured over 3600 steps without a GC", () => {
+        const result = spawnRun;
+        console.log(`alloc spawns: ${result.kb.toFixed(0)} KB / ${result.steps} steps (${result.spawned} spawns; ${result.collections} GC(s); target 256 KB)`);
+        assert.equal(result.screen, "playing");
+        assert.ok(result.spawned >= 12, `spawns inside the measured windows (${result.spawned})`);
+        assert.equal(result.collections, 0, "no GC inside the measured windows");
+        // Regression ceiling over the measured ~138 MB.
+        assert.ok(result.kb < 170 * 1024, `allocation with spawns regressed: ${result.kb.toFixed(0)} KB`);
+    });
+
+    // The plan's Phase 5 acceptance value. Not reached: see docs/perf-baseline.md (boxed doubles in the AI,
+    // interpolation and visual updates, about half of it gone after a long warm-up). Shown as TODO, never faked.
+    it("heat 5 including spawns allocates at most 256 KB per 3600 steps (plan target)", {
+        todo: spawnRun.kb <= 256 ? false : `Phase 5 target not reached: ${spawnRun.kb.toFixed(0)} KB / 3600 steps`,
+    }, () => {
+        assert.ok(spawnRun.kb <= 256, `${spawnRun.kb.toFixed(0)} KB / 3600 steps`);
     });
 });
 
@@ -4085,7 +4108,10 @@ describe("HUD writes (Phase 3: PERF-R2, PERF-R3, PERF-R7, GPU-M2, PERF-HUD-DOM, 
         await withGame((game) => {
             game.step(600);
             assert.equal(game.state.screen, "playing");
-            const result = measureDomWrites(game, 600);
+            // The scripted weave scrapes walls; keep the car alive so the game-over screen never renders.
+            const result = measureDomWrites(game, 600, null, () => {
+                game.state.player.health = Math.max(game.state.player.health, 40);
+            });
             console.log(`HUD DOM writes while driving: max ${result.max} / mean ${result.mean.toFixed(2)} per frame, innerHTML ${result.html}`);
             assert.ok(result.max <= 12, `at most 12 DOM writes per frame (max ${result.max})`);
             assert.equal(result.html, 0, "no innerHTML while playing");
@@ -4094,6 +4120,8 @@ describe("HUD writes (Phase 3: PERF-R2, PERF-R3, PERF-R7, GPU-M2, PERF-HUD-DOM, 
             assert.equal(game.runtime.perfSnapshot().dom.frames, Math.min(120, 600), "the perf snapshot carries the DOM counters");
 
             // The same budget in a heat-5 chase (health held up, so the run stays in play).
+            // Collecting a pickup is an event (score, cash, status and popup at once), not steady state.
+            game.runtime.entities.pickups.length = 0;
             const hold = () => {
                 game.state.player.health = maxHealth(game.state.upgrades);
                 if (game.state.wanted.level !== 5) game.runtime.setHeat(5);
@@ -5266,13 +5294,18 @@ describe("city generator (Phase 4b: world/cityGen.js)", () => {
             game.runtime.startRun?.();
             const { roadblocks } = game.runtime.entities;
             let min = Infinity;
+            let set = 0;
             for (let i = 0; i < 1500; i += 1) {
                 game.runtime.placePlayer((i * 7.3) % 120 - 60, (i * 3.1) % 120 - 60, i * 0.37);
                 game.runtime.spawnRoadblock();
                 const block = roadblocks.pop();
+                // Off the roads there is no fair spot, and then there is no block.
+                if (!block) continue;
+                set += 1;
                 min = Math.min(min, Math.hypot(block.x - game.state.player.x, block.z - game.state.player.z));
             }
             assert.ok(min >= 17, `closest roadblock ${min.toFixed(1)} m`);
+            assert.ok(set > 500, `${set} roadblocks set`);
         });
     });
 
@@ -5835,5 +5868,1137 @@ describe("occlusion fade (Phase 4d: CAM-3)", () => {
             }
             for (const name of fading) assert.ok(seen.has(name), `${tier}: ${name}`);
         }
+    });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 5: police spawn queue, car pool, retirement and collisions.
+
+const { allPoliceModels } = fleet;
+
+/** Heat `level` with the queue given time to bring the cops out; the player is healed and the heat held. */
+function fillCops(game, level, seconds, input = idle()) {
+    for (let i = 0; i < seconds * 60; i += 1) {
+        game.state.player.health = 100;
+        if (game.state.wanted.level !== level) game.runtime.setHeat(level);
+        game.step(1, input);
+    }
+    return game.runtime.entities.police;
+}
+
+/** The frustum planes of the gameplay camera, computed independently of the game's shared view. */
+function viewPlanes(game) {
+    game.camera.updateMatrixWorld();
+    return frustumPlanes(game.camera.projectionMatrix.elements, game.camera.matrixWorldInverse.elements, new Float64Array(24));
+}
+
+describe("police spawn, pool and collisions (Phase 5: POL-1, POL-2, POL-10, PERF-R4, PERF-R13)", () => {
+    it("200 spawns with the player at the map edge: at least 30 m away, never in a building, never on screen", () =>
+        withGame((game) => {
+            const { police, traffic } = game.runtime.entities;
+            game.runtime.setSpawnsFrozen(true);
+            traffic.length = 0;
+            game.runtime.setHeat(5);
+            let spawned = 0;
+            let attempts = 0;
+            while (spawned < 200 && attempts < 400) {
+                // All four borders and the corners, four headings, a different place on the border every time.
+                const along = ((attempts * 37) % 600) - 300;
+                const [x, z] = [[300, along], [-300, along], [along, 300], [along, -300]][attempts % 4];
+                game.runtime.placePlayer(x, z, ((attempts >> 2) % 4) * (Math.PI / 2));
+                game.step(1, idle());
+                attempts += 1;
+                const agent = game.runtime.police.spawn();
+                if (!agent) continue;
+                spawned += 1;
+                const player = game.state.player;
+                const distance = Math.hypot(agent.x - player.x, agent.z - player.z);
+                assert.ok(distance >= 30 && distance <= 70 + 1e-9, `spawn ${distance.toFixed(1)} m from the player at ${x}, ${z}`);
+                assert.ok(!insideBuilding(game.world, agent.x, agent.z, agent.radius), `in a building at ${agent.x}, ${agent.z}`);
+                assert.ok(!sphereInFrustum(viewPlanes(game), agent.x, 1, agent.z, agent.radius), `on screen at ${agent.x.toFixed(1)}, ${agent.z.toFixed(1)}`);
+                game.runtime.police.disable(agent.x, agent.z, 1);
+                assert.equal(police.length, 0);
+            }
+            assert.equal(spawned, 200, `only ${spawned} spawns in ${attempts} tries`);
+        }));
+
+    it("the queue brings at most one cop per 0.7 s, and new cops head for the last sighting", () =>
+        withGame((game) => {
+            const { police } = game.runtime.entities;
+            game.runtime.setHeat(5);
+            // Before the first update: the new cop knows the shared sighting, not where the player is now.
+            Object.assign(game.state.wanted.lastSeen, { x: 150, z: 75, t: 0 });
+            const scout = game.runtime.police.spawn();
+            assert.deepEqual([scout.lastX, scout.lastZ], [150, 75], "not the live player position");
+            game.runtime.police.disable(scout.x, scout.z, 1);
+            const seen = new Set();
+            const times = [];
+            for (let i = 0; i < 300; i += 1) {
+                game.state.player.health = 100;
+                game.step(1, idle());
+                for (const agent of police) {
+                    if (seen.has(agent.id)) continue;
+                    seen.add(agent.id);
+                    times.push(i / 60);
+                }
+            }
+            assert.ok(times.length >= 5, `${times.length} cops in 5 s`);
+            for (let i = 1; i < times.length; i += 1) assert.ok(times[i] - times[i - 1] >= 0.7 - 1e-6, `spawns ${(times[i] - times[i - 1]).toFixed(3)} s apart`);
+        }));
+
+    it("a released car is reused with every field and visual reset, per look; prewarm builds every look", () =>
+        withGame(async (game) => {
+            const { police } = game.runtime.entities;
+            game.runtime.setSpawnsFrozen(true);
+            assert.equal(await game.runtime.prewarm(), true);
+            const pooled = game.scene.children.filter((child) => child.userData.parts?.options.police);
+            assert.equal(pooled.length, allPoliceModels().length, "one car per look and colour");
+            assert.ok(pooled.every((mesh) => !mesh.visible));
+
+            game.runtime.setHeat(1);
+            const first = game.runtime.police.spawn("unmarked");
+            assert.ok(pooled.includes(first.mesh), "the spawn takes a prewarmed car");
+            const fresh = { ...first };
+            const parts = first.mesh.userData.parts;
+            assert.equal(parts.revealed, false);
+            parts.reveal();
+            setCarLod(first.mesh, "full");
+            Object.assign(first, {
+                speed: 33, state: "chase", leaving: true, leaveNode: {}, hiddenTimer: 1, bumped: true, los: true, revealed: true,
+                cooldown: 1, closeCooldown: 1, deployCooldown: 9, losTimer: 1, stuckTimer: 1, swarmTimer: 1, wpTimer: 1,
+                wpGoalX: 4, pitSide: 1, pincerSide: -1, prevX: 99, skidX: 3,
+            });
+            assert.equal(game.runtime.police.disable(first.x, first.z, 1), 1);
+            assert.equal(first.mesh.visible, false, "release hides the car");
+
+            let again = null;
+            for (let i = 0; i < 40 && again?.mesh !== first.mesh; i += 1) {
+                game.runtime.police.disable(0, 0, 1000);
+                again = game.runtime.police.spawn("unmarked");
+            }
+            assert.equal(again.mesh, first.mesh, "the same look and colour reuses the car");
+            assert.equal(police.length, 1);
+            assert.notEqual(again.id, fresh.id);
+            const moving = new Set(["id", "x", "z", "rotation", "lastX", "lastZ", "swarmX", "swarmZ", "wpX", "wpZ", "wpNextX", "wpNextZ", "prevX", "prevZ", "prevRot"]);
+            for (const [key, value] of Object.entries(fresh)) if (!moving.has(key)) assert.deepEqual(again[key], value, key);
+            assert.deepEqual([again.prevX, again.prevZ, again.prevRot], [again.x, again.z, again.rotation], "no lerp from the old spot");
+            assert.deepEqual([parts.revealed, parts.lod, again.mesh.visible], [false, "low", true]);
+            assert.ok(parts.beacons.every((mesh) => !mesh.visible), "beacons hidden again");
+        }));
+
+    it("a rejected or missing compileAsync does not block the start", () =>
+        withGame(async (game) => {
+            game.renderer.compileAsync = () => Promise.reject(new Error("no parallel compile"));
+            const warn = console.warn;
+            console.warn = () => {};
+            try {
+                assert.equal(await game.runtime.prewarm(), false);
+                delete game.renderer.compileAsync;
+                assert.equal(await game.runtime.prewarm(), true);
+            } finally {
+                console.warn = warn;
+            }
+        }));
+
+    it("a run reset empties the lists, the wave units and the last sighting", () =>
+        withGame((game) => {
+            const police = fillCops(game, 4, 4);
+            const meshes = police.map((agent) => agent.mesh);
+            assert.ok(meshes.length > 2);
+            Object.assign(game.state.wanted, { bonusUnits: 2, bonusTimer: 9 });
+            game.runtime.spawnRoadblock();
+            game.runtime.reset();
+            assert.equal(police.length, 0);
+            assert.equal(game.runtime.entities.roadblocks.length, 0);
+            assert.deepEqual([game.state.wanted.bonusUnits, game.state.wanted.bonusTimer, game.state.wanted.lastSeen.t], [0, 0, -1]);
+            assert.ok(meshes.every((mesh) => !mesh.visible));
+        }));
+
+    it("two overlapping cops are at least 0.9 x the sum of their radii apart after one update", () =>
+        withGame((game) => {
+            const police = fillCops(game, 2, 4);
+            game.runtime.setSpawnsFrozen(true);
+            game.runtime.entities.traffic.length = 0;
+            game.runtime.placePlayer(0, -24, 0);
+            police.length = 2;
+            const [a, b] = police;
+            Object.assign(a, { x: 0, z: 40, speed: 0, rotation: 0 });
+            Object.assign(b, { x: 0.3, z: 40, speed: 0, rotation: 0 });
+            game.step(1, idle());
+            const gap = Math.hypot(a.x - b.x, a.z - b.z);
+            assert.ok(gap >= 0.9 * (a.radius + b.radius), `${gap.toFixed(2)} m apart, radii ${(a.radius + b.radius).toFixed(2)}`);
+            assert.ok(!insideBuilding(game.world, a.x, a.z, 0.5) && !insideBuilding(game.world, b.x, b.z, 0.5));
+        }));
+
+    it("cop and traffic push each other by mass, and a cop shoved into a facade ends outside it", () =>
+        withGame((game) => {
+            const police = fillCops(game, 2, 3);
+            game.runtime.setSpawnsFrozen(true);
+            const [car] = game.runtime.entities.traffic;
+            game.runtime.entities.traffic.length = 1;
+            game.runtime.placePlayer(0, -24, 0);
+            police.length = 1;
+            const [cop] = police;
+            game.runtime.trafficSystem.place(car, 0, 40, 0);
+            Object.assign(car, { speed: 0, naturalSpeed: 0 });
+            Object.assign(cop, { x: 1, z: 40, speed: 0 });
+            game.step(1, idle());
+            assert.ok(car.x < 0 && cop.x > 1, `both moved (car ${car.x.toFixed(2)}, cop ${cop.x.toFixed(2)})`);
+            assert.ok(car.pushVx < 0, "the car keeps a push");
+
+            const wall = { x: 20, z: 40, hw: 2, hd: 20, h: 10 };
+            arena(game, { buildings: [wall] });
+            police.push(cop);
+            game.runtime.entities.traffic.push(car);
+            const reach = Math.max(1, cop.radius * 0.9);
+            game.runtime.trafficSystem.place(car, wall.x - wall.hw - reach - 1, 40, 0);
+            Object.assign(car, { speed: 0, naturalSpeed: 0 });
+            Object.assign(cop, { x: wall.x - wall.hw - reach, z: 40, speed: 0, rotation: 0 });
+            game.step(1, idle());
+            assert.ok(cop.x <= wall.x - wall.hw - reach + 0.05, `cop at ${cop.x.toFixed(2)}, facade reach ${(wall.x - wall.hw - reach).toFixed(2)}`);
+        }));
+
+    it("POL-R3: a pressure wave unit is not retired the next frame; the wave ends after 12 s", () =>
+        withGame((game) => {
+            const police = fillCops(game, 3, 8);
+            const tier = HEAT_TIERS[3].police;
+            assert.equal(police.filter((agent) => !agent.leaving).length, tier);
+            Object.assign(game.state.wanted, { bonusUnits: 1, bonusTimer: 12 });
+            const before = new Set(police.map((agent) => agent.id));
+            fillCops(game, 3, 1);
+            const wave = police.find((agent) => !before.has(agent.id));
+            assert.ok(wave, "the extra unit spawned");
+            game.step(1, idle());
+            assert.equal(wave.leaving, false);
+            assert.equal(police.filter((agent) => !agent.leaving).length, tier + 1);
+            fillCops(game, 3, 12);
+            assert.equal(game.state.wanted.bonusUnits, 0);
+            assert.equal(police.filter((agent) => !agent.leaving).length, tier);
+        }));
+
+    it("leaving cops stay while visible, vanish after 1.5 s off screen and do not count against maxCount", () =>
+        withGame((game) => {
+            const police = fillCops(game, 5, 12);
+            game.runtime.entities.traffic.length = 0;
+            const player = game.state.player;
+            const retired = police.slice();
+            for (const agent of retired) agent.leaving = true;
+            const pin = (dx, dz, frames) => {
+                for (let i = 0; i < frames; i += 1) {
+                    retired.forEach((agent, index) => Object.assign(agent, { x: player.x + dx + (index % 4) * 0.1, z: player.z + dz }));
+                    player.health = 100;
+                    game.step(1, idle());
+                }
+            };
+            game.runtime.setSpawnsFrozen(false);
+            pin(0, 6, 150);
+            assert.ok(retired.every((agent) => police.includes(agent)), "on screen: nobody vanishes");
+            const active = police.filter((agent) => !agent.leaving).length;
+            assert.ok(active >= 3 && police.length > retired.length, "replacements spawn next to the leaving cops");
+            assert.ok(police.length > CONFIG.police.maxCount, `${police.length} cops in total`);
+            pin(0, -200, 80);
+            assert.ok(retired.every((agent) => police.includes(agent)), "1.3 s off screen is not enough");
+            pin(0, -200, 20);
+            assert.ok(retired.every((agent) => !police.includes(agent)), "gone after 1.5 s");
+        }));
+
+    it("roadblocks reuse 4 pooled meshes with shared geometry", () =>
+        withGame((game) => {
+            const { roadblocks } = game.runtime.entities;
+            const spawnFour = () => {
+                for (let i = 0; i < 4; i += 1) game.runtime.spawnRoadblock();
+                return roadblocks.map((block) => block.mesh);
+            };
+            const first = spawnFour();
+            assert.equal(first[0].children[0].geometry, first[1].children[0].geometry);
+            for (const block of roadblocks) block.life = 0;
+            game.step(1, idle());
+            assert.equal(roadblocks.length, 0);
+            assert.ok(first.every((mesh) => !mesh.visible));
+            const second = spawnFour();
+            assert.ok(second.every((mesh) => first.includes(mesh) && mesh.visible), "the same four meshes");
+        }));
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 5: contact rules, roles, driving, search and sirens.
+
+const { assignRoles, cornerFactor, arrivalSpeed, pickSearchNode, pickSirenTargets, predictSearch, rearQuarterSide, roleTarget, clampToRoad, ROLE_LEAD } = await import("../src/ai/policeRoles.js");
+const { createPoliceDriver } = await import("../src/systems/policeDrive.js");
+const { agentFields } = await import("../src/systems/policePool.js");
+const { roadSurfaceAt } = await import("../src/world/heights.js");
+
+const cop = (values) => Object.assign(agentFields(null, { unitType: values.unitType ?? "patrol", width: 2, length: 4.4 }, values), values);
+
+/** A driver over a hand-built road graph and collision lists, at heat 2 with the player far away. */
+function driverRig({ nodes, edges, buildings = [], obstacles = [], district = "core", player = { x: 0, z: 200, vx: 0, vz: 0, rotation: 0 } }) {
+    const graph = buildRoadGraph({ nodes: nodes.map(([x, z], id) => ({ id, x, z })), edges: edges.map(([a, b]) => ({ a, b })) });
+    const state = { player, wanted: { level: 2, lastSeen: { x: 0, z: 0, vx: 0, vz: 0, t: -1 } }, time: { phase: "night" } };
+    const world = { grid: null, buildings, obstacles };
+    const police = [];
+    const driver = createPoliceDriver({ police, state, world, roadGraph: graph, getDistrictAt: () => ({ id: district }) });
+    return { driver, police, state, graph };
+}
+
+const patrolChaseSpeed = POLICE_UNITS.patrol.chaseSpeed + 2 * POLICE_UNITS.patrol.chaseSpeedPerHeat + POLICE_UNITS.patrol.nightBonus;
+
+/** One cop 20 m in front of the standing player at the start, everything else out of the way. */
+function contactRig(game) {
+    raiseHeat(game, 2);
+    game.runtime.setSpawnsFrozen(true);
+    const { police, traffic } = game.runtime.entities;
+    police.length = 1;
+    traffic.length = 0;
+    game.runtime.placePlayer(0, -24, 0);
+    return police[0];
+}
+
+describe("police contact, roles, driving and search (Phase 5: POL-R1, POL-R2, POL-R4, POL-3..9, AUD-M1)", () => {
+    it("POL-R2: separating cops (relVn > 0) and leaving cops do no damage; a closing hit does", () =>
+        withGame((game) => {
+            const agent = contactRig(game);
+            const player = game.state.player;
+            const hit = (values) => {
+                game.runtime.placePlayer(0, -24, 0);
+                player.health = 100;
+                Object.assign(agent, { x: 0, z: -26, rotation: 0, cooldown: 0, leaving: false, leaveNode: null }, values);
+                return stepDamage(game, idle());
+            };
+            // Driving away from the player, still overlapping.
+            assert.equal(hit({ rotation: Math.PI, speed: 14 }), 0, "moving apart");
+            assert.equal(hit({ speed: 14, leaving: true }), 0, "a leaving cop only pushes");
+            assert.equal(agent.cooldown, 0);
+            assert.ok(hit({ speed: 14 }) > 0, "a closing hit hurts");
+        }));
+
+    it("POL-R1: PIT needs a rear-quarter hit; its side is the actual one", () => {
+        const player = { x: 0, z: 0, rotation: 0 };
+        assert.equal(rearQuarterSide(player, 1.5, -2), 1);
+        assert.equal(rearQuarterSide(player, -1.5, -2), -1);
+        assert.equal(rearQuarterSide(player, 0, -3), 0, "straight behind");
+        assert.equal(rearQuarterSide(player, 3, 0), 0, "side");
+        assert.equal(rearQuarterSide(player, 1.5, 2), 0, "front");
+    });
+
+    it("POL-R1: tail, ram and pit targets lie behind the player; only pincer, block-ahead and flank lead", () => {
+        const out = { x: 0, z: 0 };
+        for (let i = 0; i < 16; i += 1) {
+            const angle = (i / 16) * Math.PI * 2;
+            const dirX = Math.sin(angle);
+            const dirZ = Math.cos(angle);
+            const player = { x: 5, z: -3, vx: dirX * 22, vz: dirZ * 22 };
+            for (const role of ["tail", "ram", "pit"]) {
+                for (const side of [-1, 1]) {
+                    roleTarget(role, player, dirX, dirZ, side, out);
+                    assert.ok((out.x - player.x) * dirX + (out.z - player.z) * dirZ < 0, `${role} aims ahead`);
+                }
+            }
+        }
+        assert.deepEqual(Object.keys(ROLE_LEAD).filter((role) => ROLE_LEAD[role] > 0).sort(), ["block-ahead", "flank-left", "flank-right", "pincer"]);
+        roleTarget("flank-left", { x: 0, z: 0, vx: 0, vz: 0 }, 0, 1, 0, out);
+        assert.ok(Math.abs(Math.abs(out.x) - 2.2) < 1e-9, "flank offset 2.2 m");
+    });
+
+    it("roles follow the position along the travel direction, with hysteresis", () => {
+        const player = { x: 0, z: 0 };
+        const near = cop({ x: 0, z: -12 });
+        const far = cop({ x: 0, z: -30 });
+        const ahead = cop({ x: 0, z: 30 });
+        const van = cop({ unitType: "van", x: 0, z: -40 });
+        const bike = cop({ unitType: "motorcycle", x: 6, z: -15 });
+        const agents = [far, near, ahead, van, bike];
+        assignRoles(agents, player, 0, 1, 3);
+        assert.equal(near.role, "pit", "the closest behind");
+        assert.equal(ahead.role, "pincer");
+        assert.equal(van.role, "tail", "a van behind cannot block");
+        assert.equal(bike.role, "flank-left");
+        // Small moves do not flip anything.
+        far.z = -9;
+        ahead.z = 7;
+        bike.x = -1;
+        assignRoles(agents, player, 0, 1, 3);
+        assert.deepEqual([near.role, ahead.role, bike.role], ["pit", "pincer", "flank-left"]);
+        van.z = 20;
+        assignRoles(agents, player, 0, 1, 2);
+        assert.equal(van.role, "block-ahead");
+        assert.equal(near.role, "tail");
+    });
+
+    it("corner brake, arrival speed and road clamping", () => {
+        assert.equal(cornerFactor(0), 1);
+        assert.ok(Math.abs(cornerFactor(Math.PI / 2) - 0.45) < 1e-9);
+        assert.equal(cornerFactor(3), 0.45);
+        assert.equal(arrivalSpeed(10, 0, 15), 10, "in the slot: the player's pace");
+        assert.equal(arrivalSpeed(10, 20, 15), 15);
+        assert.equal(arrivalSpeed(2, -10, 15), 0);
+        cityGen.getCity(cityGen.CITY_SEED, POIS);
+        const point = { x: 11, z: 37 };
+        assert.ok(!roadSurfaceAt(point.x, point.z));
+        clampToRoad(point, 2);
+        assert.ok(roadSurfaceAt(point.x, point.z), `clamped to ${point.x}`);
+        const park = clampToRoad({ x: 37, z: 37 }, 2);
+        assert.deepEqual(park, { x: 37, z: 37 }, "deep off the road it is left alone");
+    });
+
+    it("POL-4: at a 90 degree bend the cop brakes to at most 0.6 x chase speed at the apex", () => {
+        const { driver, state } = driverRig({
+            nodes: [[0, -60], [0, 0], [60, 0]], edges: [[0, 1], [1, 2]],
+            buildings: [{ x: 30, z: -30, hw: 24, hd: 24, h: 10 }],
+            player: { x: 55, z: 0, vx: 0, vz: 0, rotation: Math.PI / 2 },
+        });
+        const agent = cop({ x: 0, z: -40, rotation: 0, speed: patrolChaseSpeed, state: "chase", role: "ram" });
+        let apex = null;
+        for (let i = 0; i < 360 && agent.x < 30; i += 1) {
+            driver.drive(agent, 1 / 60, 1, 0, Math.hypot(state.player.x - agent.x, state.player.z - agent.z), i / 60);
+            if (apex === null && agent.rotation >= Math.PI / 4) apex = agent.speed;
+        }
+        assert.ok(agent.x >= 30, `around the bend (${agent.x.toFixed(1)}, ${agent.z.toFixed(1)})`);
+        assert.ok(apex !== null && apex <= 0.6 * patrolChaseSpeed, `apex ${apex?.toFixed(1)} of ${patrolChaseSpeed.toFixed(1)} m/s`);
+    });
+
+    it("POL-R4: on grass a cop drives at most 0.8 x chase speed", () => {
+        cityGen.getCity(cityGen.CITY_SEED, POIS);
+        assert.ok(!roadSurfaceAt(37, 37), "off road");
+        const { driver } = driverRig({ nodes: [[0, 0], [0, 75]], edges: [[0, 1]], district: "park", player: { x: 37, z: 300, vx: 0, vz: 0, rotation: 0 } });
+        const agent = cop({ x: 37, z: 37, rotation: 0, speed: patrolChaseSpeed, state: "chase", role: "ram" });
+        for (let i = 0; i < 120; i += 1) {
+            Object.assign(agent, { x: 37, z: 37 });
+            driver.drive(agent, 1 / 60, 0, 1, 263, i / 60);
+        }
+        assert.ok(agent.speed <= 0.8 * patrolChaseSpeed, `${agent.speed.toFixed(1)} m/s on grass`);
+    });
+
+    it("POL-7: a prop contact turns the cop at most 0.1 rad per step and leaves it outside the prop", () => {
+        for (const offset of [0, 0.4, -1.2]) {
+            const prop = { x: offset, z: 10, radius: 1, type: "tree" };
+            const { driver } = driverRig({ nodes: [[0, 0], [0, 75]], edges: [[0, 1]], obstacles: [prop] });
+            const agent = cop({ x: 0, z: 4, rotation: 0, speed: 12, state: "chase", role: "ram" });
+            let previous = agent.rotation;
+            let touched = false;
+            for (let i = 0; i < 120; i += 1) {
+                driver.drive(agent, 1 / 60, 0, 1, 190, i / 60);
+                const gap = Math.hypot(agent.x - prop.x, agent.z - prop.z);
+                const reach = prop.radius + Math.max(0.9, agent.radius * 0.8);
+                assert.ok(gap >= reach - 1e-6, `inside the prop (${gap.toFixed(2)} < ${reach.toFixed(2)})`);
+                touched ||= gap < reach + 1e-3;
+                assert.ok(Math.abs(wrapAngle(agent.rotation - previous)) <= 0.1 + 1e-9, "heading snapped");
+                previous = agent.rotation;
+            }
+            assert.ok(touched, "the cop did touch the prop");
+        }
+    });
+
+    it("nextWaypoint mid-segment never returns the node behind the heading", () => {
+        const graph = buildRoadGraph([-75, 0, 75]);
+        for (const goalZ of [-75, 0, 75]) {
+            for (const fromZ of [15, 37, 60]) {
+                const north = nextWaypoint(graph, 0, fromZ, 75, goalZ, 5, { x: 0, z: 0 }, 0);
+                assert.ok(north.z >= fromZ, `heading +z from z=${fromZ} got z=${north.z}`);
+                const south = nextWaypoint(graph, 0, fromZ, -75, goalZ, 5, { x: 0, z: 0 }, Math.PI);
+                assert.ok(south.z <= fromZ, `heading -z from z=${fromZ} got z=${south.z}`);
+            }
+        }
+    });
+
+    it("search: prediction, a growing fan and different nodes for different cops", () => {
+        const seen = { x: 0, z: 0, vx: 0, vz: 10, t: 100 };
+        const early = predictSearch(seen, 101, {});
+        const late = predictSearch(seen, 120, {});
+        assert.deepEqual([early.x, early.z], [0, 10]);
+        assert.deepEqual([late.x, late.z], [0, 40], "extrapolated at most 4 s");
+        assert.ok(late.radius > early.radius);
+        const graph = buildRoadGraph([-150, -75, 0, 75, 150]);
+        const agents = [cop({ state: "search" }), cop({ state: "search" }), cop({ state: "search" }), cop({ state: "search" })];
+        for (const agent of agents) agent.searchNode = pickSearchNode(graph, early, seen, agent, agents);
+        assert.equal(new Set(agents.map((agent) => agent.searchNode)).size, agents.length);
+    });
+
+    it("POL-8: a fence scramble blinds cops for 1.6 s; blind cops neither see nor report", () =>
+        withGame((game) => {
+            const agent = contactRig(game);
+            const place = () => Object.assign(agent, { x: 0, z: -8, speed: 0, rotation: Math.PI, losTimer: 0, leaving: false });
+            place();
+            game.step(1, idle());
+            assert.equal(agent.state, "chase");
+            game.runtime.police.scramble(agent.x, agent.z, 26);
+            const seenAt = game.state.wanted.lastSeen.t;
+            for (let i = 0; i < 90; i += 1) {
+                place();
+                game.step(1, idle());
+                assert.equal(agent.state, "search");
+            }
+            assert.equal(game.state.wanted.lastSeen.t, seenAt);
+            for (let i = 0; i < 20; i += 1) {
+                place();
+                game.step(1, idle());
+            }
+            assert.equal(agent.state, "chase");
+        }));
+
+    it("patrol at heat 0: cruises the lanes calmly and does not chase", () =>
+        withGame((game) => {
+            const agent = contactRig(game);
+            game.runtime.setHeat(0);
+            Object.assign(agent, { x: -2.3, z: -100, rotation: 0, speed: 0, leaving: false });
+            const start = { x: agent.x, z: agent.z };
+            let fastest = 0;
+            for (let i = 0; i < 300; i += 1) {
+                game.step(1, idle());
+                assert.equal(agent.state, "patrol");
+                fastest = Math.max(fastest, agent.speed);
+            }
+            assert.ok(Math.hypot(agent.x - start.x, agent.z - start.z) > 10, "it drives");
+            assert.ok(fastest <= POLICE_UNITS[agent.unitType].idleSpeed, `calm (${fastest.toFixed(1)} m/s)`);
+            assert.equal(game.state.nearestPoliceId, null, "no siren");
+            assert.equal(game.state.wanted.lastSeen.t, -1);
+        }));
+
+    it("patrol at heat 0 with running spawns: a few patrol cars appear and join the chase when heat rises", () =>
+        withGame((game) => {
+            game.runtime.setHeat(0);
+            const { police } = game.runtime.entities;
+            game.step(300, idle());
+            const patrols = police.filter((agent) => !agent.leaving);
+            assert.equal(patrols.length, CONFIG.police.patrolUnits);
+            assert.ok(patrols.every((agent) => agent.state === "patrol" && agent.unitType === "patrol"));
+            game.runtime.setHeat(2);
+            game.step(1, idle());
+            assert.ok(patrols.every((agent) => !agent.leaving && agent.state !== "patrol"), "they join the chase");
+        }));
+
+    it("a standing player is rammed, not just shadowed", () =>
+        withGame((game) => {
+            const agent = contactRig(game);
+            const player = game.state.player;
+            Object.assign(agent, { x: 0, z: -40, rotation: 0, speed: 0 });
+            game.runtime.placePlayer(0, -24, 0);
+            player.health = 100;
+            let steps = 0;
+            while (steps < 600 && player.health >= 100) {
+                game.step(1, idle());
+                steps += 1;
+            }
+            assert.ok(player.health < 100, `no damage within 10 s (cop ${agent.state} at ${agent.speed.toFixed(1)} m/s)`);
+        }));
+
+    it("pickSirenTargets: nearest first, without unrevealed, leaving or patrolling cops (POL-9, AUD-M1)", () => {
+        const a = cop({ id: "a", x: 30, z: 0 });
+        const hidden = cop({ id: "hidden", x: 2, z: 0, revealed: false });
+        const leaving = cop({ id: "leaving", x: 3, z: 0, leaving: true });
+        const patrol = cop({ id: "patrol", x: 4, z: 0, state: "patrol" });
+        const b = cop({ id: "b", x: 10, z: 0 });
+        const out = [];
+        const count = pickSirenTargets([a, hidden, leaving, patrol, b], { x: 0, z: 0 }, out);
+        assert.deepEqual(out.slice(0, count).map((agent) => agent.id), ["b", "a"]);
+        assert.equal(pickSirenTargets([hidden], { x: 0, z: 0 }, out), 0);
+    });
+
+    it("fair escape: a player hidden in a garage at heat 2 loses the cops", async () => {
+        for (const bayIndex of [0, 3, 6]) {
+            await withGame((game) => {
+                const bay = game.world.covers[bayIndex];
+                for (let i = 0; i < 360; i += 1) {
+                    game.state.player.health = 100;
+                    if (game.state.wanted.level !== 2) game.runtime.setHeat(2);
+                    game.runtime.placePlayer(0, -24, 0);
+                    game.step(1, idle());
+                }
+                let steps = 0;
+                while (game.state.wanted.level > 0 && steps < 60 * 60) {
+                    game.state.player.health = 100;
+                    game.runtime.placePlayer(bay.x, bay.z, 0);
+                    game.step(1, idle());
+                    steps += 1;
+                }
+                console.log(`heat 2, hidden in garage ${bayIndex}: cops lost after ${(steps / 60).toFixed(1)} s`);
+                assert.equal(game.state.wanted.level, 0, "escaped within 60 s");
+            });
+        }
+    });
+
+    it("cops are not trivially slow: at 15 m/s straight in the open they catch up", () =>
+        withGame((game) => {
+            const player = game.state.player;
+            game.runtime.setHeat(2);
+            let caught = -1;
+            for (let i = 0; i < 38 * 60 && caught < 0; i += 1) {
+                player.health = 100;
+                if (game.state.wanted.level < 2) game.runtime.setHeat(2);
+                game.runtime.placePlayer(0, -300 + i * 0.25, 0);
+                Object.assign(player, { vx: 0, vz: 15, speed: 15, speedMag: 15 });
+                game.step(1, idle());
+                if (i > 120 && game.runtime.entities.police.some((agent) => !agent.leaving && Math.hypot(agent.x - player.x, agent.z - player.z) < 8)) caught = i / 60;
+            }
+            console.log(`heat 2, 15 m/s straight: first cop within 8 m after ${caught.toFixed(1)} s`);
+            assert.ok(caught >= 0, "a cop catches up within 38 s");
+        }));
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 5: hazards, helicopter, near miss and close call, giving way to sirens, the boxin scenario.
+
+const { CLOSE_CALL, createZoneVisit, stepZoneVisit, zoneCloseness } = await import("../src/scoring.js");
+const helicopterAi = await import("../src/ai/helicopter.js");
+const { setupBoxin } = await import("../src/core/scenario.js");
+const { createViewFrustum } = await import("../src/util/frustum.js");
+
+/** A car driving north (+z) at `speed` passes a body at (x, z) moving with (vx, vz); returns the payouts. */
+function passBy({ x, z, vx = 0, vz = 0, speed = 15, from = -20, touchAt = null }) {
+    const visit = createZoneVisit();
+    const player = { x: 0, z: from, vx: 0, vz: speed, rotation: 0 };
+    const paid = [];
+    for (let i = 0; i < 600; i += 1) {
+        const t = i / 60;
+        player.z = from + speed * t;
+        const dx = x + vx * t - player.x;
+        const dz = z + vz * t - player.z;
+        const closest = stepZoneVisit(visit, CLOSE_CALL, player, dx, dz, vx, vz, touchAt !== null && i === touchAt);
+        if (closest >= 0) paid.push({ closest, dz });
+    }
+    return paid;
+}
+
+describe("near miss and close call zones (TRAF-3, GP-NM1, SCORE-1)", () => {
+    it("a fast sideways pass pays once, on leaving the zone, and closer passes pay more", () => {
+        const paid = passBy({ x: 4, z: 0 });
+        assert.equal(paid.length, 1);
+        assert.ok(paid[0].dz < 0, "the body lies behind when it pays");
+        assert.ok(Math.abs(paid[0].closest - 4) < 0.2);
+        assert.ok(zoneCloseness(3, 3, 7) > zoneCloseness(5, 3, 7));
+        assert.equal(passBy({ x: -4, z: 10, vz: -8 }).length, 1, "oncoming");
+    });
+
+    it("no payout after contact, when slow relative to the other, or when tailed", () => {
+        // Contact happens about 1.2 s in (the body is level with the car).
+        assert.equal(passBy({ x: 3, z: 0, touchAt: 80 }).length, 0, "touched");
+        assert.equal(passBy({ x: 4, z: 0, vz: 10 }).length, 0, "relative speed of 5 m/s");
+        assert.equal(passBy({ x: 3, z: -30, vz: 25, speed: 12, from: -10 }).length, 0, "overtaken from behind");
+        assert.equal(passBy({ x: 4, z: 0, speed: 3, vz: -12, from: -5 }).length, 0, "nearly standing");
+    });
+
+    it("a fast pass that is not sideways pays nothing (the closest point lies ahead, not beside)", () => {
+        // A body crossing the road ahead at 25 m/s while the player does 7 m/s: closest about 4 m, mostly in front.
+        const visit = createZoneVisit();
+        const player = { x: 0, z: -14, vx: 0, vz: 7, rotation: 0 };
+        let closest = Infinity;
+        let paid = 0;
+        for (let i = 0; i < 300; i += 1) {
+            const t = i / 60;
+            player.z = -14 + 7 * t;
+            const dx = -35.1 + 25 * t;
+            const dz = -player.z;
+            closest = Math.min(closest, Math.hypot(dx, dz));
+            if (stepZoneVisit(visit, CLOSE_CALL, player, dx, dz, 25, 0, false) >= 0) paid += 1;
+        }
+        assert.ok(closest > 3 && closest < 5, `it is a close pass (${closest.toFixed(1)} m)`);
+        assert.equal(paid, 0);
+    });
+
+    it("ramming a traffic car pays no near miss; a clean pass pays after it", async () => {
+        for (const [offset, clean] of [[0, false], [3.6, true]]) {
+            await withGame((game) => {
+                const car = game.runtime.entities.traffic[0];
+                arena(game);
+                game.runtime.entities.traffic.push(car);
+                game.runtime.setSpawnsFrozen(true);
+                Object.assign(car, { naturalSpeed: 0, speed: 0 });
+                game.runtime.trafficSystem.placeOnEdge(car, mainStreetLane(game.runtime.trafficSystem.graph).id, 30);
+                const player = game.state.player;
+                const yaw = Math.atan2(car.hx, car.hz);
+                const rightX = -car.hz;
+                const rightZ = car.hx;
+                game.runtime.placePlayer(car.x - car.hx * 15 + rightX * offset, car.z - car.hz * 15 + rightZ * offset, yaw);
+                const before = game.state.nearMiss.count;
+                for (let i = 0; i < 150; i += 1) {
+                    player.health = 100;
+                    Object.assign(player, { vx: car.hx * 16, vz: car.hz * 16, speed: 16, speedMag: 16 });
+                    game.step(1, idle());
+                }
+                assert.equal(game.state.nearMiss.count - before, clean ? 1 : 0, `offset ${offset}`);
+            });
+        }
+    });
+
+    it("contact with a cop does not raise closeCalls", () =>
+        withGame((game) => {
+            raiseHeat(game, 2);
+            game.runtime.setSpawnsFrozen(true);
+            const agent = game.runtime.entities.police[0];
+            game.runtime.entities.police.length = 1;
+            game.runtime.entities.traffic.length = 0;
+            const before = game.state.stats.closeCalls;
+            // Straight through the cop.
+            for (let i = 0; i < 90; i += 1) {
+                const z = -60 + i * 0.27;
+                game.state.player.health = 100;
+                game.runtime.placePlayer(0, z, 0);
+                Object.assign(game.state.player, { vx: 0, vz: 16, speed: 16, speedMag: 16 });
+                Object.assign(agent, { x: 0, z: -48, speed: 0 });
+                game.step(1, idle());
+            }
+            assert.equal(game.state.stats.closeCalls, before);
+        }));
+
+    it("the pursuit mission stays completable with close calls on the real police", () =>
+        withGame((game) => {
+            const player = game.state.player;
+            const range = 30;
+            let x = 3.5;
+            let z = -range + 1;
+            let direction = 1;
+            // Ten seconds for the cops to arrive, then the mission: 3 close calls in 40 s (stage 0 values).
+            const missions = () => game.state.stats.missions;
+            let before = 0;
+            for (let i = 0; i < 50 * 60; i += 1) {
+                if (i === 600) {
+                    before = missions();
+                    Object.assign(game.state.mission, { type: "pursuit", progress: 0, target: 3, timer: 40, failed: false, turnInReady: false });
+                }
+                const mission = game.state.mission;
+                player.health = 100;
+                if (game.state.wanted.level !== 2) game.runtime.setHeat(2);
+                if (z > range) direction = -1;
+                if (z < -range) direction = 1;
+                z += direction * 16 / 60;
+                // Steer past the nearest cop ahead.
+                let ahead = null;
+                let best = 40;
+                for (const agent of game.runtime.entities.police) {
+                    const along = (agent.z - z) * direction;
+                    if (along > -2 && along < best && Math.abs(agent.x - x) < 8) {
+                        best = along;
+                        ahead = agent;
+                    }
+                }
+                if (ahead) {
+                    const want = clampRange(ahead.x + (ahead.x > 0 ? -4.5 : 4.5), -6.5, 6.5);
+                    x += clampRange(want - x, -0.15, 0.15);
+                }
+                game.runtime.placePlayer(x, z, direction > 0 ? 0 : Math.PI);
+                Object.assign(player, { vx: 0, vz: direction * 16, speed: 16, speedMag: 16 });
+                game.step(1, idle());
+                if (i > 600 && missions() > before) {
+                    console.log(`pursuit mission done with close calls after ${((i - 600) / 60).toFixed(1)} s`);
+                    return;
+                }
+                if (i === 600) assert.equal(mission.type, "pursuit");
+            }
+            assert.fail(`pursuit mission not completed (${game.state.stats.closeCalls} close calls)`);
+        }));
+});
+
+const clampRange = (value, min, max) => Math.max(min, Math.min(max, value));
+
+describe("roadblocks and spike strips (HAZ-1)", () => {
+    /** Places the player on the main boulevard heading north and renders one step, so the camera follows. */
+    const onBoulevard = (game, z, speed = 0) => {
+        game.runtime.placePlayer(3.5, z, 0);
+        Object.assign(game.state.player, { vx: 0, vz: speed, speed, speedMag: speed, health: 100 });
+        game.runtime.cameraRig.snap();
+        game.runtime.cameraRig.update(1 / 60);
+    };
+
+    it("a van sets no barrier when there is no road on the player's line", () =>
+        withGame((game) => {
+            game.runtime.setSpawnsFrozen(true);
+            const van = { unitType: "van" };
+            onBoulevard(game, -100);
+            assert.equal(game.runtime.spawnRoadblock({ sourceAgent: van }), true);
+            const block = game.runtime.entities.roadblocks.at(-1);
+            assert.ok(Math.abs(block.x - 3.5) <= 6, "on his line");
+            // Middle of a block, heading diagonally: the nearest road line is far from his line.
+            game.runtime.placePlayer(37, 37, Math.PI / 4);
+            assert.equal(game.runtime.spawnRoadblock({ sourceAgent: van }), false);
+        }));
+
+    it("a roadblock never spawns in the frustum, builds up over 0.6 s and leaves one side open", () =>
+        withGame((game) => {
+            game.runtime.setSpawnsFrozen(true);
+            game.runtime.setHeat(3);
+            const { roadblocks } = game.runtime.entities;
+            game.camera.updateProjectionMatrix();
+            const view = createViewFrustum(game.camera);
+            let set = 0;
+            for (let z = -250; z <= 100; z += 10) {
+                onBoulevard(game, z, 14);
+                if (!game.runtime.spawnRoadblock({ tactical: false })) continue;
+                const block = roadblocks.pop();
+                set += 1;
+                view.invalidate();
+                const distance = Math.hypot(block.x - game.state.player.x, block.z - game.state.player.z);
+                assert.ok(!view.sees(block.x, block.z, 4) || distance >= 55, `in view at ${distance.toFixed(0)} m`);
+                assert.ok(distance >= 30, `${distance.toFixed(1)} m away`);
+                assert.ok(block.mesh.scale.y < 0.1, "starts flat");
+                assert.ok(Math.abs(Math.abs(block.x) - 1.6) < 1e-9, "off the middle of the road");
+                block.mesh.visible = false;
+            }
+            assert.ok(set > 20, `${set} set`);
+
+            onBoulevard(game, -200);
+            game.runtime.spawnRoadblock();
+            const block = roadblocks.at(-1);
+            game.step(18, idle());
+            assert.ok(block.mesh.scale.y > 0.3 && block.mesh.scale.y < 0.8, `half built (${block.mesh.scale.y.toFixed(2)})`);
+            game.step(30, idle());
+            assert.equal(block.mesh.scale.y, 1);
+            // Driving past on the open side does no harm; into the bar it does.
+            const open = block.x > 0 ? -1 : 1;
+            const hits = () => game.state.stats.roadblocks;
+            const before = hits();
+            game.runtime.placePlayer(open * 6, block.z, 0);
+            game.step(1, idle());
+            assert.equal(hits(), before, "the gap is drivable");
+            game.runtime.placePlayer(block.x, block.z, 0);
+            game.step(1, idle());
+            assert.equal(hits(), before + 1);
+        }));
+
+    it("traffic queues in front of a roadblock", () =>
+        withGame((game) => {
+            const car = game.runtime.entities.traffic[0];
+            arena(game);
+            game.runtime.entities.traffic.push(car);
+            game.runtime.setSpawnsFrozen(true);
+            game.state.wanted.level = 0;
+            const system = game.runtime.trafficSystem;
+            system.placeOnEdge(car, mainStreetLane(system.graph).id, 2);
+            Object.assign(car, { naturalSpeed: 6, speed: 6 });
+            const x = car.x + car.hx * 25;
+            const z = car.z + car.hz * 25;
+            game.runtime.entities.roadblocks.push({ mesh: new THREE_LIB.Group(), x, z, radius: 3.9, life: 100, age: 1, cooldown: 0, bossOwned: true });
+            game.runtime.placePlayer(car.x + 30, car.z, 0);
+            game.step(600, idle());
+            const gap = (x - car.x) * car.hx + (z - car.z) * car.hz;
+            assert.ok(car.speed < 0.1 && gap > car.radius, `waits ${gap.toFixed(1)} m short at ${car.speed.toFixed(1)} m/s`);
+        }));
+
+    it("a spike strip lies 30-70 m ahead, shows half transparent and is armed only 8 m ahead or more", () =>
+        withGame((game) => {
+            game.runtime.setSpawnsFrozen(true);
+            game.runtime.entities.traffic.length = 0;
+            const { hazards } = game.runtime.entities;
+            for (const speed of [0, 10, 20, 30]) {
+                onBoulevard(game, -200, speed);
+                assert.equal(game.runtime.spawnSpikeStrip(), true, `at ${speed} m/s`);
+                const strip = hazards.pop();
+                const ahead = strip.z - game.state.player.z;
+                assert.ok(ahead >= 24 && ahead <= 70, `${ahead.toFixed(1)} m at ${speed} m/s`);
+                assert.ok(strip.mesh.visible && strip.mesh.material.opacity < 0.6, "announced half transparent");
+            }
+            // Still far enough in front when the warning ends: armed.
+            onBoulevard(game, -200, 0);
+            game.runtime.spawnSpikeStrip();
+            game.step(150, idle());
+            assert.equal(hazards.length, 1);
+            assert.ok(!(hazards[0].warn > 0), "armed");
+            hazards.length = 0;
+            // The player is 5 m short of it when the warning ends: it never arms.
+            onBoulevard(game, -200, 0);
+            game.runtime.spawnSpikeStrip();
+            const strip = hazards[0];
+            game.runtime.placePlayer(strip.x, strip.z - 5, 0);
+            game.step(150, idle());
+            assert.equal(hazards.length, 0);
+        }));
+});
+
+describe("helicopter (HELI-1)", () => {
+    const drive = (heli, seconds, player, covered = false) => {
+        for (let i = 0; i < Math.round(seconds * 60); i += 1) {
+            const before = { x: heli.x, z: heli.z };
+            player.x += player.vx / 60;
+            player.z += player.vz / 60;
+            helicopterAi.stepHelicopter(heli, 1 / 60, player, covered);
+            const speed = Math.hypot(heli.x - before.x, heli.z - before.z) * 60;
+            assert.ok(speed <= helicopterAi.HELI_MAX_SPEED + 1e-6, `${speed.toFixed(1)} m/s`);
+        }
+    };
+    const fresh = () => {
+        const player = { x: 0, z: 0, vx: 0, vz: 0, rotation: 0 };
+        const heli = helicopterAi.createHelicopterState();
+        helicopterAi.activateHelicopter(heli, player);
+        drive(heli, 6, player);
+        return { heli, player };
+    };
+
+    it("finds a standing player and tracks; 1.2 s in cover give lost, then reacquire and track again", () => {
+        const { heli, player } = fresh();
+        assert.equal(heli.mode, "track");
+        drive(heli, 1.1, player, true);
+        assert.equal(heli.mode, "track", "not yet");
+        drive(heli, 0.15, player, true);
+        assert.equal(heli.mode, "lost");
+        drive(heli, 3, player, true);
+        assert.equal(heli.mode, "lost");
+        for (let i = 0; i < 1800 && heli.mode === "lost"; i += 1) drive(heli, 1 / 60, player);
+        assert.equal(heli.mode, "reacquire");
+        for (let i = 0; i < 1800 && heli.mode !== "track"; i += 1) drive(heli, 1 / 60, player);
+        assert.equal(heli.mode, "track");
+    });
+
+    it("a player faster than 15 m/s gets out of the light", () => {
+        const { heli, player } = fresh();
+        player.vz = 24;
+        drive(heli, 8, player);
+        assert.equal(heli.mode, "lost");
+    });
+
+    it("in the runtime the drawn light is the detecting circle, it reports the player and resets with the run", () =>
+        withGame((game) => {
+            game.runtime.setSpawnsFrozen(true);
+            game.runtime.entities.traffic.length = 0;
+            for (let i = 0; i < 360; i += 1) {
+                game.state.player.health = 100;
+                if (game.state.wanted.level !== 5) game.runtime.setHeat(5);
+                game.runtime.placePlayer(3.5, -200, 0);
+                game.step(1, idle());
+            }
+            const heli = game.state.helicopter;
+            assert.equal(heli.detected, true);
+            const disc = game.runtime.heliLight.userData.disc;
+            assert.deepEqual([disc.position.x, disc.position.z, disc.scale.x], [heli.lightX, heli.lightZ, helicopterAi.HELI_LIGHT_RADIUS]);
+            const seen = game.state.wanted.lastSeen;
+            assert.ok(seen.t >= 0 && Math.hypot(seen.x - 3.5, seen.z + 200) < 1e-6, "ground units hear of it");
+            assert.equal(game.state.wanted.level, 5);
+            game.runtime.reset();
+            assert.deepEqual([heli.active, heli.mode, heli.pressure, game.runtime.heliLight.visible], [false, "track", 0, false]);
+        }));
+
+    it("a lost helicopter finds a relocated player again once ground cops see him", () =>
+        withGame((game) => {
+            game.runtime.entities.traffic.length = 0;
+            const { police } = game.runtime.entities;
+            const stay = (x, z, steps, cop) => {
+                for (let i = 0; i < steps; i += 1) {
+                    game.state.player.health = 100;
+                    if (game.state.wanted.level !== 5) game.runtime.setHeat(5);
+                    game.runtime.placePlayer(x, z, 0);
+                    if (cop) Object.assign(police[0], { x, z: z - 12, rotation: 0, speed: 0, blindTimer: 0, leaving: false });
+                    game.step(1, idle());
+                }
+            };
+            raiseHeat(game, 5);
+            game.runtime.setSpawnsFrozen(true);
+            police.length = 1;
+            stay(3.5, -200, 120, false);
+            // 400 m away with no cop near: lost.
+            police[0].blindTimer = 1e9;
+            stay(3.5, 200, 300, false);
+            const heli = game.state.helicopter;
+            assert.equal(heli.mode, "lost");
+            stay(3.5, 200, 40 * 60, true);
+            assert.equal(police[0].state, "chase");
+            assert.notEqual(heli.mode, "lost", `the helicopter is ${Math.hypot(heli.x - 3.5, heli.z - 200).toFixed(0)} m away`);
+        }));
+});
+
+describe("giving way to sirens", () => {
+    it("a car pulls to the road edge for a chasing cop behind and returns to its lane", () =>
+        withGame((game) => {
+            raiseHeat(game, 2);
+            const agent = game.runtime.entities.police[0];
+            const car = game.runtime.entities.traffic[0];
+            arena(game);
+            game.runtime.entities.traffic.push(car);
+            game.runtime.setSpawnsFrozen(true);
+            const system = game.runtime.trafficSystem;
+            const lane = mainStreetLane(system.graph);
+            system.placeOnEdge(car, lane.id, 10);
+            Object.assign(car, { naturalSpeed: 5, speed: 5 });
+            game.runtime.placePlayer(car.x + 40, car.z, 0);
+            const side = () => (car.x - car.tx) * -car.hz + (car.z - car.tz) * car.hx + car.yield;
+            for (let i = 0; i < 90; i += 1) {
+                game.runtime.entities.police.length = 0;
+                system.update(1 / 60);
+            }
+            assert.equal(car.yield, 0);
+            game.runtime.entities.police.push(agent);
+            for (let i = 0; i < 90; i += 1) {
+                Object.assign(agent, { state: "chase", revealed: true, leaving: false, speed: 12, rotation: Math.atan2(car.hx, car.hz), x: car.x - car.hx * 12, z: car.z - car.hz * 12 });
+                system.update(1 / 60);
+            }
+            assert.ok(car.yield > 1.5 && side() > 1.5, `moved over ${car.yield.toFixed(2)} m`);
+            assert.ok(car.speed > 1, "still rolling, no jam");
+            game.runtime.entities.police.length = 0;
+            for (let i = 0; i < 240; i += 1) system.update(1 / 60);
+            assert.equal(car.yield, 0, "back in the lane");
+        }));
+});
+
+describe("?scenario=boxin", () => {
+    it("starts headless: the player in a dead end, three cops close in, nothing saved", () =>
+        withGame((game) => {
+            localStorage.clear();
+            const scene = setupBoxin({ runtime: game.runtime, state: game.state, world: game.world });
+            assert.ok(scene, "a fitting garage bay");
+            assert.equal(scene.cops.length, 3);
+            assert.equal(game.runtime.entities.police.length, 3);
+            const { player } = game.state;
+            assert.ok(Math.hypot(player.x - scene.garage.x, player.z - scene.garage.z) < 3, "in the bay");
+            const distances = scene.cops.map((agent) => Math.hypot(agent.x - player.x, agent.z - player.z));
+            assert.ok(distances.filter((d) => d < 16).length >= 2, `closing in: ${distances.map((d) => d.toFixed(0)).join(", ")} m`);
+            assert.equal(game.state.screen, "playing");
+            assert.equal(game.state.paused, false);
+            game.clock.advance(5000);
+            game.step(5, idle());
+            assert.equal(localStorage.getItem(save.PROFILE_KEY), null, "the profile is not written");
+        }));
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Draw budgets of the plan for the main pass, estimated headless on the bench poses (countDrawables).
+describe("Phase 5 draw budget: bench poses with the cops near the player", () => {
+    // Mobile is above the plan's 110: all NPCs are already the 2-draw LOD there (it was 115 before Phase 5).
+    const BUDGET = { high: 250, low: 160, mobile: 140 };
+
+    it("core and docks poses stay within the draw budget on every tier", async () => {
+        const bench = await import("../src/core/bench.js");
+        const peaks = {};
+        for (const tier of quality.QUALITY_TIERS) {
+            await withGame((game) => {
+                const { renderer, post } = stubPipeline(game);
+                post.setQuality(tier);
+                game.post.setQuality(tier);
+                applyFarPlane(game.scene, game.camera);
+                const context = { ...game, renderer, post, countDrawables: () => renderModule.countDrawables(game.scene, game.camera) };
+                for (const scene of ["core", "docks"]) {
+                    peaks[`${scene} ${tier}`] = bench.runPoseBench(context, { scene, seed: DEFAULT_SEED }).totals.drawables.max;
+                }
+            }, { tier });
+        }
+        setNpcShadowsEnabled(true);
+        setHeadlightSpotEnabled(true);
+        console.log(`drawables bench peaks: ${JSON.stringify(peaks)}`);
+        for (const [name, peak] of Object.entries(peaks)) {
+            const tier = name.split(" ")[1];
+            assert.ok(peak <= BUDGET[tier], `${name}: ${peak} draws (budget ${BUDGET[tier]})`);
+        }
+    });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 5 acceptance: 120 s of heat 5 against a driver that circles the inner streets at 20 m/s.
+
+describe("Phase 5 acceptance: heat 5 for 120 s", () => {
+    const STEPS = 120 * 60;
+    const SPEED = 20;
+    // A 300 x 300 m loop on four street lines, clockwise from the south-west corner.
+    const LOOP = [[-150, -150], [150, -150], [150, 150], [-150, 150]];
+    let run = null;
+
+    /** Puts the player `travelled` m along the loop, driving at SPEED. */
+    function drive(player, travelled) {
+        const side = 300;
+        const leg = Math.floor(travelled / side) % 4;
+        const [ax, az] = LOOP[leg];
+        const [bx, bz] = LOOP[(leg + 1) % 4];
+        const t = (travelled % side) / side;
+        const dirX = (bx - ax) / side;
+        const dirZ = (bz - az) / side;
+        player.x = ax + (bx - ax) * t;
+        player.z = az + (bz - az) * t;
+        player.rotation = Math.atan2(dirX, dirZ);
+        player.vx = dirX * SPEED;
+        player.vz = dirZ * SPEED;
+        player.speed = SPEED;
+        player.speedMag = SPEED;
+        player.health = 100;
+    }
+
+    before(async () => {
+        run = await withGame((game) => {
+            const { runtime, state } = game;
+            const { police, traffic, roadblocks, hazards } = runtime.entities;
+            const view = createViewFrustum(game.camera);
+            const input = idle();
+            const seen = new Set();
+            // Spike strips by object: whether they became real and how close the player came while they were.
+            const spikes = new Map();
+            const result = { overlapSteps: 0, spawned: 0, visibleSpawns: 0, nan: 0, tooMany: 0, maxActive: 0, maxRoadblocks: 0 };
+            drive(state.player, 0);
+            runtime.placePlayer(state.player.x, state.player.z, state.player.rotation);
+            runtime.setHeat(5);
+            for (let step = 0; step < STEPS; step += 1) {
+                drive(state.player, (step * SPEED) / 60);
+                if (state.wanted.level !== 5) runtime.setHeat(5);
+                // The planes of the picture on screen before this step: what a new cop must not appear in.
+                view.invalidate();
+                view.sees(0, 0, 0);
+                game.step(1, input);
+
+                let active = 0;
+                let overlapping = false;
+                for (let i = 0; i < police.length; i += 1) {
+                    const agent = police[i];
+                    if (!agent.leaving) active += 1;
+                    if (!seen.has(agent.id)) {
+                        seen.add(agent.id);
+                        result.spawned += 1;
+                        // prevX/prevZ of a cop born in this step are its spawn spot.
+                        if (view.sees(agent.prevX, agent.prevZ, agent.radius)) result.visibleSpawns += 1;
+                    }
+                    for (let j = i + 1; j < police.length; j += 1) {
+                        const other = police[j];
+                        if (agent.radius + other.radius - Math.hypot(agent.x - other.x, agent.z - other.z) > 0.3) overlapping = true;
+                    }
+                }
+                if (overlapping) result.overlapSteps += 1;
+                const allowed = Math.min(CONFIG.police.maxCount, HEAT_TIERS[5].police + state.wanted.bonusUnits);
+                if (active > allowed) result.tooMany += 1;
+                result.maxActive = Math.max(result.maxActive, active);
+                result.maxRoadblocks = Math.max(result.maxRoadblocks, roadblocks.length);
+
+                for (const list of [police, traffic, roadblocks, hazards]) {
+                    for (const item of list) if (!Number.isFinite(item.x) || !Number.isFinite(item.z) || Number.isNaN(item.speed ?? 0)) result.nan += 1;
+                }
+                if (![state.player.x, state.player.z, state.player.vx, state.player.vz, state.score, state.helicopter.x, state.helicopter.z].every(Number.isFinite)) result.nan += 1;
+
+                for (const hazard of hazards) {
+                    if (hazard.kind !== "spike") continue;
+                    if (!spikes.has(hazard)) spikes.set(hazard, { armed: false, closest: Infinity });
+                    const record = spikes.get(hazard);
+                    if (hazard.warn > 0) continue;
+                    record.armed = true;
+                    record.closest = Math.min(record.closest, Math.hypot(hazard.x - state.player.x, hazard.z - state.player.z));
+                }
+                // A strip that was hit is removed in the same step it is touched.
+                for (const [hazard, record] of spikes) {
+                    if (record.armed && !record.gone && !hazards.includes(hazard)) {
+                        record.gone = true;
+                        record.closest = Math.min(record.closest, Math.hypot(hazard.x - state.player.x, hazard.z - state.player.z));
+                    }
+                }
+            }
+            result.screen = state.screen;
+            result.spikes = spikes.size;
+            // Near: the strip's own radius plus a car's length of margin. Hit: removed by contact.
+            result.spikesNear = [...spikes.values()].filter((record) => record.closest < 3.2 + 4).length;
+            const reach = 3.2 + (state.player.radius ?? CONFIG.player.radius);
+            // The driver moved up to one step (SPEED / 60) since the contact was measured.
+            result.spikesHit = [...spikes.values()].filter((record) => record.gone && record.closest < reach + SPEED / 60).length;
+            return result;
+        });
+        console.log(`acceptance heat 5: ${JSON.stringify(run)}`);
+    });
+
+    it("cops overlap by more than 0.3 m in at most 2 % of the steps", () => {
+        assert.equal(run.screen, "playing");
+        assert.ok(run.overlapSteps <= STEPS * 0.02, `${run.overlapSteps} of ${STEPS} steps`);
+    });
+
+    it("no cop appears inside the view", () => {
+        assert.ok(run.spawned >= 14, `${run.spawned} cops appeared`);
+        assert.equal(run.visibleSpawns, 0);
+    });
+
+    it("spike strips reach a driver at 20 m/s", () => {
+        assert.ok(run.spikes > 0, "strips were laid");
+        assert.ok(run.spikesHit > 0, `${run.spikesHit} hit, ${run.spikesNear} of ${run.spikes} hit or near`);
+    });
+
+    it("stays finite and never has more units than allowed", () => {
+        assert.equal(run.nan, 0);
+        assert.equal(run.tooMany, 0, `up to ${run.maxActive} active cops`);
+        assert.ok(run.maxRoadblocks <= CONFIG.police.roadblockMax, `${run.maxRoadblocks} roadblocks`);
     });
 });

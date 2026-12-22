@@ -2,7 +2,8 @@
  * Child process for the allocation baseline: `node --expose-gc --max-semi-space-size=64
  * --min-semi-space-size=64 headlessAllocRun.mjs <seed> [scenario]` prints {kb, steps, collections, gcKinds, screen, ...}.
  * Scenarios: "drive" (default: the scripted drive as it comes) and "steady" (Phase 3 steady state: heat 5,
- * the cop count fixed once the cops are out, police/pickup/event spawns frozen).
+ * the cop count fixed once the cops are out, police/pickup/event spawns frozen) and "spawns" (Phase 5: heat 5
+ * with everything running; in every window the heat drops to 2 for a while, so cops drive off and new ones come).
  * A fresh process starts on a clean heap, so old-space garbage from earlier tests cannot trigger
  * collections inside the measured windows.
  */
@@ -23,14 +24,25 @@ if (typeof gc !== "function") throw new Error("headlessAllocRun needs --expose-g
 const seed = Number(process.argv[2] ?? 1337);
 const scenario = process.argv[3] ?? "drive";
 const steady = scenario === "steady";
+const spawning = scenario === "spawns";
+// "spawns": the share of a window spent at heat 2 (surplus cops leave) before heat 5 calls them back.
+const LOW_HEAT_STEPS = 240;
 const game = await createHeadlessRuntime({ seed });
 // Keeps the run in the expensive "playing" branch: a wrecked car would end in the cheap game-over screen.
 // The steady scenario also pins heat 5 every step (the wanted level would otherwise decay or rise).
+const police = () => game.runtime.entities.police;
+let newestId = null;
+let spawned = 0;
 const stepAlive = (count) => {
     for (let i = 0; i < count; i += 1) {
         if (game.state.player.health < 60) game.state.player.health = 100;
-        if (steady && game.state.wanted.level !== 5) game.runtime.setHeat(5);
+        const heat = spawning && i < LOW_HEAT_STEPS ? 2 : 5;
+        if ((steady || spawning) && game.state.wanted.level !== heat) game.runtime.setHeat(heat);
         game.step(1);
+        // A new cop is appended at the end (at most one per step).
+        const newest = police().length > 0 ? police()[police().length - 1].id : null;
+        if (newest !== null && newest !== newestId) spawned += 1;
+        newestId = newest;
     }
 };
 if (steady) {
@@ -38,6 +50,9 @@ if (steady) {
     stepAlive(600); // the cops of heat 5 drive in
     game.runtime.setSpawnsFrozen(true);
     stepAlive(600); // warm up caches, pools and the LOD geometry of every car on screen
+} else if (spawning) {
+    stepAlive(600);
+    stepAlive(600); // one full leave-and-return cycle fills the car pool
 } else {
     stepAlive(120); // warm up caches and pools
 }
@@ -55,6 +70,7 @@ observer.observe({ entryTypes: ["gc"] });
 // inside a window, so heapUsed growth equals the bytes allocated.
 const windows = [];
 let bytes = 0;
+spawned = 0;
 for (let chunk = 0; chunk < WINDOWS; chunk += 1) {
     gc();
     const start = realNow();
@@ -76,6 +92,7 @@ process.stdout.write(JSON.stringify({
     gcKinds,
     screen: game.state.screen,
     scenario,
+    spawned,
     cops: copsBefore,
     copsAfter: game.runtime.entities.police.length,
     heat: game.state.wanted.level,

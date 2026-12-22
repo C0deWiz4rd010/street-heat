@@ -16,11 +16,12 @@ import { createWorld } from "./world/build.js";
 import { createLights, createSceneAndCamera, createSharedMaterials } from "./core/sceneSetup.js";
 import { installSeededRandom } from "./core/rng.js";
 import { createSimDt, readUrlOverrides } from "./core/urlOverrides.js";
+import { SCENARIOS } from "./core/scenario.js";
 import { profiler } from "./core/profiler.js";
 import { createFakeInput, weaveInput } from "./core/fakeInput.js";
 import "./styles.css";
 
-// URL switches for measuring (?seed, ?bench, ?tier, ?dynres, ?audiotest, ?simdt); never saved.
+// URL switches for measuring (?seed, ?bench, ?scenario, ?tier, ?dynres, ?audiotest, ?simdt); never saved.
 const overrides = readUrlOverrides(location.search);
 // ?simdt (DEV only): the game advances a simulated refresh rate per frame instead of the clock delta.
 const simDt = import.meta.env.DEV ? createSimDt(overrides.simdt) : null;
@@ -58,8 +59,10 @@ const touchDevice = isTouchDevice({
 });
 const runtime = createGameRuntime({
     scene, camera, renderer, world, ui, state, sharedMaterials, audio, lights, post,
-    keepRunningHidden: overrides.audiotest || Boolean(overrides.bench),
+    keepRunningHidden: overrides.audiotest || Boolean(overrides.bench) || Boolean(overrides.scenario),
 });
+// ?scenario: switched off before the first reset, so the profile is not written at all.
+if (overrides.scenario) runtime.disableSaving();
 const settings = createSettings({
     prefersReducedMotion: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
     touchDevice,
@@ -290,6 +293,15 @@ const garagePreview = createGaragePreview({ renderer, canvas: ui.garagePreview, 
 
 const clock = new THREE.Clock();
 
+// Loading screen while the police shaders compile; gone after 6 s at the latest, so the start never hangs.
+const loading = document.createElement("div");
+loading.className = "loading-screen";
+loading.textContent = "Lädt …";
+document.body.appendChild(loading);
+const hideLoading = () => loading.remove();
+setTimeout(hideLoading, 6000);
+runtime.prewarm().then(hideLoading);
+
 // Dev-only vehicle gallery: open the game with ?gallery.
 let gallery = null;
 if (import.meta.env.DEV && new URLSearchParams(location.search).has("gallery")) {
@@ -361,5 +373,10 @@ if (overrides.bench) {
             animate();
         });
 } else {
+    // ?scenario: the scene is prepared headless (no frame drawn), then the loop shows it.
+    if (overrides.scenario) {
+        SCENARIOS[overrides.scenario]({ runtime, state, world });
+        clock.getDelta();
+    }
     animate();
 }

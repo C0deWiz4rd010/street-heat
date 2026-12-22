@@ -16,6 +16,7 @@
  * bloom          bloom pass on by default; bloomScale: bloom input size per CSS pixel; bloomMips: blur mips
  * reflection     planar reflection resolution share (Phase 8; 0 = off)
  * npcLodDist     NPC cars switch to the 2-draw LOD beyond this distance (0 = always LOD)
+ * maxFullNpc     at most this many traffic and police cars (the nearest) are drawn in full detail
  * particleScale  particle density and pool share;  hudBlur: body.hud-blur (backdrop-filter behind menus and dialogs only)
  * worldMaterial  "standard" | "standardReduced" | "lambert" (world chunks, Phase 4a; reduced: no bump or env
  *                map, constant roughness/metalness per bucket, world/cityMesh.js)
@@ -42,6 +43,7 @@ export const QUALITY_LEVELS = {
         bloomMips: 5,
         reflection: 0.5,
         npcLodDist: 60,
+        maxFullNpc: 8,
         particleScale: 1,
         hudBlur: true,
         worldMaterial: "standard",
@@ -70,6 +72,7 @@ export const QUALITY_LEVELS = {
         bloomMips: 3,
         reflection: 0,
         npcLodDist: 40,
+        maxFullNpc: 3,
         particleScale: 0.5,
         hudBlur: false,
         worldMaterial: "standardReduced",
@@ -98,6 +101,7 @@ export const QUALITY_LEVELS = {
         bloomMips: 2,
         reflection: 0,
         npcLodDist: 0,
+        maxFullNpc: 0,
         particleScale: 0.25,
         hudBlur: false,
         worldMaterial: "lambert",

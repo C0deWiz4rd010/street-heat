@@ -4,9 +4,8 @@ import { mulberry32 } from "./core/rng.js";
 /** Reputation points -> tier info for one district. */
 export function reputationTier(points, tiers = REPUTATION_TIERS) {
     let index = 0;
-    tiers.forEach((tier, i) => {
-        if (points >= tier.at) index = i;
-    });
+    // A loop: the HUD asks several times per second and a callback would be a new closure each time.
+    for (let i = 0; i < tiers.length; i += 1) if (points >= tiers[i].at) index = i;
     const tier = tiers[index];
     const next = tiers[index + 1] ?? null;
     return {

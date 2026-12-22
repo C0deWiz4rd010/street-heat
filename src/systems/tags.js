@@ -1,6 +1,5 @@
 import * as THREE from "three";
 import { DISTRICTS, REPUTATION_GAINS, TAGS_PER_DISTRICT, districtById } from "../config.js";
-import { distanceSq } from "../util/math.js";
 import { skipRandom, withPrivateRandom } from "../core/rng.js";
 
 // Until Phase 4a every tag was its own mesh (40 meshes, 4 materials, 1 geometry: 45 three.js uuids of 4
@@ -58,6 +57,8 @@ export function createTagSystem({ state, scene, world, addCash, addReputation, a
         const pulse = 0.7 + 0.3 * Math.sin(now / 280);
         // Indexed loops: for-of allocates an iterator result per element until the optimizing tier runs (PERF-2).
         for (let i = 0; i < tagMaterialList.length; i += 1) tagMaterialList[i].opacity = 0.55 + 0.4 * pulse;
+        const playerX = state.player.x;
+        const playerZ = state.player.z;
         for (let i = 0; i < tags.length; i += 1) {
             const tag = tags[i];
             if (tag.collected) continue;
@@ -66,7 +67,10 @@ export function createTagSystem({ state, scene, world, addCash, addReputation, a
                 tag.handle.mesh.instanceMatrix.array[tag.handle.index * 16 + 13] = tag.y + Math.sin(now / 500 + tag.x) * 0.12;
                 tag.handle.mesh.instanceMatrix.needsUpdate = true;
             }
-            if (distanceSq(state.player.x, state.player.z, tag.x, tag.z) > 4.2 * 4.2) continue;
+            // Inline distance: a call per tag and step would box its double arguments (PERF-2).
+            const dx = playerX - tag.x;
+            const dz = playerZ - tag.z;
+            if (dx * dx + dz * dz > 4.2 * 4.2) continue;
             tag.collected = true;
             setTagVisible(tag, false);
             state.tags.push(tag.id);

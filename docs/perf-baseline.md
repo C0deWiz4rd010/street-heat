@@ -430,3 +430,82 @@ Gemessen am 2026-12-22 im Browser-Pane mit `?seed=1337&dynres=0&audiotest&mode=p
 - **Gleiche Pose mit und ohne Ausblenden** (Auto 3,5 m hinter einem 18-m-Turm in Neon Core, Spawns eingefroren): high 107 / 106, low 77 / 77, mobile 56 / 56 Calls (Ziel ±2). Ohne Ausblenden ist der Bildschirm dort fast schwarz (Dach vor der Kamera), mit Ausblenden ist das Auto auf allen drei Stufen sichtbar.
 - Build: `index-*.js` 397,95 kB (gzip 142,93; 4c: 392,82), `three-*.js` unverändert 516,08 kB.
 - Nur auf echter Hardware prüfbar: die Fragment-Kosten. Der `discard` kann auf Kachel-GPUs das frühe Z für die Stadt-Materialien abschalten; die Schleife läuft nur über `uFadeCount` (höchstens 8) Boxen.
+
+## Phase 5 (Polizei und Verkehr: Verhalten)
+
+Gemessen am 2026-12-22, headless (Node 24.17, Seed 1337) und im Browser-Pane (Calls und Dreiecke), Basis `7df6d98`.
+
+### Abnahme (`npm test`, Suite „Phase 5 acceptance“)
+
+Heat 5 über 120 s (7200 Schritte), ein Skript-Fahrer fährt mit 20 m/s eine 300 × 300 m große Runde.
+
+| Prüfung | Ziel | Gemessen |
+|---|---|---|
+| Schritte mit Cop-Überlappung über 0,3 m | ≤ 2 % | 7 von 7200 (0,1 %) |
+| Spawns im Frustum | 0 | 0 von 21 |
+| Spike-Strips getroffen (durch Kontakt entfernt) | > 0 | 8 von 10 |
+| NaN / mehr aktive Cops als erlaubt | 0 / 0 | 0 / 0 (höchstens 16 aktiv, 4 Sperren) |
+| Boxin-Screenshot im Pane | | erledigt (3 Cops vor der Einfahrt, keine Konsolenfehler) |
+
+### Allokationen (3600 Schritte, 0 GCs im Fenster)
+
+| Stand | Fahrt KB | Steady KB | mit Spawns KB |
+|---|---|---|---|
+| `7df6d98` (Phase 4d), gleiche Maschine | 212 282 | 162 804 | nicht gemessen |
+| Phase 5 vor den Allokations-Korrekturen | ≈ 213 000 | ≈ 149 700 | nicht gemessen |
+| Phase 5 | ≈ 195 000 | ≈ 136 400–138 400 | ≈ 137 200–138 500 (65 Spawns) |
+| Phase 5 nach Review-Korrekturen | nicht gemessen | ≈ 163 000–166 000 | ≈ 151 000–154 000 (61 Spawns) |
+
+Der Zuwachs nach den Korrekturen folgt aus dem geänderten Verhalten (Cops rammen einen langsamen Spieler, dadurch mehr Treffer-Effekte im Skriptlauf); die Regressionsgrenze von 170 MB hat damit wenig Luft.
+
+- **Das Ziel von ≤ 256 KB mit Spawns ist nicht erreicht** (rund 540-fach darüber), das 64-KB-Ziel aus Phase 3 auch nicht. Beide stehen als TODO-Test mit der gemessenen Zahl; die Regressionsgrenze ist 170 MB.
+- **Korrigiert:** Abstandsprüfung vor `resolveBodies` in den vier Kontakt-Schleifen, `getPoi` ohne `find`-Closure, `reputationTier` ohne `forEach`, Index-Schleifen für Scanner-Zonen, Gebäude-Deckung und Nitro-Flammen, Tag-Abstand ohne Funktionsaufruf.
+- **Harness:** Proxies, DOM-Stub, Fake-Uhr und `weaveInput` allozieren praktisch nichts. Nur das geseedete `Math.random` boxt etwa 8 B je Aufruf.
+- **Warm-up:** Nach 30 000 statt 600 Schritten Vorlauf misst derselbe Steady-Lauf ≈ 71 000 KB. Rund die Hälfte ist also Code, den V8 noch nicht fertig optimiert hat.
+- **Größte verbleibende Quellen** (Doubles, die an nicht eingebetteten Aufrufen und in Feldzugriffen mit vielen Objektformen geboxt werden): Posen und Meshes (`syncVisuals`, `applyPose`, `savePrevPoses`), Fahrzeug-Optik (`updateVehicleVisuals`, `visualizeNpc`, `updateCarVisuals`), Polizei (`update`, `policeDrive.move`/`drive`, `stepCloseCall`) und Verkehr. Die Zuordnung ist grob: Der Sampling-Heap-Profiler verändert die Optimierung (er meldete z. B. ≈ 1,8 KB je Schritt für die Graffiti-Tags, deren Entfernen an der Messung nichts ändert), und das Abschalten einzelner Systeme schwankt um ±15 MB. Weiter käme man nur, wenn Posen und Körper in typisierten Arrays lägen (SoA); das ist ein Umbau und keine kleine Änderung.
+
+### Bench-Posen headless (`runPoseBench` mit Stub-Renderer, `countDrawables`, Far-Plane wie im Renderer)
+
+`countDrawables` schätzt nur die Draws des Hauptpasses. Vergleich mit `7df6d98` unter gleichen Bedingungen.
+
+| Szene / Tier | `7df6d98` Ø / max | Phase 5 Ø / max (mit Voll-LOD-Deckel) |
+|---|---|---|
+| menu high / low / mobile | 210,3 / 218 · 189,8 / 200 · 154,8 / 165 | 201,3 / 213 · 172,8 / 183 · 155,8 / 166 |
+| core high | 168,8 / 192 | 162,4 / 184 |
+| core low | 136,9 / 175 | 138,0 / 158 |
+| core mobile | 109,8 / 115 | 117,1 / 138 |
+| docks high | 128,5 / 183 | 116,8 / 155 |
+| docks low | 103,4 / 142 | 95,1 / 125 |
+| docks mobile | 82,0 / 101 | 83,0 / 108 |
+
+- **Voll-LOD-Deckel:** `maxFullNpc` (high 8, low 3, mobile 0) lässt nur die nächsten Verkehrs- und Polizeiautos voll bauen. Ohne Deckel lag `core` bei max. 305 (high) und 271 (low).
+- **Mobile bleibt über dem Budget von 110** (`core` max 138): dort sind alle NPCs schon LOD (2 Draws), die Welt allein braucht ≈ 75 Draws. Schon `7df6d98` lag bei 115.
+- `npm test` prüft `core` und `docks` gegen 250 / 160 / 140 (Suite „Phase 5 draw budget“). Die docks-Werte hängen von der Reihenfolge des Laufs ab und schwanken um wenige Draws.
+
+### Bench-Posen im Browser-Pane (`?bench=…&mode=poses&seed=1337&dynres=0`)
+
+| Szene / Tier | Haupt-Calls Ø / max | Schatten max | Dreiecke max |
+|---|---|---|---|
+| core high / low / mobile | 156 / 190 · 132 / 161 · 102 / 131 | 59 / 9 / 0 | 48 512 / 37 582 / 33 338 |
+| docks high / low / mobile | 114 / 137 · 94 / 108 · 72 / 87 | 35 / 11 / 0 | 26 410 / 20 772 / 18 918 |
+| menu high / low / mobile | 197 / 205 · 165 / 174 · 138 / 147 | 37 / 8 / 0 | 42 036 / 38 928 / 38 564 |
+
+`core` hält das Budget auf high (250/100). Low liegt in einer Pose um einen Call darüber (161 statt 160), mobile in zwei Posen (112 und 131 statt 110).
+
+### Fairness vor und nach der Phase
+
+Ein Skript-Fahrer folgt den Straßen (Ø 15–16 m/s, bremst vor Kurven, versteckt sich nie, repariert nie), 6 Seeds, Heat wird gehalten.
+
+| Heat | Überlebenszeit Median 4d → 5 | Polizeischaden je Minute 4d → 5 |
+|---|---|---|
+| 1 | 34 → 37 s | 132 → 90 |
+| 2 | 32 → 37 s | 160 → 90 |
+| 3 | 26 → 36 s | 270 → 97 |
+| 4 | 18 → 49 s | 360 → 99 |
+| 5 | 27 → 47 s | 236 → 116 |
+
+Ohne Versteck entkommt dieser Fahrer kaum (1 von 24 Läufen, vorher ebenfalls 1 von 24). Balancing folgt in Phase 6b.
+
+### Build (`npm run build`)
+
+`index-*.js` 418,88 kB (gzip 151,91; 4d: 397,95), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,31 kB (1,56), `index-*.css` 18,40 kB (4,61).

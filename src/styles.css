@@ -1433,3 +1433,16 @@ body.hud-blur #gameOver {
 body.hud-blur #pauseOverlay {
     backdrop-filter: blur(10px);
 }
+
+/* Shown until the police shaders are compiled (main.js). */
+.loading-screen {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #111720;
+    color: #f7fbff;
+    font: 600 1.4rem system-ui, sans-serif;
+}

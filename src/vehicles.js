@@ -942,6 +942,29 @@ function revealParts(parts) {
 }
 
 /**
+ * A pooled NPC car as if freshly built: visible, LOD, beacons hidden again on unmarked cars, lights off, no
+ * body tilt.
+ */
+export function resetNpcCar(car) {
+    const parts = car.userData.parts;
+    const vis = car.userData.vis;
+    car.visible = true;
+    vis.steer = 0;
+    vis.roll = 0;
+    vis.pitch = 0;
+    vis.prevSpeed = 0;
+    vis.accel = 0;
+    parts.revealed = !parts.options.hidden;
+    if (parts.beacons) for (const mesh of parts.beacons) mesh.visible = parts.revealed;
+    if (parts.lowLights) {
+        const archetype = archetypeFor(parts.model);
+        parts.lowLights.geometry = withRandomSource(lodBuildRandom, () => lodLightGeometry(parts.model, archetype, parts.lowColors, parts.lowBeacons, parts.revealed));
+    }
+    if (parts.meshes?.tail) parts.meshes.tail.material = tailMaterial(false);
+    setCarLod(car, "low");
+}
+
+/**
  * Builds a car. Options: player (per-car paint, spinning wheels), headlightSpot (player: real SpotLight),
  * police + lightbar + hidden, bodyColor, trimColor, wheelStyle, headlightColor (NPC), lod ("full" | "low", NPC only).
  */

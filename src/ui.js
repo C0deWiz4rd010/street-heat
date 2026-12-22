@@ -1124,7 +1124,7 @@ function renderMinimap(ui, state, view) {
     const pois = world.pointsOfInterest;
     for (let i = 0; i < pois.length; i += 1) fillDot(ctx, pois[i].x, pois[i].z, pois[i].color, 4.5);
     fillDots(ctx, traffic, tok("traffic", "#e8e2ce"), 2);
-    fillDots(ctx, police, tok("red", "#ff5a4c"), 3);
+    fillPoliceDots(ctx, police);
     fillDots(ctx, roadblocks, tok("orange", "#ff9c45"), 3.5);
     for (let i = 0; i < eventPickups.length; i += 1) drawMapRing(ctx, eventPickups[i].x, eventPickups[i].z, eventPickups[i].color);
     drawHazards(ctx, hazards);
@@ -1171,6 +1171,15 @@ function fillDots(ctx, list, color, radius) {
     ctx.beginPath();
     for (let i = 0; i < list.length; i += 1) pathDot(ctx, list[i].x, list[i].z, radius);
     ctx.fill();
+}
+
+/** Cops are red; an unrevealed unmarked car looks like any other traffic (POL-9). */
+function fillPoliceDots(ctx, police) {
+    for (let i = 0; i < police.length; i += 1) {
+        const agent = police[i];
+        if (agent.revealed === false) fillDot(ctx, agent.x, agent.z, tok("traffic", "#e8e2ce"), 2);
+        else fillDot(ctx, agent.x, agent.z, tok("red", "#ff5a4c"), 3);
+    }
 }
 
 function fillDot(ctx, x, z, color, radius) {

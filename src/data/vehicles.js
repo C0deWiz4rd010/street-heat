@@ -344,11 +344,21 @@ export function policeModelFor(unitType, heat = 0, rng = Math.random) {
     const looks = POLICE_LOOKS[unitType] ?? POLICE_LOOKS.patrol;
     const eligible = looks.filter((look) => (look.minHeat ?? 0) <= heat);
     const look = pickFrom(eligible.length ? eligible : looks, rng);
+    return policeModel(unitType, look, look.color ?? pickFrom(look.colors, rng));
+}
+
+/** Every police car that can appear: one per look and paint colour (shader prewarm, car pool). */
+export function allPoliceModels() {
+    return Object.entries(POLICE_LOOKS).flatMap(([unitType, looks]) =>
+        looks.flatMap((look) => (look.colors ?? [look.color]).map((color) => policeModel(unitType, look, color))));
+}
+
+function policeModel(unitType, look, color) {
     return {
         ...look,
         id: `police-${unitType}-${look.id}`,
         unitType,
-        color: look.color ?? pickFrom(look.colors, rng),
+        color,
         features: [...(look.features ?? [])],
     };
 }
