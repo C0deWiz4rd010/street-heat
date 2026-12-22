@@ -122,6 +122,7 @@ const input = createInput({
     onRestart: () => {
         if (inRun(state.screen) || state.screen === "results") runtime.reset();
     },
+    restartNeedsHold: () => inRun(state.screen),
     onSwitchCar: (index) => runtime.switchCar(index),
     onUserGesture: () => audio.unlock(),
     menuActive: () => menuScope() !== null,
@@ -323,6 +324,7 @@ function animate(now = performance.now()) {
     if (flight?.frame(rawDt)) flight = null;
     const activeInput = flight?.input ?? input;
     input.update(dt);
+    state.restartHold = input.restartHold;
     state.tip = onboarding.update(state, dt);
     runtime.update(dt, activeInput);
     if (state.screen === "garage") garagePreview.update(dt, CAR_MODELS[state.playerModelIndex], currentLook(state));

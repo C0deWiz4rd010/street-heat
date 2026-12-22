@@ -5,11 +5,12 @@ import { armorDamageFactor } from "../economy.js";
 import { clamp, lerp, wrapAngle } from "../util/math.js";
 import { createContact, propContact, pushOutCar, setCarCircles } from "../world/collision.js";
 import { replaceCarModel } from "../vehicles.js";
-import { showGameOver } from "../ui.js";
 import { inRun, isSimulating } from "../core/screens.js";
 import { random } from "../core/rng.js";
 
 const NO_STICK = { x: 0, y: 0 };
+// Below this share of the maximum health there is no passive regeneration.
+const REGEN_FLOOR = 0.25;
 // Drift points per banked score payout.
 const DRIFT_BANK_STEP = 12;
 // Drift gain per radian of slip beyond driftSlipAngle, capped at DRIFT_ANGLE_MAX_SCALE (DRIVE-3):
@@ -83,11 +84,9 @@ export function createPlayerSystem({
     playerCar,
     getMaxHealth,
     notify,
-    setScreen,
+    endRun,
     audio,
     persistProfile,
-    flushProfile,
-    ui,
     updateWanted,
     effects,
     sharedMaterials,
@@ -364,8 +363,9 @@ export function createPlayerSystem({
         if (player.regenCooldown > 0) return;
         const maxHp = getMaxHealth();
         if (player.health >= maxHp) return;
-        // Slow regen, faster when heat is clear and not at critical HP
-        const regenRate = state.wanted.level === 0 ? 1.1 : 0.3;
+        // Slow regen (a bit faster with clear heat); a badly damaged car does not heal by itself (GP-EXPL-GARAGE).
+        if (player.health < maxHp * REGEN_FLOOR) return;
+        const regenRate = state.wanted.level === 0 ? 0.4 : 0.3;
         player.health = Math.min(maxHp, player.health + regenRate * dt);
     }
 
@@ -394,14 +394,7 @@ export function createPlayerSystem({
                 return;
             }
             state.player.health = 0;
-            state.running = false;
-            setScreen("results");
-            audio?.gameOver();
-            state.stats.newRecord = Math.round(state.score) > state.bestScore;
-            state.bestScore = Math.max(state.bestScore, Math.round(state.score));
-            persistProfile();
-            flushProfile();
-            showGameOver(ui, state);
+            endRun("wrecked");
         }
     }
 
@@ -421,7 +414,7 @@ export function createPlayerSystem({
         state.provoke.active = 20;
         state.provoke.fxTimer = 0.4;
         spawnPopup("PROVOKE", "drift");
-        notify("Provoziert. Heat +1, Multiplikator +0.5 für 20s, Cash x1.5.", { duration: 2.2, key: "provoke" });
+        notify("Provoziert. Heat +1, Multiplikator +0.5 für 20s, Cash-Pickups x1.5.", { duration: 2.2, key: "provoke" });
     }
 
     function addSkidMark() {

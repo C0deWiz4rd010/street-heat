@@ -1,5 +1,6 @@
 import { CAR_MODELS, CONFIG, POLICE_UNITS } from "../config.js";
 import { seesTarget } from "../ai/police.js";
+import { PLAYER_CONTACT_SHARE } from "../game/run.js";
 import { assignRoles, pickSirenTargets, rearQuarterSide } from "../ai/policeRoles.js";
 import { createPoliceDriver } from "./policeDrive.js";
 import { createPolicePool } from "./policePool.js";
@@ -58,6 +59,8 @@ export function createPoliceSystem({
     notify,
     isInEscapeCover,
     updateWanted,
+    reportRam = () => {},
+    isHiding = () => false,
     sharedMaterials,
     scene,
     camera,
@@ -149,10 +152,10 @@ export function createPoliceSystem({
         const visibilityFactor = getPoliceVisibilityFactor();
         retiredAgents.length = 0;
         state.wanted.emp = Math.max(0, state.wanted.emp - dt);
+        state.wanted.intel = Math.max(0, state.wanted.intel - dt);
         // Heat 0 keeps a few patrol cars on the streets; they join the chase when heat rises.
         const units = state.wanted.level > 0 ? heatTier.police + state.wanted.bonusUnits : CONFIG.police.patrolUnits;
-        const demand = units - (state.wanted.emp > 0 ? 6 : 0);
-        const targetPolice = clamp(demand, 0, CONFIG.police.maxCount);
+        const targetPolice = clamp(units, 0, CONFIG.police.maxCount);
         // Frozen spawns (bench/steady-state tests): the cop count stays as it is.
         if (!state.spawnsFrozen) {
             stepSpawnQueue(dt, targetPolice);
@@ -194,6 +197,15 @@ export function createPoliceSystem({
                 agent.losTimer = 0.2 + random() * 0.1;
             }
             const unit = POLICE_UNITS[agent.unitType] ?? POLICE_UNITS.patrol;
+            if (agent.stunned > 0) {
+                // Dead in the water (EMP): no sight, no driving; still a solid body.
+                agent.stunned = Math.max(0, agent.stunned - dt);
+                agent.speed = 0;
+                agent.los = false;
+                agent.losTimer = 0;
+                collidePlayer(agent, unit);
+                continue;
+            }
             // Cops only pursue what they can see; hiding behind buildings works.
             const sees = !agent.leaving && state.wanted.level > 0 && agent.blindTimer <= 0 && agent.los && dist < sight;
             if (dist < 34 * visibilityFactor && sees) near = true;
@@ -256,9 +268,14 @@ export function createPoliceSystem({
 
         if (state.wanted.level > 0 && !near) {
             // Phase 5.4: decay delay scales with heat level
+            // Hiding in the safehouse doubles the pace, an EMP halves it for a while.
+            const hiding = isHiding();
+            // Progress made in a hideout is not natural decay: it ends a running clean escape.
+            if (hiding && state.cleanEscape) state.cleanEscape.active = false;
+            const rate = (hiding ? CONFIG.police.hideoutDecayRate : 1) * (state.wanted.emp > 0 ? CONFIG.police.empDecayRate : 1);
             const decayStep = stepHeatDecay({
                 decay: state.wanted.decay,
-                dt,
+                dt: dt * rate,
                 level: state.wanted.level,
                 covered: isInEscapeCover(state.player.x, state.player.z),
                 baseDelay: CONFIG.police.decayDelay,
@@ -270,7 +287,7 @@ export function createPoliceSystem({
                 state.miniPursuitTimer = 0;
                 startPressureWave();
             }
-            if (decayStep.drop) updateWanted(state.wanted.level - 1);
+            if (decayStep.drop) updateWanted(state.wanted.level - 1, hiding ? "safehouse" : "decay");
         } else {
             state.wanted.decay = 0;
             state.miniPursuitTimer = 0;
@@ -306,7 +323,7 @@ export function createPoliceSystem({
         const closest = stepZoneVisit(visit, CLOSE_CALL, player, dx, dz, vx, vz, touched || agent.leaving);
         if (closest < 0 || agent.leaving || agent.revealed === false || state.wanted.level <= 0 || agent.closeCooldown > 0) return;
         agent.closeCooldown = 2.5;
-        const contactDist = (agent.radius + (player.radius ?? CONFIG.player.radius)) * 0.91;
+        const contactDist = (agent.radius + (player.radius ?? CONFIG.player.radius)) * PLAYER_CONTACT_SHARE;
         const closeness = zoneCloseness(closest, contactDist, CLOSE_CALL.enter);
         state.stats.closeCalls += 1;
         state.lifetime.closeCalls += 1;
@@ -327,7 +344,7 @@ export function createPoliceSystem({
         const player = state.player;
         const playerModel = CAR_MODELS[state.playerModelIndex];
         const playerMass = playerModel.mass ?? 1.0;
-        const contactDist = (agent.radius + (player.radius ?? CONFIG.player.radius)) * 0.91;
+        const contactDist = (agent.radius + (player.radius ?? CONFIG.player.radius)) * PLAYER_CONTACT_SHARE;
         // Most cops are nowhere near: decided here, without passing doubles into a call (PERF-2).
         const gapX = player.x - agent.x;
         const gapZ = player.z - agent.z;
@@ -338,7 +355,7 @@ export function createPoliceSystem({
         agent.z += contact.az;
         agent.bumped = true;
         nudgePlayer(world, player, contact.bx, contact.bz);
-        if (agent.leaving || agent.cooldown > 0) return true;
+        if (agent.leaving || agent.cooldown > 0 || agent.stunned > 0) return true;
 
         // The normal points from the cop toward the player; negative relVn means they are closing in.
         const cnx = contact.nx;
@@ -349,6 +366,9 @@ export function createPoliceSystem({
         if (relVn >= 0) return true;
 
         agent.cooldown = 0.9;
+        // Ramming is the player's doing: fast into the cop, more than twice as fast as the cop came at him.
+        const playerInto = -(player.vx * cnx + player.vz * cnz);
+        if (playerInto > CONFIG.police.ramSpeed && playerInto > 2 * (policeVx * cnx + policeVz * cnz)) reportRam();
         const playerSpeedMag = player.speedMag ?? Math.abs(player.speed);
         const copSpeed = agent.speed;
         const agentMass = unit.mass;
@@ -371,7 +391,7 @@ export function createPoliceSystem({
 
         const impactSpeed = -relVn;
         // Raw hit; armor is applied once, in player.damage (BAL-ARMOR-1).
-        const crashDamage = impactSpeed * unit.damageFactor * (agentMass / playerMass) * 0.5;
+        const crashDamage = impactSpeed * unit.damageFactor * (agentMass / playerMass) * 0.5 * CONFIG.police.contactDamageByHeat[state.wanted.level];
         if (crashDamage > 0.5) {
             damagePlayer(crashDamage, "crash");
             crashFx(impactSpeed / 14, { x: agent.x, z: agent.z });
@@ -386,10 +406,10 @@ export function createPoliceSystem({
         if (agent.unitType === "motorcycle" && playerSpeedMag > 10 && playerMass >= 1.2 && state.wanted.level >= 2) {
             retiredAgents.push(agent);
             const bounty = 30 + state.wanted.level * 15;
-            addCash(bounty);
+            const paid = addCash(bounty);
             addScore(80 + state.wanted.level * 25);
-            spawnPopup(`BOUNTY +$${bounty}`, "bounty");
-            notify(`Motorrad-Einheit ausgeschaltet. Kopfgeld +$${bounty}.`, { duration: 1.6, key: "bounty" });
+            spawnPopup(`BOUNTY +$${paid}`, "bounty");
+            notify(`Motorrad-Einheit ausgeschaltet. Kopfgeld +$${paid}.`, { duration: 1.6, key: "bounty" });
         } else if (agent.unitType === "motorcycle" && playerSpeedMag > 14) {
             retiredAgents.push(agent);
             notify("Motorrad-Einheit ausgeschaltet.", { duration: 1.2, key: "bounty" });
@@ -526,7 +546,22 @@ export function createPoliceSystem({
         police.splice(index, 1);
     }
 
-    /** EMP: removes every cop within `radius` of (x, z); returns how many. */
+    /** EMP: every cop within `radius` of (x, z) stands dead for CONFIG.police.stunSeconds; returns how many. */
+    function stun(x, z, radius) {
+        let stunned = 0;
+        for (let i = 0; i < police.length; i += 1) {
+            const agent = police[i];
+            if (distanceSq(x, z, agent.x, agent.z) >= radius * radius) continue;
+            agent.stunned = CONFIG.police.stunSeconds;
+            agent.speed = 0;
+            agent.state = "search";
+            agent.searchNode = -1;
+            stunned += 1;
+        }
+        return stunned;
+    }
+
+    /** Tests and measurements: takes every cop within `radius` of (x, z); returns how many. */
     function disable(x, z, radius) {
         let disabled = 0;
         for (let i = police.length - 1; i >= 0; i -= 1) {
@@ -600,5 +635,5 @@ export function createPoliceSystem({
         seen.t = clock;
     }
 
-    return { update, scramble, reset, disable, report, spawn: spawnPolice, prewarm: pool.prewarm };
+    return { update, scramble, reset, stun, disable, report, spawn: spawnPolice, prewarm: pool.prewarm };
 }

@@ -548,3 +548,91 @@ Calls und Dreiecke sind gleich wie in Phase 5, mit einer Ausnahme: `docks high` 
 ### Build (`npm run build`)
 
 `index-*.js` 430,94 kB (gzip 156,31; Phase 5: 418,88 / 151,91), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,29 kB (1,55), `index-*.css` 18,40 kB (4,61).
+
+## Phase 6b (Run-Loop „Eine Nacht“, Heat, Exploits)
+
+Gemessen am 2026-12-22 (Node 24.17, Seed 1337 bzw. 1–6), Vergleich mit Phase 6a (`0dfbeb3`).
+
+### Allokationen (3600 Schritte, 0 GCs im Fenster), neue Messweise
+
+| Fahrt KB | Steady KB | mit Spawns KB |
+|---|---|---|
+| 183 896 | 222 208 | 272 500 |
+
+**Nicht mit den Werten früherer Phasen vergleichbar.** Der Messprozess läuft jetzt mit `--no-concurrent-recompilation` und 128 MB Young Generation. Vorher hing das Ergebnis davon ab, wann der im Hintergrund optimierte Code fertig war, also von Maschine und Last (Steady 6a: 163–168 MB hier, 177 MB auf dem CI-Runner). Synchron wiederholt sich der Wert auch unter Last auf 0,01 %. Er ist höher, weil der unoptimierte Code länger läuft. Phase 6a kommt mit derselben Messweise auf 283 300 (Steady) und 259 820 (Spawns). Regressionsgrenzen: 230 und 285 MB.
+
+Die TODO-Ziele (64 KB und 256 KB) bleiben offen.
+
+### Bench-Posen im Browser-Pane (`?bench=…&mode=poses&seed=1337&dynres=0&audiotest`)
+
+Alle 9 Kombinationen, Konsole ohne Fehler.
+
+| Szene / Tier | Haupt-Calls Ø / max | Schatten max | Dreiecke max |
+|---|---|---|---|
+| core high / low / mobile | 172 / 196 · 142 / 160 · 112 / 126 | 51 / 10 / 0 | 46 992 / 38 838 / 33 096 |
+| docks high / low / mobile | 135 / 162 · 107 / 129 · 85 / 108 | 39 / 11 / 0 | 28 194 / 22 342 / 20 982 |
+| menu high / low / mobile | 195 / 203 · 163 / 172 · 136 / 145 | 35 / 8 / 0 | 42 036 / 38 928 / 38 564 |
+
+- `core` high und low sowie `docks` halten das Budget. `core` mobile liegt mit max 126 weiter über 110 (6a: 131).
+- `docks` high hat mehr Calls als in 6a (max 137 → 162, unter dem Budget von 250). Die Ursache ist nicht untersucht; die Szene wird durch die neuen Regeln anders simuliert.
+
+### HUD im Browser-Pane
+
+Geprüft bei 1024 × 768, 1280 × 720 und 375 × 812: Beute, Bust-Leiste, GESEHEN/SUCHE, R-Hinweis, Ergebnis-Screen. Dabei behoben:
+- Bei 1024 px schob die Mittelleiste die rechte Spalte aus dem Fenster. Sie bricht jetzt um, die Beute steht unter dem Autonamen.
+- Bei 375 px waren „TOTALSCHADEN“ und der Fahndungstext abgeschnitten.
+
+Offen für Phase 7: Bei 1024 px stapeln sich die Chips bis in die Bildmitte, mobil liegen die Touch-Buttons über der Minimap.
+
+### Balance-Änderungen
+
+| Wert | 6a | 6b |
+|---|---|---|
+| `decayDelay` | 7 s | 6 s |
+| `searchDistance` | 38 m | 36 m |
+| Polizei bei Heat 2 / 3 | 4 / 7 | 3 / 6 |
+| Kontaktschaden nach Heat 0–5 (`contactDamageByHeat`) | – | 0,35 / 0,35 / 0,35 / 0,65 / 0,95 / 1,3 |
+| Schaden durch Verkehrsunfälle je m/s | 0,48 | 0,34 |
+| Verkehrsunfall hebt die Heat höchstens auf | 5 | 2 (`crashHeatCap`) |
+| Rammen zählt ab | 6 m/s | 9 m/s und mehr als doppelt so schnell wie der Cop |
+
+Die letzten drei Zeilen kamen nach dem Review dazu: In einer Verfolgung sieht fast immer ein Cop jeden Blechschaden, und jeder gab alle 10 s +1 Heat. Auch Läufe ab Heat 1 landeten dadurch meist bei Heat 5.
+
+### Fairness (`node scripts/fairness.mjs . <seed> [--clean]`, Seeds 1–6, max. 180 s)
+
+Median der Überlebenszeit in s und Schaden in Cop-Nähe je Minute, jeweils 6a → 6b. „Halten“ hält das Heat-Level, „Flucht“ versucht es abzuschütteln.
+
+| Modus / Heat | Mit Verkehr: Zeit | Mit Verkehr: Cop-Schaden | `--clean`: Zeit | `--clean`: Cop-Schaden |
+|---|---|---|---|---|
+| Halten 1 | 37 → 67 | 90 → 49 | 175 → 122 | 24 → 33 |
+| Halten 2 | 37 → 52 | 90 → 77 | 175 → 127 | 27 → 47 |
+| Halten 3 | 36 → 30 | 97 → 98 | 147 → 94 | 45 → 72 |
+| Halten 4 | 48 → 37 | 99 → 130 | 127 → 60 | 66 → 119 |
+| Halten 5 | 44 → 36 | 116 → 100 | 76 → 61 | 83 → 117 |
+| Flucht 1 | 49 → 40 | 77 → 49 | 16 → 10 | 22 → 69 |
+| Flucht 2 | 43 → 52 | 68 → 38 | 23 → 22 | 5 → 42 |
+| Flucht 3 | 42 → 40 | 103 → 82 | 59 → 47 | 42 → 107 |
+| Flucht 4 | 41 → 37 | 129 → 100 | 90 → 68 | 30 → 100 |
+
+Entkommen (von je 24 Fluchtläufen): mit Verkehr 1 → 3, `--clean` 18 → 9.
+
+**Endstand nach der letzten Balance-Änderung** (mit Verkehr, Seeds 1–6; vorher = Tabelle oben, rechte Werte):
+
+| Modus / Heat | Überlebenszeit Median vorher → Endstand | Entkommen vorher → Endstand |
+|---|---|---|
+| Halten 1 / 2 / 3 / 4 / 5 | 72 / 53 / 30 / 38 / 36 → 70 / 49 / 63 / 53 / 47 s | – |
+| Flucht 1 | 42 → 26 s (früher entkommen) | 1 → 5 von 6 |
+| Flucht 2 | 54 → 76 s | 1 → 3 von 6 |
+| Flucht 3 | 43 → 65 s | 1 → 2 von 6 |
+| Flucht 4 | 39 → 59 s | 0 → 0 von 6 |
+
+Sechs Seeds je Zeile sind wenig, einzelne Mediane schwanken stark.
+
+**Nicht erreicht** (die Punkte 1 und 2 beschreiben den Stand der oberen Tabelle):
+- Mit Verkehr stirbt der Bot weiter nach 30–70 s.
+- Ab Heat 3 ist die Polizei härter als vorher, ohne Verkehr auch bei Heat 1–2. Die Flucht ohne Verkehr gelingt deutlich seltener.
+- Die Nacht-Boni auf Events (`nightBonus` 1,22) sind nicht neu abgestimmt. Das gehört zum Economy-Durchgang.
+
+### Build (`npm run build`)
+
+`index-*.js` 440,41 kB (gzip 160,41; 6a: 430,94 / 156,31), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,31 kB (1,56), `index-*.css` 19,24 kB (4,80).

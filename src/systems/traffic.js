@@ -44,6 +44,8 @@ const NEAR_MISS_EXIT = 3.5;
 const YIELD_RANGE = 20;
 const YIELD_WIDTH = 6;
 const YIELD_HOLD = 1.2;
+// Damage of a crash with a civilian car per m/s of closing speed (at equal mass).
+const TRAFFIC_DAMAGE = 0.34;
 const YIELD_SPEED = 2.5;
 const YIELD_RATE = 2.5;
 const YIELD_MAX = 3;
@@ -450,7 +452,7 @@ export function createTrafficSystem({
         const impactSpeed = Math.abs(relVn);
         if (impactSpeed > 2.5) {
             const sideHit = Math.abs(cross) > 0.7 ? 1.35 : 1;
-            damagePlayer(impactSpeed * 0.48 * (trafficMass / playerMass) * sideHit, "crash");
+            damagePlayer(impactSpeed * TRAFFIC_DAMAGE * (trafficMass / playerMass) * sideHit, "crash");
             crashFx(impactSpeed / 14, { x: car.x, z: car.z });
             state.cameraShake = Math.min(0.85, impactSpeed * 0.045);
             spawnParticle((player.x + car.x) * 0.5, (player.z + car.z) * 0.5, "#ffb14c", 18);

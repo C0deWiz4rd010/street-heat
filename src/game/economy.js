@@ -62,18 +62,30 @@ export function createEconomy(ctx) {
         systems.profile.persistProfile();
     }
 
-    function addCash(amount) {
-        if (!amount) return 0;
-        let multiplier = inRun(state.screen) ? state.district?.cashMultiplier ?? 1 : 1;
-        if (inRun(state.screen) && state.district) {
+    /**
+     * Earnings. What the night brings in is loot (state.run.loot), lost on a bust and banked at the safehouse or
+     * at dawn. `secured` goes straight to the bank: one-time rewards (contracts, achievements) that would
+     * otherwise be gone for good after a bust, since they are marked as paid at once. Those are paid exactly as
+     * announced; the district, reputation and provoke boosts apply to loot only (`source` "pickup" for provoke).
+     */
+    function addCash(amount, { secured = false, source = "" } = {}) {
+        // Nothing is earned after the night has ended.
+        if (!amount || (!secured && !state.running)) return 0;
+        const boosted = !secured && inRun(state.screen);
+        let multiplier = boosted ? state.district?.cashMultiplier ?? 1 : 1;
+        if (boosted && state.district) {
             multiplier *= 1 + reputationTier(state.reputation[state.district.id] ?? 0).tier.cashBonus;
         }
-        // Phase 6.1: provoke cash boost on pickups
-        if ((state.provoke?.active ?? 0) > 0) multiplier *= 1.5;
+        // Provoke boosts cash pickups only (GP-EXPL-PROVOKE).
+        if (source === "pickup" && (state.provoke?.active ?? 0) > 0) multiplier *= 1.5;
         const gained = Math.round(amount * multiplier);
-        state.cash += gained;
         state.stats.cashEarned += gained;
-        systems.profile.persistProfile();
+        if (secured) {
+            state.cash += gained;
+            systems.profile.persistProfile();
+        } else {
+            state.run.loot += gained;
+        }
         return gained;
     }
 
@@ -112,7 +124,7 @@ export function createEconomy(ctx) {
         if (!state.contract.claimed && state.contract.progress >= contract.target) {
             state.contract.completed = true;
             state.contract.claimed = true;
-            addCash(contract.reward);
+            addCash(contract.reward, { secured: true });
             notify(`Contract abgeschlossen: ${contract.label}. +$${contract.reward}`, { priority: "critical", duration: 2.6, key: "contract" });
             audio?.mission();
         }
@@ -122,12 +134,11 @@ export function createEconomy(ctx) {
             if (getLifetimeMetric(achievement.metric) >= achievement.target) {
                 state.achievements.push(achievement.id);
                 state.stats.unlocked.push(achievement.label);
-                addCash(achievement.reward);
+                addCash(achievement.reward, { secured: true });
                 notify(`Achievement: ${achievement.label}. +$${achievement.reward}`, { priority: "critical", duration: 3, key: `achievement:${achievement.id}` });
                 audio?.achievement();
             }
         }
-        systems.profile.persistProfile();
     }
 
     function getRunMetric(metric) {

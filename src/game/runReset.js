@@ -1,10 +1,12 @@
-import { CAR_MODELS, CONFIG, WEATHER_MODES } from "../config.js";
+import { resetHelicopter } from "../ai/helicopter.js";
+import { CAR_MODELS, CONFIG, HEAT_TIERS, WEATHER_MODES } from "../config.js";
 import { maxHealth } from "../economy.js";
 import { renderHud } from "../ui.js";
 import { resetNight } from "../systems/night.js";
 import { currentLook } from "../state.js";
 import { replaceCarModel } from "../vehicles.js";
 import { getDistrictAt } from "./queries.js";
+import { newRun } from "./run.js";
 import { RIDE_HEIGHT } from "./presentation.js";
 
 /**
@@ -14,6 +16,8 @@ import { RIDE_HEIGHT } from "./presentation.js";
 export function resetRunState(state, spawn) {
     state.score = 0;
     state.running = true;
+    state.runStartBest = state.bestScore;
+    state.run = newRun();
     state.player.x = spawn.x;
     state.player.z = spawn.z;
     state.player.rotation = spawn.rotation;
@@ -34,13 +38,17 @@ export function resetRunState(state, spawn) {
     state.player.inShortcut = false;
     state.player.lastChanceUsed = false;
     state.player.regenCooldown = 0;
+    state.player.damageTimer = 0;
+    state.player.skidX = Infinity;
+    state.player.skidZ = Infinity;
+    state.lastTurnInput = 0;
     state.popup = { text: "", timer: 0, type: "normal" };
     state.nearMiss = { count: 0, timer: 0, streak: 0, streakTimer: 0 };
     state.nearestPoliceDistance = Infinity;
     state.nearestPoliceClosing = 0;
     state.nearestPoliceId = null;
     state.provoke = { cooldown: 0, active: 0, fxTimer: 0 };
-    state.cleanEscape = { elapsed: 0, active: false, crashes: 0 };
+    state.cleanEscape = { elapsed: 0, active: false, spent: false, crashes: 0 };
     state.policeAssignmentTimer = 0;
     state.miniPursuitTimer = 0;
     state.wallSlide = 0;
@@ -48,11 +56,24 @@ export function resetRunState(state, spawn) {
     state.wanted.status = "CLEAR";
     state.wanted.decay = 0;
     state.wanted.emp = 0;
+    state.wanted.intel = 0;
+    state.wanted.tier = HEAT_TIERS[0].name;
+    state.wanted.clock = 0;
+    state.wanted.speeding = 0;
+    state.wanted.ramCooldown = 0;
+    state.wanted.crashCooldown = 0;
+    state.wanted.crashLog = [];
+    state.wanted.bonusUnits = 0;
+    state.wanted.bonusTimer = 0;
+    state.wanted.lastSeen = { x: 0, z: 0, vx: 0, vz: 0, t: -1 };
     state.combo.chain = 0;
     state.combo.multiplier = 1;
     state.combo.timer = 0;
     state.combo.driftBank = 0;
     state.combo.driftScore = 0;
+    state.combo.best = 0;
+    state.combo.maxTimer = 0;
+    resetHelicopter(state.helicopter);
     state.stats.pickups = 0;
     state.stats.missions = 0;
     state.stats.missionsLowHeat = 0;
@@ -68,7 +89,6 @@ export function resetRunState(state, spawn) {
     state.stats.breakdown = { drift: 0, nearMiss: 0, pickups: 0, props: 0, missions: 0, events: 0, escape: 0, other: 0 };
     state.stats.tagsRun = 0;
     state.garageCooldown = 0;
-    state.safehouseCooldown = 0;
     state.safehouseBribeCooldown = 0;
     state.atGarage = false;
     state.roadblockCooldown = 0;
@@ -83,6 +103,7 @@ export function resetRunState(state, spawn) {
     state.weather.label = WEATHER_MODES.clear.label;
     state.weather.timer = 28;
     state.weather.intensity = 0;
+    state.weather.wetness = 0;
     resetNight(state.time);
     state.district = getDistrictAt(spawn.x, spawn.z);
 }
@@ -95,6 +116,10 @@ export function createRunReset(ctx) {
     function reset(options = {}) {
         // Run start: the central boulevard crossing (world/anchors.js playerSpawn).
         const spawn = world.anchors.playerSpawn;
+        // Restarting (or leaving through the menu) gives up what was not banked.
+        const forfeited = state.run.loot;
+        // The abandoned run's score still counts for the record.
+        state.bestScore = Math.max(state.bestScore, Math.round(state.score));
         resetRunState(state, spawn);
         screens.set(options.showMenu ? "menu" : "playing");
         systems.economy.rollContract();
@@ -105,6 +130,7 @@ export function createRunReset(ctx) {
         // Toasts of the last run are gone; the greeting is the first one.
         notifier.clear();
         notify(options.showMenu ? "Wähle einen Run oder prüfe die Garage." : "Direkt im Spiel. Fahre los.", { duration: 2.8, key: "run" });
+        if (forfeited > 0) notify(`Neustart: $${forfeited} Beute verfallen.`, { priority: "critical", duration: 3, key: "forfeit" });
         systems.missions.clearBoss();
 
         replaceCarModel(playerCar, CAR_MODELS[state.playerModelIndex], sharedMaterials);

@@ -29,6 +29,8 @@ const { POIS, UPGRADES, CAR_MODELS } = await load("src/config.js");
 const { LOOK_GROUPS } = await load("src/data/looks.js");
 const { state, runtime, world } = game;
 const entities = runtime.entities;
+// The script teleports and parks among cops: the arrest is off until the run loop part at its end.
+runtime.setBustEnabled?.(false);
 
 const TOTAL_STEPS = 5400;
 const CHECKPOINT = 300;
@@ -76,6 +78,7 @@ function snapshot() {
         upgrades: state.carUpgrades,
         looks: state.carLooks,
         unlocks: state.unlocks,
+        run: state.run ?? null,
         cars: [state.playerModelIndex, state.unlockedCars],
         achievements: state.achievements,
         lifetime: state.lifetime,
@@ -93,7 +96,7 @@ function snapshot() {
         cleanEscape: state.cleanEscape,
         nearMiss: state.nearMiss,
         popup: state.popup,
-        prompts: [state.actionPrompt, state.cameraShake, state.atGarage, state.garageCooldown, state.safehouseCooldown, state.safehouseBribeCooldown, state.roadblockCooldown, state.cameraMode],
+        prompts: [state.actionPrompt, state.cameraShake, state.atGarage, state.garageCooldown, state.safehouseBribeCooldown, state.roadblockCooldown, state.cameraMode],
         sirens: [state.nearestPoliceDistance, state.nearestPoliceClosing, state.wallSlide],
         race: race ? [race.timer, race.player.index, race.order.length, pick(race.racers, ["x", "z", "speed", "index", "finished"])] : null,
         police: pick(entities.police, ["x", "z", "rotation", "speed", "unitType", "state", "leaving"]),
@@ -345,7 +348,7 @@ function debris() {
 }
 
 function events() {
-    for (let round = 0; round < 16; round += 1) {
+    for (let round = 0; round < 30; round += 1) {
         // Another district each round: its event weights decide what spawns.
         const spots = world.anchors.eventSpots;
         place(spots[(round * 97) % spots.length]);
@@ -359,7 +362,7 @@ function events() {
             tick(10);
             continue;
         }
-        if (event.barriers) mark("closure");
+        if (event.kind === "closure") mark("closure");
         place(event);
         tick(20);
         if (state.race?.active) driveRace(false);
@@ -442,6 +445,29 @@ function gameOver() {
     tick(100);
 }
 
+/** Phase 6b: loot banked at the safehouse, then an arrest and a restart. */
+function runLoop() {
+    healthUp = true;
+    runtime.startRun();
+    // Parked in the safehouse ring at heat 0 with loot in the trunk.
+    runtime.setHeat(0);
+    state.run.loot = 800;
+    place(poi("safehouse"));
+    press("e", 5);
+    if (state.run.banked > 0) mark("bank");
+    runtime.setBustEnabled?.(true);
+    runtime.setHeat(3);
+    state.run.loot = 300;
+    place(world.anchors.playerSpawn);
+    for (let i = 0; i < 40 && state.running; i += 1) {
+        // Two cops pulled right onto the standing car.
+        entities.police.slice(0, 2).forEach((agent, index) => Object.assign(agent, { x: state.player.x + (index ? -2.5 : 2.5), z: state.player.z, speed: 0, leaving: false }));
+        tick(10, {});
+    }
+    if (state.run.result === "busted") mark("bust");
+    runtime.startRun();
+}
+
 driving();
 garage();
 missionRuns(state.stats.missions + 3);
@@ -461,6 +487,7 @@ while (steps < TOTAL_STEPS) {
     if (steps % 400 === 0) runtime.setHeat((steps / 400) % 6);
     tick(Math.min(TOTAL_STEPS - steps, 100 - (steps % 100) || 100));
 }
+runLoop();
 runtime.resetProfile();
 tick(30);
 const final = fnv1a(serialize(snapshot()));

@@ -78,12 +78,13 @@ export function createTagSystem({ state, scene, world, addCash, addReputation, a
             const district = districtById(tag.districtId);
             const owned = tags.filter((entry) => entry.districtId === tag.districtId && entry.collected).length;
             addScore(150, false, "other");
-            const cash = addCash(40);
+            // Secured: a tag counts once and is saved at once, so its reward must not be lost with the loot.
+            const cash = addCash(40, { secured: true });
             addReputation(tag.districtId, REPUTATION_GAINS.tag);
             spawnParticle(tag.x, tag.z, district?.color ?? "#ffffff", 14);
             notify(`Graffiti-Tag ${owned}/${TAGS_PER_DISTRICT} in ${district?.name}. +$${cash}`, { priority: "flavor", duration: 1.8, key: "tag" });
             if (owned === TAGS_PER_DISTRICT) {
-                addCash(500);
+                addCash(500, { secured: true });
                 addReputation(tag.districtId, REPUTATION_GAINS.tagSet);
                 spawnPopup(`${district?.name.toUpperCase()} KOMPLETT`, "bounty");
                 notify(`Alle Tags in ${district?.name} gesprüht! Bonus +$500.`, { duration: 3.5, key: "tag" });

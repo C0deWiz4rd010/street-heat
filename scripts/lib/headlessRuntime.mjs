@@ -132,10 +132,13 @@ export function weaveInFreshProcess(seed = HEADLESS_SEED, steps = 900) {
     return JSON.parse(output);
 }
 
-/** Allocation baseline in a fresh process with a 64 MB young generation (see headlessAllocRun.mjs). */
+/** Allocation baseline in a fresh process (see headlessAllocRun.mjs). */
 export function allocInFreshProcess(seed = HEADLESS_SEED, scenario = "drive") {
     const script = fileURLToPath(new URL("./headlessAllocRun.mjs", import.meta.url));
-    const flags = ["--expose-gc", "--max-semi-space-size=64", "--min-semi-space-size=64"];
+    // Synchronous JIT: with background compilation the result depends on how early the optimized code arrives,
+    // so on the machine and its load (165 MB here, 177 MB on the CI runner). This way it repeats within 0.01 %.
+    // The unoptimized phase lasts longer, hence larger numbers and a 128 MB young generation (no GC in a window).
+    const flags = ["--expose-gc", "--max-semi-space-size=128", "--min-semi-space-size=128", "--no-concurrent-recompilation"];
     const output = execFileSync(process.execPath, [...flags, script, String(seed), scenario], { encoding: "utf8" });
     return JSON.parse(output);
 }

@@ -26,9 +26,13 @@ Street Heat ist ein Neon-Noir-Fluchtspiel im Browser, gebaut mit Three.js und Vi
 | Garage | G | L3 | – |
 | Kamera nah / normal / weit | C | Back | – |
 | Pause | P oder Esc | Start | – |
-| Auto wechseln (freigeschaltete) | 1 bis 9, 0 | – | – |
-| Neustart | R | – | – |
+| Auto wechseln (nur in der Garage) | 1 bis 9, 0 | – | – |
+| Neustart (im Run 0,8 s halten) | R | – | – |
 | Debug-Panel / Grafikstufe | F3 / F4 | – | – |
+
+**Eine Nacht:** Was du unterwegs verdienst, ist Beute und noch nicht sicher. Im Safehouse (E, nicht während einer Verfolgung) kommt sie auf die Bank. Halten dich mindestens zwei Streifen 2,5 s lang fest (unter 4 m/s), bist du verhaftet und die Beute ist weg. Bei Totalschaden bleibt ein Viertel, beim Morgengrauen (nach etwa 12 Minuten Fahrt) wird alles mit 10 % Zuschlag gesichert. Ein Neustart verwirft die Beute. Contract- und Achievement-Prämien gehen direkt auf die Bank, bezahlt wird immer vom Bankguthaben.
+
+**Fahndung:** Streifen reagieren auf das, was sie sehen: Rasen, Nitro, umgefahrene Props, Unfälle und Rammen. Wer außer Sicht bleibt, schüttelt sie ab; im Safehouse stillzustehen geht doppelt so schnell, der Kontakt dort kostet $150 je Heat-Stufe. Ein EMP betäubt die Streifen 4 s, senkt aber die Heat nicht; der Scanner zeigt 8 s lang alle Cops auf der Karte. Die Garage repariert nur gegen Geld (ohne Geld notdürftig bis 25 %).
 
 Im Controller-Menü bewegt das Steuerkreuz den Fokus, A bestätigt, B geht zurück. Alle Aktionen der linken Spalte außer Pfeilen, P, Esc, R und F-Tasten lassen sich in **Einstellungen → Tastenbelegung** ändern.
 

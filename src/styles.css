@@ -196,6 +196,8 @@ canvas.game-canvas {
 .center-strip {
     align-self: start;
     display: flex;
+    /* Wraps instead of pushing the right column (heat, escape status) off a narrow window. */
+    flex-wrap: wrap;
     gap: 10px;
     justify-content: center;
 }
@@ -403,6 +405,73 @@ canvas.game-canvas {
     display: block;
 }
 
+/* ---- Run loop: loot and arrest bar in the car chip, the restart hold hint -------------------- */
+/* Stacked, so the loot under the car name does not widen the strip. */
+.car-chip {
+    flex-direction: column;
+    gap: 3px;
+    justify-content: center;
+    position: relative;
+}
+
+.chip.car-chip {
+    gap: 3px;
+    justify-content: center;
+}
+
+.run-loot {
+    color: var(--gold);
+    font-size: 12px;
+    font-weight: 850;
+    white-space: nowrap;
+}
+
+/* Along the chip's lower edge, so it moves nothing; only visible while an arrest builds up. */
+.car-chip .bust-bar {
+    bottom: 4px;
+    display: none;
+    left: 10px;
+    margin: 0;
+    position: absolute;
+    right: 10px;
+}
+
+.car-chip .bust-bar.show {
+    display: block;
+}
+
+.car-chip .bust-bar b {
+    background: #ff3b3b;
+}
+
+#restartHint {
+    background: rgba(7, 10, 15, 0.92);
+    border: 1px solid rgba(255, 90, 76, 0.6);
+    border-radius: 8px;
+    color: #ffd5d0;
+    display: none;
+    font-size: 14px;
+    font-weight: 850;
+    left: 50%;
+    padding: 10px 13px;
+    pointer-events: none;
+    position: fixed;
+    top: 24%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    z-index: 70;
+}
+
+#restartHint.show {
+    display: block;
+}
+
+.run-reason {
+    max-width: 420px;
+    margin: 0 auto;
+    text-align: center;
+}
+
 #gameOver {
     align-items: center;
     background: rgba(0, 0, 0, 0.76);
@@ -420,7 +489,8 @@ canvas.game-canvas {
 }
 
 #gameOver h2 {
-    font-size: 52px;
+    /* The longest ending title ("TOTALSCHADEN") has to fit a 320 px screen. */
+    font-size: clamp(30px, 10vw, 52px);
     font-weight: 950;
     letter-spacing: 0;
 }
@@ -987,7 +1057,13 @@ canvas.game-canvas {
     }
 
     .bar-head {
+        flex-wrap: wrap;
         gap: 4px;
+    }
+
+    /* The heat tier plus escape status ("LOCKDOWN · GESEHEN") needs the wider third column. */
+    .right-panel {
+        grid-template-columns: 1fr 1fr 1.5fr;
     }
 
     .bar-value {

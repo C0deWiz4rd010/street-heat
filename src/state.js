@@ -5,6 +5,7 @@ import { SETTINGS_VERSION } from "./settings.js";
 import { NIGHT_SECONDS, nightLabel } from "./systems/night.js";
 import { normalizeLook, resolveLook } from "./data/looks.js";
 import { random } from "./core/rng.js";
+import { newRun } from "./game/run.js";
 
 /** Id of the car the player drives (falls back to the first car for an out-of-range index). */
 export function selectedCarId(state) {
@@ -100,6 +101,12 @@ export function createInitialState() {
     const state = {
         score: 0,
         running: true,
+        // The record to beat in this run (BUG-SCORE1).
+        runStartBest: 0,
+        // Tonight's unsecured loot, arrest timer and result (game/run.js); state.cash is the banked money.
+        run: newRun(),
+        // 0..1 while R is held for a restart (input.js).
+        restartHold: 0,
         screen: "menu",
         // Cached resolveLook(look, unlocks), see currentLook().
         resolvedLook: null,
@@ -143,7 +150,15 @@ export function createInitialState() {
             status: "CLEAR",
             decay: 0,
             tier: "CLEAR",
+            // EMP: seconds the heat decay stays slowed; intel: seconds the police show on the minimap.
             emp: 0,
+            intel: 0,
+            // Witness rules (game/wanted.js), in simulation seconds.
+            clock: 0,
+            speeding: 0,
+            ramCooldown: 0,
+            crashCooldown: 0,
+            crashLog: [],
             // Pressure wave units on top of the heat tier, and how long they stay (s).
             bonusUnits: 0,
             bonusTimer: 0,
@@ -263,7 +278,7 @@ export function createInitialState() {
         actionPrompt: "",
         cameraShake: 0,
         garageCooldown: 0,
-        safehouseCooldown: 0,
+        safehouseBribeCooldown: 0,
         roadblockCooldown: 0,
         lastTurnInput: 0,
         nearMiss: { count: 0, timer: 0, streak: 0, streakTimer: 0 },
@@ -283,6 +298,8 @@ export function createInitialState() {
         cleanEscape: {
             elapsed: 0,       // game-time seconds since heat 4 was reached
             active: false,
+            // Already started since the heat was last 0.
+            spent: false,
             crashes: 0,
         },
         // Phase 6.3: per-mission modifiers

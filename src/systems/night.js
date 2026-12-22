@@ -3,7 +3,8 @@
  * 0 (22:00) to NIGHT_END_CYCLE (dawn, 06:00); Phase 6b ends the run there. The phase stays "night".
  */
 
-export const NIGHT_SECONDS = 480;
+// One night of driving (the clock stands still in pause and menus): 12 minutes, GP-STAKES-1.
+export const NIGHT_SECONDS = 720;
 export const NIGHT_END_CYCLE = 2;
 const START_MINUTES = 22 * 60;
 const NIGHT_MINUTES = 8 * 60;

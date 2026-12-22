@@ -11,6 +11,8 @@ import { getDistrictAt } from "./queries.js";
 // (like LEGACY_WORLD_DRAWS in world/build.js; Phase 4b's new city may drop both).
 const PICKUP_LEGACY_DRAWS = 8;
 const PICKUP_MESH_SEED = 0x91c4;
+// At most this many of the pickups that help against the police lie in the world (GP-EMP-ESCAPE).
+const WORLD_LIMITS = Object.freeze({ emp: 1, intel: 2 });
 
 /** Pickups: spawning, floating, collecting. They are data only; one InstancedMesh per type draws them. */
 export function createPickups(ctx) {
@@ -22,6 +24,26 @@ export function createPickups(ctx) {
     // One InstancedMesh per pickup type; the poses are written once per frame (presentFrame). Built on a private
     // random stream, so the seeded game stream stays the one Phase 3 was measured with.
     const pickupMeshes = withPrivateRandom(PICKUP_MESH_SEED, () => createPickupMeshes(scene, { types: PICKUP_TYPES, geometry: pickupGeo, quality: post.getQualityConfig() }));
+
+    /** Whether another pickup of `type` may appear: EMP and scanner only from heat 2 and within their limit. */
+    function roomFor(type) {
+        const limit = WORLD_LIMITS[type];
+        if (limit === undefined) return true;
+        if (state.wanted.level < 2) return false;
+        let count = 0;
+        for (let i = 0; i < pickups.length; i += 1) if (pickups[i].type === type) count += 1;
+        return count < limit;
+    }
+
+    // District weights with EMP and scanner scaled by the heat (none at 0-1, full from 4).
+    const weights = {};
+    function spawnWeights(districtWeights) {
+        const scale = clamp((state.wanted.level - 1) / 3, 0, 1);
+        for (const type in districtWeights) {
+            weights[type] = type in WORLD_LIMITS ? (roomFor(type) ? districtWeights[type] * scale : 0) : districtWeights[type];
+        }
+        return weights;
+    }
 
     function updatePickups(dt) {
         for (let index = pickups.length - 1; index >= 0; index -= 1) {
@@ -47,13 +69,14 @@ export function createPickups(ctx) {
         const info = PICKUP_TYPES[pickup.type];
         const district = getDistrictAt(pickup.x, pickup.z);
         const gained = systems.economy.addScore(info.score, false, "pickups");
-        systems.economy.addCash(info.cash || 0);
+        const cash = systems.economy.addCash(info.cash || 0, { source: "pickup" });
         if (info.heal) {
             const healAmount = Math.round(info.heal * (district.healMultiplier ?? 1));
             state.player.health = Math.min(systems.economy.getMaxHealth(), state.player.health + healAmount);
         }
         if (info.nitro) state.player.nitro = Math.min(systems.economy.getNitroMax(), state.player.nitro + info.nitro);
         if (info.emp) systems.wanted.triggerEmp(pickup.x, pickup.z);
+        if (info.reveal) state.wanted.intel = info.reveal;
         // Grabbing cash only attracts attention once the cops are already after you.
         if (info.wanted && !(info.wanted > 0 && state.wanted.level < 1)) systems.wanted.updateWanted(state.wanted.level + info.wanted);
         state.stats.pickups += 1;
@@ -61,7 +84,9 @@ export function createPickups(ctx) {
         systems.economy.refreshProgress();
         audio?.pickup(pickup.type);
         systems.feedback.spawnParticle(pickup.x, pickup.z, info.color, 16);
-        notify(`${info.label} aufgenommen. +${Math.round(gained)} Score.`, { priority: "flavor", duration: 1.5, key: "pickup" });
+        const loot = cash > 0 ? `, +$${cash} Beute` : "";
+        const reveal = info.reveal ? ` Polizei ${info.reveal} s auf der Karte.` : "";
+        notify(`${info.label} aufgenommen. +${Math.round(gained)} Score${loot}.${reveal}`, { priority: "flavor", duration: 1.5, key: "pickup" });
         pickups.splice(index, 1);
 
         if (state.mission.type === "pickup") {
@@ -83,7 +108,7 @@ export function createPickups(ctx) {
             district = getDistrictAt(state.player.x, state.player.z);
             ({ x, z } = sample());
         }
-        const type = systems.spawnDirector.pickWeightedKey(district.pickupWeights);
+        const type = systems.spawnDirector.pickWeightedKey(spawnWeights(district.pickupWeights));
         createPickupAt(type, x, z, district);
     }
 
@@ -106,5 +131,5 @@ export function createPickups(ctx) {
     /** Writes the pickup poses into their instances (once per frame). */
     const sync = () => pickupMeshes.sync(pickups);
 
-    return { spawnPickup, createPickupAt, spawnDistrictPickup, updatePickups, sync };
+    return { roomFor, spawnPickup, createPickupAt, spawnDistrictPickup, updatePickups, sync };
 }

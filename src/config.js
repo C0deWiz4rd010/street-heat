@@ -38,9 +38,30 @@ export const CONFIG = {
         // Pressure waves during the heat decay: extra units on top of the heat tier, for bonusSeconds.
         maxBonusUnits: 2,
         bonusSeconds: 12,
-        searchDistance: 38,
+        searchDistance: 36,
+        // Cops react to what they see (game/wanted.js): line of sight within this distance (m).
+        witnessRange: 35,
+        // Speeding: this share of the car's normal top speed, held this long (s) in view of a patrol at heat 0.
+        speedingShare: 0.85,
+        speedingSeconds: 1.5,
+        // Driving into a cop this fast (m/s) is a ram; a ram or a witnessed crash adds heat once per cooldown (s).
+        ramSpeed: 9,
+        ramCooldown: 10,
+        crashCooldown: 10,
+        // Traffic crashes raise the heat only up to this level: in a chase a cop sees nearly every scratch, and
+        // without the cap each escape ratchets up to heat 5.
+        crashHeatCap: 2,
+        // EMP: nearby cops stand still this long (s); the heat decay runs at empDecayRate for empSlowSeconds.
+        stunSeconds: 4,
+        empSlowSeconds: 8,
+        empDecayRate: 0.5,
+        // Hiding in the safehouse (unseen, standing) speeds the heat decay up by this factor.
+        hideoutDecayRate: 2,
+        hideoutSpeed: 2,
         collisionRadius: 2.35,
-        decayDelay: 7,
+        decayDelay: 6,
+        // Ramming and contact damage of the cops by heat level: gentle early, full from heat 4.
+        contactDamageByHeat: [0.35, 0.35, 0.35, 0.65, 0.95, 1.3],
         roadblockLevel: 3,
         roadblockMax: 4,
         roadblockCooldown: 8,
@@ -203,8 +224,8 @@ export const SURFACES = {
 export const HEAT_TIERS = [
     { level: 0, name: "CLEAR", score: 1, police: 0, tactics: "Patrouille" },
     { level: 1, name: "WATCH", score: 1.08, police: 2, tactics: "Sichtung" },
-    { level: 2, name: "PURSUIT", score: 1.18, police: 4, tactics: "Direkte Verfolgung" },
-    { level: 3, name: "LOCKDOWN", score: 1.34, police: 7, tactics: "Roadblocks" },
+    { level: 2, name: "PURSUIT", score: 1.18, police: 3, tactics: "Direkte Verfolgung" },
+    { level: 3, name: "LOCKDOWN", score: 1.34, police: 6, tactics: "Roadblocks" },
     { level: 4, name: "SWAT", score: 1.55, police: 10, tactics: "Rammen und Spikes" },
     { level: 5, name: "MAYHEM", score: 1.8, police: 14, tactics: "Alles auf dich" },
 ];
@@ -692,10 +713,10 @@ export const CAR_MODELS = [
 export const PICKUP_TYPES = {
     cash: { color: "#ffc64d", score: 120, cash: 60, wanted: 1, label: "Cash" },
     repair: { color: "#57d68d", score: 90, heal: 24, wanted: 0, label: "Repair" },
-    intel: { color: "#63c8ff", score: 160, wanted: -1, label: "Scanner" },
+    intel: { color: "#63c8ff", score: 160, reveal: 8, wanted: 0, label: "Scanner" },
     nitro: { color: "#ff6a4f", score: 120, nitro: 48, wanted: 0, label: "Nitro" },
     parts: { color: "#c9a5ff", score: 140, cash: 35, heal: 10, wanted: 0, label: "Teile" },
-    emp: { color: "#f7fbff", score: 180, emp: true, wanted: -1, label: "EMP" },
+    emp: { color: "#f7fbff", score: 180, emp: true, wanted: 0, label: "EMP" },
 };
 
 // Points of interest on open lots beside a road (world/cityGen.js keeps 11 m around each free of buildings and

@@ -2,6 +2,7 @@ import { CONFIG, WEATHER_MODES } from "../config.js";
 import { reputationTier } from "../progression.js";
 import { advanceNight } from "../systems/night.js";
 import { getDistrictAt } from "./queries.js";
+import { isSimulating } from "../core/screens.js";
 import { random } from "../core/rng.js";
 
 /** District changes, the night clock and the weather (its look: src/systems/weather.js). */
@@ -35,7 +36,8 @@ export function createEnvironment(ctx) {
     }
 
     function updateWeather(dt, passive = false) {
-        state.weather.timer -= dt;
+        // The forecast stands still in pause, garage and menu (BUG-RESET2).
+        if (!passive && isSimulating(state)) state.weather.timer -= dt;
         if (state.weather.timer <= 0 && !passive) {
             const modes = Object.keys(WEATHER_MODES);
             const current = modes.indexOf(state.weather.mode);
@@ -66,7 +68,8 @@ export function createEnvironment(ctx) {
             !state.spawnsFrozen &&
             state.weather.mode === "storm" &&
             pickups.length < CONFIG.pickups.maxCount &&
-            random() < dt * 0.16
+            random() < dt * 0.16 &&
+            systems.pickups.roomFor("emp")
         ) {
             const { x, z } = systems.spawnDirector.sampleDistrictSpawnPosition(state.district, false, true);
             systems.pickups.createPickupAt("emp", x, z, state.district);

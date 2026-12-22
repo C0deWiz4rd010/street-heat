@@ -8,6 +8,7 @@ import { ACHIEVEMENTS, COMBO_TIERS, CONFIG, CAR_MODELS, CONTRACTS, UPGRADES } fr
 import { profiler } from "./core/profiler.js";
 import { setAttr, setClass, setClassName, setHTML, setHidden, setNumber, setOpacity, setScaleX, setText } from "./ui/dom.js";
 import { inRun, syncScreenDom } from "./core/screens.js";
+import { RUN_RULES } from "./game/run.js";
 
 // Colours come from the CSS tokens (:root) so the HUD canvas and the stylesheet stay in sync.
 const palette = {};
@@ -68,9 +69,11 @@ export function mountHud(root) {
                     <span class="label">Drift</span>
                     <strong id="driftValue">0</strong>
                 </div>
-                <div class="chip">
+                <div class="chip car-chip">
                     <span class="label">Auto</span>
                     <strong id="carName">Comet</strong>
+                    <small class="run-loot" id="lootText"></small>
+                    <i class="combo-bar bust-bar" id="bustBar"><b id="bustFill"></b></i>
                 </div>
             </div>
 
@@ -114,6 +117,7 @@ export function mountHud(root) {
 
         <div id="popup" role="status" aria-live="polite"></div>
         <div id="actionPrompt"></div>
+        <div id="restartHint" role="status"></div>
         <div id="status" role="status" aria-live="polite">Direkt im Spiel. Fahre los.</div>
         <div id="tip" role="status" aria-live="polite"></div>
 
@@ -253,7 +257,7 @@ export function mountHud(root) {
                     <dt>G</dt><dd>Garage</dd>
                     <dt>C</dt><dd>Kamera wechseln</dd>
                     <dt>P / Esc</dt><dd>Pause</dd>
-                    <dt>R</dt><dd>Run neu starten</dd>
+                    <dt>R (halten)</dt><dd>Run neu starten, ungesicherte Beute verfällt</dd>
                     <dt>F3 / F4</dt><dd>Debug / Grafikstufe</dd>
                     <dt>Controller</dt><dd>RT Gas, LT Bremse, Stick lenken, A Nitro, B Handbremse, X Interagieren, Y Provoke, Back Kamera, L3 Garage, Start Pause. D-Pad bedient die Menüs, A bestätigt, B geht zurück.</dd>
                 </dl>
@@ -298,6 +302,11 @@ export function mountHud(root) {
         driftChip: document.getElementById("driftChip"),
         driftValue: document.getElementById("driftValue"),
         carName: document.getElementById("carName"),
+        lootText: document.getElementById("lootText"),
+        bustBar: document.getElementById("bustBar"),
+        bustFill: document.getElementById("bustFill"),
+        restartHint: document.getElementById("restartHint"),
+        gameOverTitle: document.getElementById("gameOverTitle"),
         healthText: document.getElementById("healthText"),
         healthFill: document.getElementById("healthFill"),
         nitroText: document.getElementById("nitroText"),
@@ -422,6 +431,16 @@ const formatSeconds = (value) => `${value}s`;
 const COMBO_TIERS_DESC = [...COMBO_TIERS].reverse();
 const HEAT_LABELS = [0, 1, 2, 3, 4, 5].map((level) => `Heat ${level} von 5`);
 const POPUP_CLASSES = {};
+// Escape status next to the heat tier (UX-ESCAPE-1): seen by a cop, or being searched for.
+const ESCAPE_LABELS = { CHASE: "GESEHEN", SEARCH: "SUCHE" };
+const RESTART_LABELS = Array.from({ length: 11 }, (_, i) => `R halten für Neustart … ${i * 10} %`);
+const formatLoot = (value) => `Beute $${NUM.format(value)}`;
+/** Results screen: title and reason per ending (game/run.js). */
+const RUN_ENDINGS = {
+    busted: { title: "VERHAFTET", reason: "Die Polizei hat dich festgesetzt. Die ganze Beute ist weg." },
+    wrecked: { title: "TOTALSCHADEN", reason: "Dein Wagen ist Schrott. Ein Viertel der Beute konntest du retten." },
+    dawn: { title: "MORGENGRAUEN", reason: "Du hast die Nacht überstanden. Alle Beute ist gesichert, 10 % Zuschlag inklusive." },
+};
 
 /** Per-HUD scratch state: the 30 Hz clock, the screen last rendered and the change keys of composite texts. */
 function hudState(ui) {
@@ -439,7 +458,7 @@ function hudState(ui) {
             keys: {
                 district: slot(), weather: slot(), health: slot(), nitro: slot(), combo: slot(),
                 poi: slot(), target: slot(), bonus: slot(), title: slot(), text: slot(),
-                contract: slot(), menuContract: slot(),
+                contract: slot(), menuContract: slot(), wanted: slot(),
             },
         };
     }
@@ -492,6 +511,7 @@ export function renderHud(ui, state, view, dt) {
         }
     }
     renderPopup(ui, state);
+    renderRestartHint(ui, state);
     renderDebug(ui, state);
     setClass(ui.tip, "show", Boolean(state.tip) && state.screen === "playing");
     syncScreenDom(ui, state.screen);
@@ -522,7 +542,13 @@ function renderHudText(ui, state, hud, selectedCar, pois) {
     setScaleX(ui.healthFill, player.health / healthMax);
     if (keyChanged(keys.nitro, nitro, nitroMax)) setText(ui.nitroText, `${nitro}/${nitroMax}`);
     setScaleX(ui.nitroFill, player.nitro / nitroMax);
-    setText(ui.wantedText, state.wanted.tier ?? state.wanted.status);
+    const wanted = state.wanted;
+    if (keyChanged(keys.wanted, wanted.tier, wanted.status)) {
+        const label = wanted.tier ?? wanted.status;
+        const sight = ESCAPE_LABELS[wanted.status];
+        setText(ui.wantedText, sight ? `${label} · ${sight}` : label);
+    }
+    renderRun(ui, state);
     setScaleX(ui.heatFill, state.wanted.level / 5);
     renderHeatStars(ui, state.wanted.level, hud);
 
@@ -555,6 +581,21 @@ function comboTierName(chain) {
         if (chain >= COMBO_TIERS_DESC[i].chain) return COMBO_TIERS_DESC[i].name;
     }
     return "";
+}
+
+/** The run adapter in the car chip: unsecured loot and, while cops hold the car, the arrest bar. */
+function renderRun(ui, state) {
+    setNumber(ui.lootText, state.run.loot, formatLoot);
+    const bust = state.run.bust / RUN_RULES.bustSeconds;
+    setClass(ui.bustBar, "show", bust > 0);
+    setScaleX(ui.bustFill, bust);
+}
+
+/** Hint while R is held, in steps of 10 %; above the pause overlay. */
+function renderRestartHint(ui, state) {
+    const hold = state.restartHold ?? 0;
+    setClass(ui.restartHint, "show", hold > 0);
+    if (hold > 0) setText(ui.restartHint, RESTART_LABELS[Math.min(10, Math.floor(hold * 10))]);
 }
 
 /** Five fixed star spans; a heat change toggles classes and glyphs, never innerHTML. */
@@ -595,7 +636,22 @@ const BREAKDOWN_LABELS = {
     other: "Sonstiges",
 };
 
+function runSummary(run, cash) {
+    const rows = [
+        ["Im Versteck gesichert", run.banked - run.secured],
+        ["Am Ende gesichert", run.secured - run.bonus],
+        ["Morgengrauen-Zuschlag", run.bonus],
+        ["Verlorene Beute", run.lost],
+    ]
+        .filter(([, value]) => value > 0)
+        .map(([label, value]) => `<li><span>${label}</span><b>$${NUM.format(value)}</b></li>`)
+        .join("");
+    return `<ul class="run-breakdown run-money">${rows}</ul><p class="run-cash">Heute auf die Bank: <b>$${NUM.format(run.banked)}</b> · Kontostand: <b>$${NUM.format(Math.round(cash))}</b></p>`;
+}
+
 export function showGameOver(ui, state) {
+    const ending = RUN_ENDINGS[state.run.result];
+    setText(ui.gameOverTitle, ending?.title ?? "GAME OVER");
     setText(ui.finalScore, `Score: ${NUM.format(Math.round(state.score))}${state.stats.newRecord ? "  ★ NEUER REKORD" : ""}`);
     const rows = Object.entries(state.stats.breakdown)
         .filter(([, value]) => value > 0.5)
@@ -604,6 +660,8 @@ export function showGameOver(ui, state) {
         .join("");
     const unlocked = state.stats.unlocked.length ? `<p class="run-unlocked">Achievements: ${state.stats.unlocked.join(", ")}</p>` : "";
     setHTML(ui.finalStats, `
+        ${ending ? `<p class="run-reason">${ending.reason}</p>` : ""}
+        ${runSummary(state.run, state.cash)}
         <p>${state.stats.missions} Missionen | ${state.stats.pickups} Pickups | ${state.stats.propsDestroyed} Props | Beste Combo ${state.combo.best}</p>
         <ul class="run-breakdown">${rows}</ul>
         <p class="run-cash">Verdientes Cash: <b>$${NUM.format(Math.round(state.stats.cashEarned))}</b></p>
@@ -1119,7 +1177,7 @@ function renderMinimap(ui, state, view) {
     const pois = world.pointsOfInterest;
     for (let i = 0; i < pois.length; i += 1) fillDot(ctx, pois[i].x, pois[i].z, pois[i].color, 4.5);
     fillDots(ctx, traffic, tok("traffic", "#e8e2ce"), 2);
-    fillPoliceDots(ctx, police);
+    fillPoliceDots(ctx, police, state.wanted.intel > 0);
     fillDots(ctx, roadblocks, tok("orange", "#ff9c45"), 3.5);
     for (let i = 0; i < eventPickups.length; i += 1) drawMapRing(ctx, eventPickups[i].x, eventPickups[i].z, eventPickups[i].color);
     drawHazards(ctx, hazards);
@@ -1168,13 +1226,30 @@ function fillDots(ctx, list, color, radius) {
     ctx.fill();
 }
 
-/** Cops are red; an unrevealed unmarked car looks like any other traffic (POL-9). */
-function fillPoliceDots(ctx, police) {
+/**
+ * Cops are red; an unrevealed unmarked car looks like any other traffic (POL-9). With scanner intel every cop
+ * shows as one, with the ring inside which it can see the player.
+ */
+function fillPoliceDots(ctx, police, intel) {
     for (let i = 0; i < police.length; i += 1) {
         const agent = police[i];
-        if (agent.revealed === false) fillDot(ctx, agent.x, agent.z, tok("traffic", "#e8e2ce"), 2);
+        if (intel && !agent.leaving) drawMapSight(ctx, agent.x, agent.z);
+        if (agent.revealed === false && !intel) fillDot(ctx, agent.x, agent.z, tok("traffic", "#e8e2ce"), 2);
         else fillDot(ctx, agent.x, agent.z, tok("red", "#ff5a4c"), 3);
     }
+}
+
+function drawMapSight(ctx, x, z) {
+    projectMapPoint(x, z);
+    const radius = CONFIG.police.searchDistance * mapFrame.scale;
+    if (!onMap(radius)) return;
+    ctx.strokeStyle = tok("red", "#ff5a4c");
+    ctx.globalAlpha = 0.3;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(mapPoint.x, mapPoint.y, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
 }
 
 function fillDot(ctx, x, z, color, radius) {

@@ -32,6 +32,7 @@ export function createDestruction(ctx) {
             shake: obstacle.shake ?? 0.22,
         };
         triggerObstacleChainReaction(obstacle, impact, reaction);
+        systems.wanted.reportDestruction();
         systems.feedback.spawnParticle(obstacle.x, obstacle.z, reaction.color, reaction.particleCount);
         notify(getDestructionMessage(obstacle, reward), { priority: "flavor", duration: 1.4, key: "prop" });
         return reaction;

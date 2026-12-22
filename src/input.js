@@ -9,6 +9,9 @@ const STEER_RISE = 4.5;
 const STEER_RETURN = 7;
 const STEER_FLIP = 10;
 
+// R restarts a running night only after being held this long (INPUT-HOTKEYS).
+export const RESTART_HOLD_MS = 800;
+
 /** Moves `current` toward `target` (both -1..1): gentle build-up, quicker return, fastest when reversing. */
 export function rampSteer(current, target, dt) {
     if (target === 0) {
@@ -38,6 +41,8 @@ export function stickDeadzone(x, y, zone = TOUCH_DEADZONE) {
  */
 export function createInput({
     onRestart,
+    /** Whether a restart needs R held (a run is on screen); else R restarts at once. */
+    restartNeedsHold = () => false,
     onSwitchCar,
     onUserGesture,
     bindings: initialBindings = DEFAULT_BINDINGS,
@@ -56,7 +61,13 @@ export function createInput({
     const padState = { buttons: {}, nav: { x: 0, y: 0 }, connected: false };
     const touch = { x: 0, y: 0 };
     const analog = { x: 0, y: 0 };
-    const api = { keys, analog, steer: 0 };
+    // restartHold: 0..1 while R is held for a restart, for the on-screen hint.
+    const api = { keys, analog, steer: 0, restartHold: 0 };
+    let holdStart = null;
+    const cancelHold = () => {
+        holdStart = null;
+        api.restartHold = 0;
+    };
 
     window.addEventListener("keydown", (event) => {
         const physical = event.key.toLowerCase();
@@ -72,7 +83,8 @@ export function createInput({
         }
         const key = translateKey(physical, bindings);
         if (key === null) return;
-        if (!keys[key]) pressed[key] = performance.now();
+        const wasDown = Boolean(keys[key]);
+        if (!wasDown) pressed[key] = performance.now();
         keys[key] = true;
         onUserGesture?.();
 
@@ -82,7 +94,10 @@ export function createInput({
             event.preventDefault();
         }
 
-        if (key === "r") onRestart();
+        if (key === "r" && !wasDown) {
+            if (restartNeedsHold()) holdStart = performance.now();
+            else onRestart();
+        }
         if (event.key >= "1" && event.key <= "9") onSwitchCar(Number(event.key) - 1);
         if (event.key === "0") onSwitchCar(9);
     }, true);
@@ -90,10 +105,12 @@ export function createInput({
     window.addEventListener("keyup", (event) => {
         const key = translateKey(event.key.toLowerCase(), bindings);
         if (key !== null) keys[key] = false;
+        if (key === "r") cancelHold();
     });
 
     window.addEventListener("blur", () => {
         for (const key of Object.keys(keys)) keys[key] = false;
+        cancelHold();
     });
 
     for (const control of document.querySelectorAll("[data-key]")) {
@@ -236,7 +253,23 @@ export function createInput({
         // The stronger of touch stick and pad wins, per axis.
         analog.x = Math.abs(pad.steer) > Math.abs(touch.x) ? pad.steer : touch.x;
         analog.y = Math.abs(pad.axis) > Math.abs(touch.y) ? pad.axis : touch.y;
+        updateRestartHold();
     };
+
+    // Wall-clock time, not dt: the hold lasts 0.8 s at any frame rate.
+    function updateRestartHold() {
+        if (holdStart === null) return;
+        // Left the run while holding (menu, results): no restart from this press.
+        if (!keys.r || !restartNeedsHold()) {
+            cancelHold();
+            return;
+        }
+        api.restartHold = Math.min(1, (performance.now() - holdStart) / RESTART_HOLD_MS);
+        if (api.restartHold >= 1) {
+            cancelHold();
+            onRestart();
+        }
+    }
 
     api.consume = (key) => {
         const stamp = pressed[key] ?? 0;

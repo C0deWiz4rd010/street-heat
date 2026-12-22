@@ -16,7 +16,7 @@ export function createEvents(ctx) {
 
     function updateWorldEvents(dt) {
         if (!state.worldEvent.active) {
-            // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
+            // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; not retuned in Phase 6b, revisit with the economy pass).
             const nightRate = state.time.phase === "night" ? 1.15 : 1;
             state.worldEvent.timer -= dt * (state.district?.eventRate ?? 1) * nightRate;
             if (state.worldEvent.timer <= 0 && !state.spawnsFrozen) spawnWorldEvent();
@@ -52,7 +52,7 @@ export function createEvents(ctx) {
                 state.lifetime.events += 1;
                 systems.economy.refreshProgress();
                 systems.feedback.spawnParticle(event.x, event.z, event.color, 34);
-                notify(`${event.label} gesichert. Bank +$${cashGain}.`, { duration: 2.5, key: "event" });
+                notify(`${event.label} erledigt. Beute +$${cashGain}.`, { duration: 2.5, key: "event" });
                 removeWorldEvent(index);
                 audio?.mission();
             } else if (event.life <= 0) {
@@ -67,7 +67,7 @@ export function createEvents(ctx) {
         const district = systems.spawnDirector.chooseSpawnDistrict("event");
         const eventId = systems.spawnDirector.pickWeightedKey(district.eventWeights);
         const event = WORLD_EVENTS.find((entry) => entry.id === eventId) ?? WORLD_EVENTS[0];
-        // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
+        // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; not retuned in Phase 6b, revisit with the economy pass).
         const nightBonus = state.time.phase === "night" ? 1.22 : 1;
         const life = district.id === "docks" ? 34 : 38;
         const eventState = createWorldEventState(event, district, life, nightBonus);
@@ -79,7 +79,8 @@ export function createEvents(ctx) {
         state.worldEvent.timer = life;
         state.worldEvent.x = eventState.x;
         state.worldEvent.z = eventState.z;
-        notify(`Event entdeckt: ${event.label}.`, { duration: 2, key: "event" });
+        const hint = event.kind === "closure" ? " Fahr durch die Lücke." : "";
+        notify(`Event entdeckt: ${event.label}.${hint}`, { duration: 2, key: "event" });
     }
 
     function createWorldEventState(event, district, life, nightBonus) {
@@ -91,7 +92,8 @@ export function createEvents(ctx) {
             heat: (event.heat || 0) + (district.eventHeatBonus ?? 0),
             life,
             maxLife: life,
-            collectRadius: event.kind === "convoy" ? 6.2 : 13,
+            // A closure pays only for threading the gap between its barriers (BUG-CLOSURE-UNREACHABLE).
+            collectRadius: event.kind === "convoy" ? 6.2 : event.kind === "closure" ? 2.5 : 13,
         };
 
         if (event.kind === "convoy") {
@@ -125,7 +127,7 @@ export function createEvents(ctx) {
                 rotation: mesh.rotation.y,
                 axis,
                 direction,
-                // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
+                // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; not retuned in Phase 6b, revisit with the economy pass).
                 speed: (event.speed ?? 5.2) * (state.time.phase === "night" ? 1.08 : 1),
                 baseY: 0.36,
                 nitro: event.kind === "race" ? 24 : 0,
@@ -164,8 +166,8 @@ export function createEvents(ctx) {
             mesh.add(ring);
             mesh.position.set(x, 0, z);
             // The barrier line lies across the spot's road.
-            const barriers = createClosureEventBlocks(x, z, spot ? (spot.axis === "z" ? "x" : "z") : null);
-            return { mesh, x, z, baseY: 1.4, barriers, ...common };
+            createClosureEventBlocks(x, z, spot ? (spot.axis === "z" ? "x" : "z") : null, life);
+            return { mesh, x, z, baseY: 1.4, ...common };
         }
 
         mesh = new THREE.Mesh(
@@ -189,23 +191,16 @@ export function createEvents(ctx) {
         const event = eventPickups[index];
         if (!event) return;
         systems.meshes.removeMesh(event.mesh);
-        if (event.barriers) {
-            for (const barrier of event.barriers) {
-                systems.meshes.removeMesh(barrier.mesh);
-                const hazardIndex = hazards.indexOf(barrier);
-                if (hazardIndex >= 0) hazards.splice(hazardIndex, 1);
-            }
-        }
         eventPickups.splice(index, 1);
         state.worldEvent.active = false;
         state.worldEvent.label = "Ruhige Straßen";
         state.worldEvent.timer = 18 + random() * 28;
     }
 
-    function createClosureEventBlocks(x, z, acrossAxis = null) {
+    /** Two barriers with a gap in the middle. They are hazards of their own and stay until their time is up. */
+    function createClosureEventBlocks(x, z, acrossAxis, life) {
         const axis = acrossAxis ?? (random() < 0.5 ? "x" : "z");
-        const barriers = [];
-        for (const offset of [-4.2, 0, 4.2]) {
+        for (const offset of [-4.2, 4.2]) {
             const bx = axis === "x" ? x + offset : x;
             const bz = axis === "z" ? z + offset : z;
             const mesh = new THREE.Mesh(
@@ -222,20 +217,18 @@ export function createEvents(ctx) {
             mesh.position.set(bx, 0.56, bz);
             systems.meshes.tierCaster(mesh);
             scene.add(mesh);
-            const hazard = {
+            hazards.push({
                 mesh,
                 x: bx,
                 z: bz,
                 radius: axis === "x" ? 1.5 : 1.3,
-                life: 36,
-                maxLife: 36,
+                life,
+                maxLife: life,
                 type: "closureBarrier",
-                eventOwned: true,
-            };
-            hazards.push(hazard);
-            barriers.push(hazard);
+                hitCooldown: 0,
+                touched: false,
+            });
         }
-        return barriers;
     }
 
     function advanceEventMover(event, dt) {

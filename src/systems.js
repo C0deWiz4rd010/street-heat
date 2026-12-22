@@ -32,6 +32,7 @@ import { RIDE_HEIGHT, createPresentation } from "./game/presentation.js";
 import { createProfile } from "./game/profile.js";
 import { distanceTo, getDistrictAt, getPoi, isInsideShortcutZone } from "./game/queries.js";
 import { createRoadblocks } from "./game/roadblocks.js";
+import { createRunLoop } from "./game/runLoop.js";
 import { createRunReset } from "./game/runReset.js";
 import { createScanner } from "./game/scanner.js";
 import { createScreenControl } from "./game/screenControl.js";
@@ -122,13 +123,14 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     systems.presentation = createPresentation(ctx);
     systems.frameLoop = createFrameLoop(ctx);
     systems.runReset = createRunReset(ctx);
+    systems.run = createRunLoop(ctx);
 
     // ---- Actor and world systems (src/systems/, plain function injection) -------------------------------
     const { addScore, addCash, spendCash, addReputation, refreshProgress, getMaxHealth, getNitroMax, getHeatTier } = systems.economy;
     const { spawnPopup, spawnParticle, crashFx } = systems.feedback;
-    const { updateWanted, registerTrafficCrash } = systems.wanted;
+    const { updateWanted, registerTrafficCrash, reportRam } = systems.wanted;
     const { removeMesh } = systems.meshes;
-    const { persistProfile, flushProfile } = systems.profile;
+    const { persistProfile } = systems.profile;
     const { createRoadblockMesh, spawnRoadblock } = systems.roadblocks;
     const playerDistanceTo = (x, z) => distanceTo(state, x, z);
     const poiById = (id) => getPoi(world, id);
@@ -148,8 +150,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     systems.player = createPlayerSystem({
         state, world, ui, audio, effects, sharedMaterials, playerCar,
         isInsideShortcutZone: (x, z) => isInsideShortcutZone(world, x, z), getNitroMax, getMaxHealth, getDistrictAt,
-        spawnParticle, addScore, spawnPopup, destroyObstacle: systems.destruction.destroyObstacle, crashFx, notify, persistProfile, flushProfile, updateWanted,
-        setScreen: screens.set,
+        spawnParticle, addScore, spawnPopup, destroyObstacle: systems.destruction.destroyObstacle, crashFx, notify, persistProfile, updateWanted,
+        endRun: systems.run.end,
     });
     // The race is a mode: started by its event, stepped by the host, aborted by a run reset.
     modes.register("race", {
@@ -174,7 +176,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         police, traffic, state, world, scene, sharedMaterials, roadGraph, getDistrictAt,
         distanceTo: playerDistanceTo, getHeatTier, refreshProgress, completeMission, addScore, addCash, spawnRoadblock,
         spawnPopup, damagePlayer, crashFx, spawnParticle, notify, isInEscapeCover: systems.cover.isInEscapeCover, updateWanted,
-        view, isSpotBlocked: isTrafficSpotBlocked,
+        view, isSpotBlocked: isTrafficSpotBlocked, reportRam, isHiding: systems.pois.isHiding,
         isScannerActive: systems.scanner.isActive,
     });
 
@@ -222,6 +224,7 @@ function createRuntimeApi(ctx) {
         setHeat: (level) => systems.wanted.updateWanted(level),
         setWeather: systems.environment.setWeather,
         spawnRoadblock: roadblocks.spawnRoadblock,
+        spawnPickup: systems.pickups.spawnPickup,
         spawnSpikeStrip: systems.hazards.spawnSpikeStrip,
         heliLight: systems.helicopter.heliLight,
         damagePlayer: systems.player.damage,
@@ -233,6 +236,10 @@ function createRuntimeApi(ctx) {
         playerCar,
         splats,
         effects,
+        /** Measuring runs (bench, scenarios, tests): switches the arrest off or on again (survives resets). */
+        setBustEnabled: systems.run.setBustEnabled,
+        /** Ends the night as "busted", "wrecked" or "dawn" (dev hook, tests). */
+        endRun: systems.run.end,
         /** Bench/tests: freeze police, pickup, roadblock and event spawns (steady-state measurements). */
         setSpawnsFrozen(frozen) {
             state.spawnsFrozen = Boolean(frozen);

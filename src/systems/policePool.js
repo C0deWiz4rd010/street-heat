@@ -41,6 +41,8 @@ export function agentFields(mesh, model, { id = "", x = 0, z = 0, rotation = 0, 
         // Driving (policeRoles / policeDrive): role, blindness, path state and search progress.
         role: "",
         blindTimer: 0,
+        // EMP: seconds the car stands dead.
+        stunned: 0,
         clear: 0,
         clearTimer: 0,
         roadTimer: 0,

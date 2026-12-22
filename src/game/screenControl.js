@@ -1,4 +1,4 @@
-import { garageKeysAllowed, inRun } from "../core/screens.js";
+import { inRun } from "../core/screens.js";
 
 /** Player-facing screen changes: menu, pause, tab hiding and the number-key car swap. */
 export function createScreenControl(ctx) {
@@ -20,9 +20,9 @@ export function createScreenControl(ctx) {
         screens.resume();
     }
 
-    /** Number-key car swap: refused mid-run away from the garage. */
+    /** Number-key car swap: only in the garage (INPUT-HOTKEYS). */
     function switchCarByKey(index) {
-        if (!garageKeysAllowed(state)) {
+        if (state.screen !== "garage") {
             if (inRun(state.screen)) notify("Autowechsel nur in der Garage.", { duration: 1.4, key: "garage" });
             return;
         }
@@ -35,7 +35,7 @@ export function createScreenControl(ctx) {
      * With keepRunningHidden (?audiotest, ?bench) only the save is flushed.
      */
     function setHidden(hidden) {
-        if (hidden) systems.profile.flushProfile();
+        if (hidden) systems.profile.saveNow();
         // ?audiotest / ?bench: the Browser pane is often hidden; scripted checks need a live run and audio graph.
         if (keepRunningHidden) return;
         if (hidden && screens.pause()) {

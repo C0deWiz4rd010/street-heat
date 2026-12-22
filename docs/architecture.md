@@ -40,6 +40,7 @@ main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio un
  ├─ game/          Spielregeln, je eine Fabrik `createX(ctx)` (Phase 6a)
  │   ├─ simStep.js, frameLoop.js, presentation.js   fester Schritt, Frame mit Hotkeys, Interpolation + Audio + HUD + Render
  │   ├─ runReset.js          reine `resetRunState(state, spawn)` und der Run-Neustart
+ │   ├─ run.js, runLoop.js   eine Nacht: reine Regeln (Bust, Banken, drei Enden) und ihre Verdrahtung
  │   ├─ economy.js, wanted.js, cover.js, queries.js  Score/Cash/Ruf/Contracts, Heat und EMP, Deckung, reine Stadtfragen
  │   ├─ pickups.js, events.js, spawnDirector.js      Pickups, Welt-Events, wo etwas erscheint
  │   ├─ roadblocks.js, hazards.js, destruction.js, helicopter.js, scanner.js, pois.js, environment.js
@@ -129,8 +130,8 @@ systems.economy.addScore(info.score, false, "pickups");
 - Der Golden-Run (`scripts/lib/goldenRun.mjs <seed>`) prüft, dass ein Umbau nichts am Verhalten ändert.
 
 Regeln an den Nahtstellen (Phase 0):
-- **E-Taste an POIs:** `missionSystem.interact(input)` läuft im Physikschritt vor `updatePoiEffects` (`game/pois.js`). Eine abgabebereite Mission am POI bekommt E zuerst; `poiClaimedByMission(poi)` hält Garage und Safehouse dann still. Safehouse: kein Effekt während einer Verfolgung, sonst Heat −1 alle 4,5 s; E besticht für $120 (Sperre 1,8 s) und startet den Gratis-Takt neu, statt mit ihm zu stapeln.
-- **Hotkeys:** G und die Zifferntasten wirken in Menü und Garage, im Run nur innerhalb des Garagen-Rings (`state.atGarage`, `garageKeysAllowed()`); sonst meldet die Statuszeile den Grund. P und Esc schalten nur zwischen `playing` und `paused` um (siehe Screens), Menü, Garage und Ergebnis bleiben unberührt.
+- **E-Taste an POIs:** `missionSystem.interact(input)` läuft im Physikschritt vor `updatePoiEffects` (`game/pois.js`). Eine abgabebereite Mission am POI bekommt E zuerst; `poiClaimedByMission(poi)` hält Garage und Safehouse dann still. Safehouse: kein Effekt während einer Verfolgung. Wer ungesehen dort steht (unter 2 m/s), baut Heat doppelt so schnell ab (`pois.isHiding`); E besticht für $150 je Heat-Stufe (Sperre 30 s).
+- **Hotkeys:** G wirkt in Menü und Garage, im Run nur innerhalb des Garagen-Rings (`state.atGarage`, `garageKeysAllowed()`), die Zifferntasten nur in der Garage; R startet im Run erst nach 0,8 s Halten neu (`input.restartHold`); sonst meldet die Statuszeile den Grund. P und Esc schalten nur zwischen `playing` und `paused` um (siehe Screens), Menü, Garage und Ergebnis bleiben unberührt.
 - **Verborgener Tab:** `visibilitychange` ruft `setHidden()`: Profil speichern, laufenden Run pausieren (bleibt nach dem Zurückkehren pausiert), `audio.setSuspended(hidden)`. Mit `keepRunningHidden` (main.js setzt es bei `?audiotest` und `?bench`) wird nur gespeichert, damit Pane-Skripte im verborgenen Pane weiterlaufen.
 - **Kollision (Phase 1):** Wände und Props schaden nur mit der Geschwindigkeit *in* die Fläche (> 4 m/s) und höchstens alle 0,35 s (`player.wallHitCooldown`); Schaden `= v_n·1,1/(Masse·0,75+0,25)`. Beim Streifen dreht die Nase mit 10/s zur Wandtangente, das Substepping läuft weiter, Wandreibung ist proportional zur Normalgeschwindigkeit. Nicht zerstörbare Props verhalten sich wie Wände; nur ein Prop, der bricht, bremst (anteilig zum frontalen Anteil). Spieler↔Verkehr und Spieler↔Polizei trennen sich in jedem Schritt über `resolveBodies`, der Cooldown begrenzt nur Impuls, Schaden und Effekte. Jede Positionskorrektur von außen (Verkehr, Polizei, Gefahren) läuft über `nudgePlayer`.
 - **Schaden:** `player.damage(amount, source)` ist die einzige Stelle für Rüstung (`armorDamageFactor`), `mission.collisionCount` (crash/hazard) und `cleanEscape.crashes` (crash). Aufrufer übergeben den rohen Treffer.
@@ -160,6 +161,21 @@ Spiellogik ruft `random()` aus `core/rng.js`, nie `Math.random` (ein Test prüft
 
 `resetRunState(state, spawn)` (`game/runReset.js`) setzt alle reinen State-Felder eines neuen Runs, ohne Meshes, Entities oder Zufall. Die Wirkung entspricht dem alten `reset()`; was der Plan darüber hinaus zurücksetzen will (u. a. `combo.best`), ergänzt Phase 6b. Den Rest (Contract-Wurf, Systeme, Entities, erste Spawns) macht `createRunReset(ctx).reset`.
 
+## Eine Nacht (Phase 6b)
+
+`state.run = {loot, banked, bust, result, secured, lost, bonus}` (`game/run.js`, rein). `loot` ist ungesichert, `state.cash` ist die Bank des Profils.
+
+- **Einnahmen:** `economy.addCash(amount, {secured})` zahlt in `run.loot` (Pickups, Kopfgeld, Missionen samt Bonus und Kette, Events, Rennen, Tags, Clean Escape). Nur Contract- und Achievement-Prämien sind `secured` (sie gelten sofort als ausgezahlt). Ausgaben (`spendCash`) nutzen immer die Bank. Prämien mit `secured` werden ohne Bezirks-, Ruf- und Provoke-Bonus gezahlt; Provoke verstärkt nur `source: "pickup"`.
+- **Heat durch Verhalten** (`game/wanted.js`): eine Zeugen-Regel (`witnessed`: Streife mit Sicht innerhalb `CONFIG.police.witnessRange`). Bei Heat 0 heben Rasen (über 85 % Höchsttempo, 1,5 s), Nitro und zerstörte Props auf 1; Rammen gibt +1 (Sperre 10 s), ein gesehener Unfall oder drei Unfälle in 10 s ebenso. Missionen heben Heat als Auslöser (`heatOn`: `onStart` oder `onCargo`). Alle Zeiten sind Simulationszeit in `state.wanted`.
+- **Clean Escape:** startet einmal bei Heat 4 (bis Heat wieder 0 war) und zählt nur natürlichen Abbau: `updateWanted(level, source)` beendet ihn bei jeder anderen Senkung.
+- **Garage:** Reparatur $1,5 je HP (+$0,5 je Heat-Stufe), Nitro gratis; ohne Geld gratis bis 25 %. Passive Regeneration 0,4 HP/s (0,3 mit Heat), unter 25 % keine.
+- **EMP und Scanner:** EMP betäubt Cops 4 s an Ort und Stelle, Heat bleibt, der Abbau läuft 8 s halb so schnell. Scanner zeigt 8 s alle Cops samt Sichtkreis auf der Minimap. Beide erscheinen erst ab Heat 2, höchstens 1 EMP und 2 Scanner.
+- **Balancing:** `node scripts/fairness.mjs . <seed> [--clean]` misst Überlebenszeit und Entkommen je Heat-Stufe.
+- **Banken:** E im Safehouse-Ring außerhalb von CHASE (`game/pois.js`, vor der Bestechung).
+- **Enden** (`game/runLoop.js`, `systems.run.end`): `busted` (2 Cops in Kontaktradius + 1,5 m und v < 4 m/s für 2,5 s; die Leiste leert sich doppelt so schnell), `wrecked` (25 % bleiben), `dawn` (`time.cycle = 2`, `NIGHT_SECONDS` = 720; +10 %). Alle führen nach `results`. Ein Neustart verwirft die Beute.
+- **Polizei:** Läuft der Bust-Timer, rammen die Cops den stehenden Spieler nicht weiter, sondern halten ihn fest (`systems/policeDrive.js`).
+- **Messläufe:** `runtime.setBustEnabled(false)` (Bench, `?scenario`, Allokationslauf, 120-s-Abnahme); die Regel selbst bleibt unverändert. Die Bot-Abnahme ist `scripts/lib/runLoopRun.mjs`.
+
 ## Fixer Takt und Reihenfolge pro Frame
 
 1. `input.update(dt)`: Tastatur-Rampe, Gamepad lesen.
@@ -184,7 +200,7 @@ Spiellogik ruft `random()` aus `core/rng.js`, nie `Math.random` (ein Test prüft
 Test-Bibliotheken in `scripts/lib/` (ohne Abhängigkeiten):
 - `domStub.mjs`: `document`, `window = globalThis`, `localStorage`, `navigator`, Canvas mit No-op-2D-Kontext. Listener werden mitgeschrieben, `fireEvent()` löst sie aus. `domWrites` zählt unabhängig vom Spiel jeden Write auf Stub-Elementen (textContent, innerHTML, className, hidden, style, setAttribute; classList nur echte Änderungen); damit prüft der Test das HUD-Budget (≤ 12 Writes pro Frame, 0 innerHTML im Spiel).
 - `audioMock.mjs`: Mock-`AudioContext`, zählt `setTargetAtTime`, kennt `state`, `suspend()`, `resume()`; `createAudioParam` für Einzeltests.
-- `headlessAllocRun.mjs`: Allokations-Messung in einem frischen Kindprozess (sauberer Heap, 64 MB junge Generation); der Test verlangt 0 GCs im Messfenster. Szenarien: `drive`, `steady` (Heat 5, Spawns eingefroren) und `spawns` (Heat 5 mit allem, in jedem Fenster kurz Heat 2, damit Cops abziehen und neue kommen). Die Abnahme „Heat 5 über 120 s“ (Cop-Überlappung, kein Spawn im Bild, Spike-Strips, endliche Werte, Einheitenlimit) steht als eigene Suite in `logic-smoke.mjs`.
+- `headlessAllocRun.mjs`: Allokations-Messung in einem frischen Kindprozess (sauberer Heap, 128 MB junge Generation, synchrones JIT, damit der Wert nicht von Maschine und Last abhängt); der Test verlangt 0 GCs im Messfenster. Szenarien: `drive`, `steady` (Heat 5, Spawns eingefroren) und `spawns` (Heat 5 mit allem, in jedem Fenster kurz Heat 2, damit Cops abziehen und neue kommen). Die Abnahme „Heat 5 über 120 s“ (Cop-Überlappung, kein Spawn im Bild, Spike-Strips, endliche Werte, Einheitenlimit) steht als eigene Suite in `logic-smoke.mjs`.
 - `headlessRuntime.mjs`: `createHeadlessRuntime({ seed })` baut die echte Runtime (`createGameRuntime`, Welt, Autos, KI) mit Stub-Renderer, No-op-Post, zählendem Audio-Proxy und Stub-HUD. `step(n, input)` ruft n-mal `runtime.update(1/60, input)`, `stateHash()` liefert einen Fingerabdruck des Sim-Zustands. `performance.now` läuft dabei auf einer Fake-Uhr.
 
 Determinismus: Three.js zieht Objekt-UUIDs aus `Math.random`. In einem langlebigen Prozess verschieben warme Geometrie-Caches deshalb den Zufallsstrom; der Seed-Vergleich läuft darum in frischen Kindprozessen (`headlessHashRun.mjs`), so wie ein frisch geladener Browser-Tab.

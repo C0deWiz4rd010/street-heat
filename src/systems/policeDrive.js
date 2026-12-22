@@ -7,6 +7,7 @@ import { CONFIG, POLICE_UNITS, SURFACES } from "../config.js";
 import { hasLineOfSight, nearestNode, nextWaypoint } from "../ai/police.js";
 import { FORMATION_ROLES, arrivalSpeed, clampToRoad, cornerFactor, pickSearchNode, predictSearch, roleTarget } from "../ai/policeRoles.js";
 import { surfaceAt } from "../physics/vehicle.js";
+import { PLAYER_CONTACT_SHARE, RUN_RULES } from "../game/run.js";
 import { roadSurfaceAt } from "../world/heights.js";
 import { buildLaneGraph, chooseNextEdge, nearestLane } from "../world/lanes.js";
 import { pushOutBuildings } from "../world/spatial.js";
@@ -23,8 +24,10 @@ const BRAKE_RATE = 6;
 const ARRIVAL_RANGE = 25;
 const ARRIVAL_LATERAL = 6;
 // A player slower than this (m/s) is not paced: close cops drive into him, at RAM_SPEED so hits stay survivable.
-const STANDING_SPEED = 4;
+const STANDING_SPEED = RUN_RULES.bustSpeed;
 const RAM_SPEED = 9;
+// Once an arrest is under way (game/run.js) they hold him instead: wished speed per metre left until contact.
+const CLOSE_IN_RATE = 3;
 // Stuck: slower than this (m/s) for STUCK_AFTER s while wanting to move: reverse, then use the roads.
 const STUCK_SPEED = 1.2;
 const STUCK_AFTER = 0.6;
@@ -116,6 +119,11 @@ export function createPoliceDriver({ police, state, world, roadGraph, getDistric
             plan.x = player.x;
             plan.z = player.z;
             plan.speed = Math.min(plan.speed, RAM_SPEED);
+            // Ramming on would shove him around until he is scrap before the arrest is complete.
+            if (state.run.bust > 0) {
+                const gap = dist - (agent.radius + (player.radius ?? CONFIG.player.radius)) * PLAYER_CONTACT_SHARE;
+                plan.speed = Math.min(plan.speed, Math.max(0, gap * CLOSE_IN_RATE));
+            }
             return;
         }
         // A clear run at a player who is well ahead: the cop floors it (only on tarmac, see drive()).

@@ -25,7 +25,7 @@ export function inRun(screen) {
     return screen === "playing" || screen === "paused";
 }
 
-/** G and the number keys work in menu and garage, and in a run only inside the garage ring (BUG-UI1, BUG-R4). */
+/** G works in menu and garage, and in a run only inside the garage ring (BUG-UI1, BUG-R4). */
 export function garageKeysAllowed(state) {
     if (state.screen === "garage" || state.screen === "menu") return true;
     return inRun(state.screen) && Boolean(state.atGarage);

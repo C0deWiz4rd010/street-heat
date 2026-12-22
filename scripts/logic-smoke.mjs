@@ -32,7 +32,8 @@ const music = await import("../src/music.js");
 const { SIREN_MODES, sirenLevelFor, sirenModeFor } = await import("../src/siren.js");
 const { DEFAULT_BINDINGS, RESERVED_KEYS, normalizeBindings, rebind, translateKey } = await import("../src/bindings.js");
 const { PAD, deadzone, readGamepad, rumbleFor, triggersToAxis } = await import("../src/gamepad.js");
-const { rampSteer, stickDeadzone } = await import("../src/input.js");
+const { createInput, rampSteer, stickDeadzone } = await import("../src/input.js");
+const { countBustCops, newRun, settleRun, stepBust } = await import("../src/game/run.js");
 const { driftAngleScale, driftCounterMult, smoothAnalogSteer } = await import("../src/systems/player.js");
 const { axisVelocity, axisYaw, clamp: clampValue, distanceSq: distSq, turnToward, wrapAngle } = await import("../src/util/math.js");
 const { COMBO_MAX_MULTIPLIER, comboMultiplier, heatDecayDelay, registerCombo, stepHeatDecay, tickCombo } = await import("../src/scoring.js");
@@ -1781,10 +1782,10 @@ describe("garage, safehouse and the E key (BUG-POI1, GP-EXPL-*)", () => {
             stepWithCops(game, idle().press("e"), { far });
             stepWithCops(game, idle().press("e"), { far });
             assert.equal(game.state.wanted.status, "SEARCH");
-            assert.equal(game.state.cash, 880, "two presses inside the cooldown: one bribe of $120");
+            assert.equal(game.state.cash, 700, "two presses inside the cooldown: one bribe of $150 per level");
             assert.equal(game.state.wanted.level, 1);
-            stepWithCops(game, idle(), { far });
-            assert.equal(game.state.wanted.level, 1, "the bribe restarts the free tick instead of stacking with it");
+            for (let i = 0; i < 3 * 60; i += 1) stepWithCops(game, idle(), { far });
+            assert.equal(game.state.wanted.level, 1, "no free tick after the bribe (hiding alone needs longer)");
         });
     });
 
@@ -1801,8 +1802,10 @@ describe("garage, safehouse and the E key (BUG-POI1, GP-EXPL-*)", () => {
             for (let i = 0; i < 20; i += 1) stepWithCops(game, idle(), { chaseDistance: 8, far });
             assert.equal(game.state.wanted.status, "CHASE");
             assert.equal(game.state.player.health, 50, "no repair tick during a chase");
+            game.state.cash = 100;
             stepWithCops(game, idle(), { far });
             assert.equal(game.state.player.health, 68, "unseen, the garage repairs again (+18)");
+            assert.equal(game.state.cash, 55, "for $2.5 per HP at heat 2");
 
             game.state.player.health = 50;
             game.state.cash = 99999;
@@ -1811,6 +1814,556 @@ describe("garage, safehouse and the E key (BUG-POI1, GP-EXPL-*)", () => {
             assert.equal(game.state.upgrades.armor, armor + 1);
             assert.equal(game.state.player.health, 50, "armor raises max health only");
         });
+    });
+});
+
+describe("exploits, heat and reset (Phase 6b)", () => {
+    const far = { x: 60, z: 60 };
+    /** Steps with every cop held far away (unseen). */
+    const unseen = (game, steps) => {
+        for (let i = 0; i < steps; i += 1) stepWithCops(game, idle(), { far });
+    };
+    const emptyWorld = (game) => {
+        for (const list of [game.runtime.entities.pickups, game.runtime.entities.traffic, game.runtime.entities.hazards]) list.length = 0;
+        game.runtime.setSpawnsFrozen(true);
+    };
+
+    it("18 s in the safehouse during a chase do not lower the heat; standing unseen there decays twice as fast", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const safehouse = poi("safehouse");
+            runtime.entities.pickups.length = 0;
+            raiseHeat(game, 2);
+            emptyWorld(game);
+            runtime.placePlayer(safehouse.x, safehouse.z, 0);
+            for (let i = 0; i < 18 * 60; i += 1) stepWithCops(game, idle(), { chaseDistance: 8, far });
+            assert.equal(state.wanted.status, "CHASE");
+            assert.equal(state.wanted.level, 2);
+
+            // Decay time at heat 2, unseen, in the open and hidden in the safehouse.
+            const seconds = (spot) => {
+                runtime.setHeat(2);
+                state.wanted.decay = 0;
+                runtime.placePlayer(spot.x, spot.z, 0);
+                let steps = 0;
+                while (state.wanted.level === 2 && steps < 60 * 60) {
+                    stepWithCops(game, idle(), { far });
+                    steps += 1;
+                }
+                return steps / 60;
+            };
+            const open = seconds({ x: 0, z: 0 });
+            const hidden = seconds(safehouse);
+            assert.ok(hidden < open * 0.55, `hidden ${hidden.toFixed(1)} s, open ${open.toFixed(1)} s`);
+        }));
+
+    it("clean escape: paid for natural decay only, not after a bribe, a hideout or an EMP", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            runtime.entities.pickups.length = 0;
+            raiseHeat(game, 4);
+            emptyWorld(game);
+            runtime.placePlayer(0, 0, 0);
+            const escape = (drop) => {
+                runtime.setHeat(0);
+                unseen(game, 1);
+                runtime.setHeat(4);
+                unseen(game, 1);
+                assert.equal(state.cleanEscape.active, true);
+                state.run.loot = 0;
+                drop();
+                for (let i = 0; i < 80 * 60 && state.wanted.level > 0; i += 1) unseen(game, 1);
+                unseen(game, 1);
+                assert.equal(state.wanted.level, 0);
+                return state.run.loot;
+            };
+            assert.ok(escape(() => {}) >= 500, "shaken off by driving");
+            assert.equal(escape(() => {
+                const safehouse = poi("safehouse");
+                state.cash = 2000;
+                state.safehouseBribeCooldown = 0;
+                runtime.placePlayer(safehouse.x, safehouse.z, 0);
+                stepWithCops(game, idle().press("e"), { far });
+                assert.equal(state.cash, 1400, "bribed at heat 4");
+                runtime.placePlayer(0, 0, 0);
+            }), 0);
+            // Hiding speeds the decay up; leaving before the level drops does not make it natural again.
+            assert.equal(escape(() => {
+                const safehouse = poi("safehouse");
+                state.cash = 0;
+                runtime.placePlayer(safehouse.x, safehouse.z, 0);
+                unseen(game, 60);
+                assert.equal(state.wanted.level, 4, "left before the first drop");
+                assert.equal(state.cleanEscape.active, false, "the hideout ends the clean escape");
+                runtime.placePlayer(0, 0, 0);
+            }), 0);
+            // An EMP leaves the level where it is, and the way down that follows does not pay.
+            assert.equal(escape(() => {
+                runtime.entities.pickups.push({ type: "emp", x: state.player.x, z: state.player.z, baseY: 1.35, y: 1.35, rx: 0, ry: 0, spin: 2, t: 0, districtId: state.district.id });
+                unseen(game, 2);
+                assert.equal(state.wanted.level, 4);
+                state.run.loot = 0;
+            }), 0);
+        }));
+
+    it("EMP keeps the heat and stuns the cops in place; after 4 s they drive again (GP-EMP-ESCAPE)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            runtime.entities.pickups.length = 0;
+            raiseHeat(game, 3);
+            game.step(240, idle());
+            runtime.setSpawnsFrozen(true);
+            const police = runtime.entities.police;
+            const count = police.length;
+            const cop = police[0];
+            Object.assign(cop, { x: state.player.x + 12, z: state.player.z });
+            runtime.entities.pickups.push({ type: "emp", x: state.player.x, z: state.player.z, baseY: 1.35, y: 1.35, rx: 0, ry: 0, spin: 2, t: 0, districtId: state.district.id });
+            game.step(1, idle());
+            assert.equal(state.wanted.level, 3, "the heat stays");
+            assert.equal(police.length, count, "nobody is removed");
+            assert.ok(cop.stunned > 3.9);
+            const held = { x: cop.x, z: cop.z };
+            game.step(3 * 60, idle());
+            assert.ok(Math.hypot(cop.x - held.x, cop.z - held.z) < 0.5, "stands still");
+            game.step(3 * 60, idle());
+            assert.equal(cop.stunned, 0);
+            assert.ok(Math.hypot(cop.x - held.x, cop.z - held.z) > 2, "drives again");
+        }));
+
+    it("EMP and scanner pickups: none below heat 2, at most 1 EMP and 2 scanners; scanner intel lasts 8 s", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const { pickups } = runtime.entities;
+            const spawn = (heat) => {
+                runtime.setHeat(heat);
+                pickups.length = 0;
+                const counts = {};
+                for (let i = 0; i < 600; i += 1) {
+                    runtime.spawnPickup();
+                    const type = pickups.at(-1).type;
+                    counts[type] = (counts[type] ?? 0) + 1;
+                }
+                return [counts.emp ?? 0, counts.intel ?? 0];
+            };
+            runtime.setBustEnabled(false);
+            assert.deepEqual(spawn(1), [0, 0]);
+            assert.deepEqual(spawn(5), [1, 2]);
+            pickups.length = 0;
+            pickups.push({ type: "intel", x: state.player.x, z: state.player.z, baseY: 1.35, y: 1.35, rx: 0, ry: 0, spin: 2, t: 0, districtId: state.district.id });
+            game.step(1, idle());
+            assert.equal(state.wanted.level, 5, "intel does not lower the heat");
+            assert.ok(state.wanted.intel > 7.9);
+            game.step(8 * 60, idle());
+            assert.ok(state.wanted.intel < 1e-6, "over after 8 s");
+        }));
+
+    it("provoke boosts cash pickups only, not job cash; contracts are paid as announced (GP-EXPL-PROVOKE)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            state.achievements = ACHIEVEMENTS.map((item) => item.id);
+            state.contract.claimed = true;
+            const job = () => {
+                state.run.loot = 0;
+                Object.assign(state.mission, { type: "delivery", stage: 1, chainStep: 1, chainLength: 3, cashoutMultiplier: 1, isBoss: false, bonus: null });
+                runtime.missions.complete();
+                return state.run.loot;
+            };
+            runtime.notifier.clear();
+            const plain = job();
+            const jobToasts = runtime.notifier.list.map((toast) => toast.text).join(" | ");
+            assert.ok(jobToasts.includes("Beute +$") && !jobToasts.includes("Bank +$"), jobToasts);
+            state.provoke.active = 20;
+            assert.equal(job(), plain);
+            const pickup = () => {
+                state.run.loot = 0;
+                runtime.entities.pickups.length = 0;
+                runtime.entities.pickups.push({ type: "cash", x: state.player.x, z: state.player.z, baseY: 1.35, y: 1.35, rx: 0, ry: 0, spin: 2, t: 0, districtId: state.district.id });
+                game.step(1, idle());
+                const shown = runtime.notifier.list.map((toast) => toast.text).join(" | ");
+                assert.ok(shown.includes(`+$${state.run.loot} Beute`), shown);
+                return state.run.loot;
+            };
+            runtime.notifier.clear();
+            const boosted = pickup();
+            state.provoke.active = 0;
+            runtime.notifier.clear();
+            assert.ok(Math.abs(boosted - pickup() * 1.5) <= 1, "x1.5 on the pickup");
+        }));
+
+    it("closure barriers can be hit, stay after the reward and have a contact cooldown (BUG-CLOSURE)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const { eventPickups, hazards } = runtime.entities;
+            emptyWorld(game);
+            runtime.setSpawnsFrozen(false);
+            // Roll world events until a closure appears.
+            let event = null;
+            for (let i = 0; i < 400 && !event; i += 1) {
+                eventPickups.length = 0;
+                hazards.length = 0;
+                state.worldEvent.active = false;
+                state.worldEvent.timer = 0;
+                game.step(1, idle());
+                event = eventPickups.find((entry) => entry.kind === "closure") ?? null;
+            }
+            assert.ok(event, "a closure spawned");
+            runtime.setSpawnsFrozen(true);
+            runtime.entities.traffic.length = 0;
+            const barrier = hazards.find((entry) => entry.type === "closureBarrier");
+            Object.assign(state.player, { health: 100 });
+            const hits = () => {
+                let count = 0;
+                for (let i = 0; i < 60; i += 1) {
+                    runtime.placePlayer(barrier.x, barrier.z, 0);
+                    if (stepDamage(game, idle()) > 0) count += 1;
+                }
+                return count;
+            };
+            assert.equal(hits(), 1, "one hit within the cooldown");
+            assert.ok(hazards.includes(barrier) && eventPickups.includes(event), "not collected from a barrier");
+            const events = state.stats.events;
+            runtime.placePlayer(event.x, event.z, 0);
+            runtime.notifier.clear();
+            game.step(1, idle());
+            assert.equal(state.stats.events, events + 1, "the gap pays");
+            const toasts = runtime.notifier.list.map((toast) => toast.text).join(" | ");
+            assert.ok(toasts.includes("Beute +$") && !toasts.includes("Bank +$"), toasts);
+            assert.ok(hazards.includes(barrier), "the barriers stay");
+        }));
+
+    it("witnesses: speeding in front of a patrol raises heat 0 to 1 with a reason; without one it does not", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            emptyWorld(game);
+            const police = runtime.entities.police;
+            const drive = (distance, seconds, setup = {}) => {
+                runtime.setHeat(0);
+                for (let i = 0; i < seconds * 60; i += 1) {
+                    runtime.placePlayer(0, -100, 0);
+                    Object.assign(state.player, { vx: 0, vz: 28, speed: 28, speedMag: 28 }, setup);
+                    for (const agent of police) Object.assign(agent, { x: 0, z: -100 - distance, speed: 0, losTimer: 0 });
+                    game.step(1, createFakeInput({ throttle: true }));
+                    if (state.wanted.level) return (i + 1) / 60;
+                }
+                return null;
+            };
+            runtime.setSpawnsFrozen(false);
+            game.step(120, idle());
+            runtime.setSpawnsFrozen(true);
+            assert.ok(police.length > 0, "patrols at heat 0");
+            assert.equal(drive(80, 3), null, "too far to see");
+            const after = drive(20, 3);
+            assert.ok(after >= 1.4 && after <= 2, `after 1.5 s: ${after}`);
+            assert.equal(state.wanted.level, 1);
+            assert.match(state.statusMessage, /beim Rasen gesehen/);
+        }));
+
+    it("a witnessed traffic crash raises the heat up to 2 and never further", async () => {
+        const { createWanted } = await import("../src/game/wanted.js");
+        const state = { running: false, cameraShake: 0, player: { x: 0, z: 0 }, wanted: { level: 0, clock: 0, crashLog: [], crashCooldown: 0, ramCooldown: 0 } };
+        const entities = { police: [{ x: 10, z: 0, los: true }], hazards: [] };
+        const wanted = createWanted({ state, entities, notify() {}, systems: { economy: { getHeatTier: () => ({ name: "" }) } } });
+        const levels = [];
+        for (let i = 0; i < 4; i += 1) {
+            state.wanted.crashCooldown = 0;
+            wanted.registerTrafficCrash();
+            levels.push(state.wanted.level);
+        }
+        assert.deepEqual(levels, [1, 2, 2, 2]);
+    });
+
+    it("ramming a cop raises the heat once per 10 s", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            runtime.entities.pickups.length = 0;
+            raiseHeat(game, 1);
+            emptyWorld(game);
+            const ram = () => {
+                const agent = runtime.entities.police[0];
+                runtime.placePlayer(0, -100, 0);
+                Object.assign(state.player, { vx: 0, vz: 16, speed: 16, speedMag: 16, health: 100 });
+                Object.assign(agent, { x: 0, z: -97.6, speed: 0, cooldown: 0, leaving: false });
+                game.step(1, idle());
+            };
+            ram();
+            assert.equal(state.wanted.level, 2);
+            ram();
+            assert.equal(state.wanted.level, 2, "cooldown");
+            state.wanted.ramCooldown = 0;
+            ram();
+            assert.equal(state.wanted.level, 3);
+        }));
+
+    it("a heist's heat comes with the cargo, not with the job (GP-HEAT-1)", () => {
+        const heist = MISSION_CHAINS.industrial.find((entry) => entry.type === "heist");
+        assert.equal(heist.heatOn, "onCargo");
+    });
+
+    it("60 s paused leave the weather timer unchanged", () =>
+        withGame((game) => {
+            game.step(1, idle());
+            game.runtime.screens.pause();
+            const timer = game.state.weather.timer;
+            game.step(60 * 60, idle());
+            assert.equal(game.state.weather.timer, timer);
+        }));
+
+    it("resetRunState restores every run field, however dirty (BUG-RESET2)", async () => {
+        const { resetRunState } = await import("../src/game/runReset.js");
+        const spawn = { x: 3, z: 4, rotation: 1 };
+        // Profile, session and fields other systems own (missions.start, modes.stop, the save).
+        const kept = new Set(["profile", "cash", "bestScore", "playerModelIndex", "unlockedCars", "carUpgrades", "carLooks", "upgrades", "look",
+            "unlocks", "reputation", "districtUnlocks", "medals", "tags", "achievements", "lifetime", "contract", "mission", "modifiers", "debug",
+            "renderPose", "resolvedLook", "lookCache", "upgradeVersion", "spawnsFrozen", "screen", "statusMessage", "statusTimer", "restartHold", "race"]);
+        const dirty = (target, key) => {
+            const value = target[key];
+            if (typeof value === "number") target[key] = 7777;
+            else if (typeof value === "boolean") target[key] = !value;
+            else if (typeof value === "string") target[key] = "dirty";
+            else if (Array.isArray(value)) value.push("dirty");
+            else if (value && typeof value === "object") for (const inner of Object.keys(value)) dirty(value, inner);
+            else target[key] = "dirty";
+        };
+        const used = createInitialState();
+        const fresh = createInitialState();
+        for (const key of Object.keys(used)) if (!kept.has(key) && key !== "district") dirty(used, key);
+        used.district = DISTRICTS[3];
+        resetRunState(used, spawn);
+        resetRunState(fresh, spawn);
+        for (const key of Object.keys(fresh)) if (!kept.has(key)) assert.deepEqual(used[key], fresh[key], key);
+    });
+
+    it("a run above the old record is a new record, though the save is written during the run (BUG-SCORE1)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            state.bestScore = 1000;
+            runtime.reset();
+            state.score = 5000;
+            state.cash = 100;
+            game.step(3 * 60, idle());
+            runtime.endRun("busted");
+            assert.equal(state.stats.newRecord, true);
+            assert.ok(state.bestScore >= 5000);
+        }));
+
+    it("deleting the profile takes neither the score nor the contract of the running night along (BUG-SAVE1)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            state.score = 5000;
+            Object.assign(state.contract, { progress: 2, claimed: true });
+            state.run.loot = 900;
+            runtime.resetProfile();
+            assert.deepEqual([state.score, state.bestScore, state.contract.progress, state.contract.claimed, state.run.loot, state.screen], [0, 0, 0, false, 0, "menu"]);
+        }));
+
+    it("garage and regeneration: a broke car is patched up to a quarter, below that nothing heals by itself (GP-EXPL-GARAGE)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const garage = poi("garage");
+            emptyWorld(game);
+            state.cash = 0;
+            Object.assign(state.player, { health: 10, regenCooldown: 0 });
+            runtime.placePlayer(0, -100, 0);
+            game.step(10 * 60, idle());
+            assert.equal(state.player.health, 10, "no regeneration below 25 %");
+            runtime.placePlayer(garage.x, garage.z, 0);
+            game.step(12 * 60, idle());
+            assert.ok(state.player.health >= 25 && state.player.health < 30, `${state.player.health}`);
+            assert.equal(state.cash, 0);
+            runtime.placePlayer(0, -100, 0);
+            const before = state.player.health;
+            state.player.regenCooldown = 0;
+            game.step(10 * 60, idle());
+            assert.ok(Math.abs(state.player.health - before - 4) < 0.1, "0.4 HP/s");
+        }));
+});
+
+describe("run loop (Phase 6b: GP-STAKES-1, INPUT-HOTKEYS)", () => {
+    const standing = { x: 0, z: 0 };
+    const cop = (x, z = 0) => ({ x, z, radius: 2.1, leaving: false });
+    /** Feeds `seconds` of fixed steps to the arrest rule; returns the step it fired at, or -1. */
+    const arrest = (run, seconds, cops, speed) => {
+        for (let i = 0; i < Math.round(seconds * 60); i += 1) if (stepBust(run, 1 / 60, cops, speed)) return i + 1;
+        return -1;
+    };
+
+    it("bust after 2.5 s with 2 cops at v = 2, none at v = 6 or with one cop; the bar drains", () => {
+        const two = countBustCops([cop(3), cop(-3)], standing, 2);
+        assert.equal(two, 2);
+        assert.equal(countBustCops([cop(3), cop(-9), { ...cop(2), leaving: true }], standing, 2), 1, "far and leaving cops do not count");
+        assert.equal(arrest(newRun(), 3, two, 2), 150, "fires at exactly 2.5 s");
+        assert.equal(arrest(newRun(), 30, two, 6), -1, "a moving player is not arrested");
+        assert.equal(arrest(newRun(), 30, 1, 2), -1, "one cop is not enough");
+        const run = newRun();
+        arrest(run, 2, 2, 2);
+        arrest(run, 0.5, 0, 2);
+        assert.ok(run.bust > 0.9 && run.bust < 1.1, `drains twice as fast: ${run.bust}`);
+        arrest(run, 1, 2, 9);
+        assert.equal(run.bust, 0);
+    });
+
+    it("the three endings split the loot: busted 0, wrecked 25 %, dawn all of it plus 10 %", () => {
+        const end = (reason) => {
+            const run = { ...newRun(), loot: 1000 };
+            assert.equal(settleRun(run, reason), true);
+            assert.equal(settleRun(run, "dawn"), false, "a night ends once");
+            return [run.secured, run.lost, run.loot, run.result];
+        };
+        assert.deepEqual(end("busted"), [0, 1000, 0, "busted"]);
+        assert.deepEqual(end("wrecked"), [250, 750, 0, "wrecked"]);
+        assert.deepEqual(end("dawn"), [1100, 0, 0, "dawn"]);
+    });
+
+    it("earnings are loot; contracts and achievements go to the bank; a bust takes only the loot", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            state.achievements = ACHIEVEMENTS.map((item) => item.id);
+            state.contract.claimed = true;
+            state.cash = 500;
+            runtime.missions.complete();
+            const loot = state.run.loot;
+            assert.ok(loot > 0, "a mission pays into the loot");
+            assert.equal(state.cash, 500, "nothing of it is banked yet");
+
+            Object.assign(state.contract, { id: CONTRACTS[0].id, base: CONTRACTS[0].target, claimed: false });
+            runtime.missions.complete();
+            const banked = state.cash;
+            assert.ok(banked >= 500 + CONTRACTS[0].reward, `the contract reward is safe at once: ${banked}`);
+            const lootNow = state.run.loot;
+            runtime.endRun("busted");
+            assert.deepEqual([state.cash, state.run.loot, state.run.lost], [banked, 0, lootNow]);
+        }));
+
+    it("banking at the safehouse raises cash, but not during a chase", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const safehouse = poi("safehouse");
+            const far = { x: 60, z: 60 };
+            runtime.entities.pickups.length = 0;
+            raiseHeat(game, 2);
+            for (let i = 0; i < 5 && state.wanted.status !== "CHASE"; i += 1) stepWithCops(game, idle(), { chaseDistance: 8, far });
+            runtime.placePlayer(safehouse.x, safehouse.z, 0);
+            state.cash = 500;
+            state.run.loot = 800;
+            for (let i = 0; i < 5; i += 1) stepWithCops(game, idle().press("e"), { chaseDistance: 8, far });
+            assert.equal(state.wanted.status, "CHASE");
+            assert.deepEqual([state.cash, state.run.loot], [500, 800], "no banking while chased");
+            assert.match(state.actionPrompt, /erst die Verfolger/);
+
+            stepWithCops(game, idle(), { far });
+            stepWithCops(game, idle(), { far });
+            assert.equal(state.actionPrompt, "E Beute sichern: $800");
+            stepWithCops(game, idle().press("e"), { far });
+            assert.deepEqual([state.cash, state.run.loot, state.run.banked], [1300, 0, 800], "banked, and the same press paid no bribe");
+
+            state.run.loot = 600;
+            runtime.endRun("busted");
+            assert.deepEqual([state.cash, state.run.lost, state.screen, state.running], [1300, 600, "results", false]);
+            assert.equal(game.ui.gameOverTitle.textContent, "VERHAFTET");
+            assert.match(game.ui.finalStats.innerHTML, /Die Polizei hat dich festgesetzt[\s\S]*Verlorene Beute[\s\S]*\$600/);
+            assert.match(game.ui.finalStats.innerHTML, /Heute auf die Bank: <b>\$800</);
+        }));
+
+    it("restart forfeits the loot; a wrecked car keeps a quarter; dawn comes from the clock", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            state.cash = 100;
+            state.run.loot = 400;
+            runtime.reset();
+            assert.deepEqual([state.cash, state.run.loot, state.run.result], [100, 0, null]);
+            state.run.loot = 400;
+            state.player.lastChanceUsed = true;
+            runtime.damagePlayer(1000, "crash");
+            assert.deepEqual([state.run.result, state.cash, state.screen], ["wrecked", 200, "results"]);
+            runtime.reset();
+            state.run.loot = 400;
+            state.time.cycle = 1.9999;
+            game.step(5, idle());
+            assert.deepEqual([state.run.result, state.cash, state.run.bonus], ["dawn", 640, 40]);
+            assert.equal(game.ui.gameOverTitle.textContent, "MORGENGRAUEN");
+        }));
+
+    it("a night lasts 10 to 15 minutes of driving", () => {
+        assert.ok(night.NIGHT_SECONDS >= 600 && night.NIGHT_SECONDS <= 900, `${night.NIGHT_SECONDS} s`);
+    });
+
+    it("the HUD shows the loot, the arrest bar and GESEHEN / SUCHE", () =>
+        withGame((game) => {
+            const { state, ui, runtime } = game;
+            runtime.setSpawnsFrozen(true);
+            state.run.loot = 1234;
+            game.step(4, idle());
+            assert.equal(ui.lootText.textContent, "Beute $1.234");
+            assert.equal(ui.bustBar.classList.contains("show"), false);
+            runtime.setHeat(2);
+            game.step(4, idle());
+            assert.match(ui.wantedText.textContent, / · SUCHE$/);
+            state.run.bust = 1.5;
+            game.step(2, idle());
+            assert.equal(ui.bustBar.classList.contains("show"), true);
+            state.restartHold = 0.45;
+            game.step(2, idle());
+            assert.equal(ui.restartHint.textContent, "R halten für Neustart … 40 %");
+        }));
+
+    it("R restarts a running night only when held for 0.8 s; on the results screen at once", () => {
+        const realNow = performance.now;
+        let now = 1000;
+        performance.now = () => now;
+        let restarts = 0;
+        let inRunNow = true;
+        const input = createInput({ onRestart: () => (restarts += 1), restartNeedsHold: () => inRunNow, onSwitchCar() {} });
+        const key = (type) => fireEvent(window, type, { key: "r", target: null });
+        try {
+            key("keydown");
+            now += 500;
+            input.update(1 / 60);
+            assert.ok(input.restartHold > 0.6 && input.restartHold < 0.65);
+            key("keyup");
+            now += 500;
+            input.update(1 / 60);
+            assert.deepEqual([restarts, input.restartHold], [0, 0], "a tap or a short hold does nothing");
+            key("keydown");
+            now += 400;
+            key("keydown"); // key repeat does not start over
+            now += 400;
+            input.update(1 / 60);
+            input.update(1 / 60);
+            assert.equal(restarts, 1, "once per hold");
+            key("keyup");
+            inRunNow = false;
+            key("keydown");
+            assert.equal(restarts, 2, "instant outside a run");
+            key("keyup");
+        } finally {
+            performance.now = realNow;
+        }
+    });
+
+    describe("acceptance: seeded bot nights end by dawn, bust and wrecked", () => {
+        const script = fileURLToPath(new URL("./lib/runLoopRun.mjs", import.meta.url));
+        const runs = {};
+        before(async () => {
+            const run = promisify(execFile);
+            await Promise.all(["dawn", "bust", "wrecked"].map(async (ending) => {
+                const twice = await Promise.all([0, 1].map(() => run(process.execPath, [script, ending, String(DEFAULT_SEED)])));
+                runs[ending] = twice.map(({ stdout }) => JSON.parse(stdout));
+            }));
+        });
+
+        for (const [ending, result] of [["dawn", "dawn"], ["bust", "busted"], ["wrecked", "wrecked"]]) {
+            it(`${ending}: ends on the results screen, the same in two fresh processes`, () => {
+                const [first, second] = runs[ending];
+                assert.equal(first.result, result, JSON.stringify(first));
+                assert.equal(first.screen, "results");
+                assert.deepEqual(first, second);
+                const atStake = first.secured - first.bonus + first.lost;
+                assert.ok(atStake > 0, "there was loot to win or lose");
+                if (result === "busted") assert.deepEqual([first.secured, first.cash], [0, 0]);
+                if (result === "wrecked") assert.equal(first.secured, Math.round(atStake * 0.25));
+                if (result === "dawn") assert.deepEqual([first.lost, first.bonus], [0, Math.round(atStake * 0.1)]);
+            });
+        }
     });
 });
 
@@ -1827,6 +2380,7 @@ describe("nitro flames (BUG-FX1)", () => {
             assert.ok(attached(), "after reset()");
             game.state.unlockedCars.push(CAR_MODELS[1].id);
             game.runtime.reset({ showMenu: true });
+            game.runtime.openGarage();
             game.runtime.switchCar(1);
             assert.equal(game.state.playerModelIndex, 1);
             assert.ok(attached(), "after switchCar()");
@@ -1857,7 +2411,7 @@ describe("hotkey scoping and storm audio (BUG-R4, BUG-UI1, FLOW-P, AUD-14)", () 
         });
     });
 
-    it("G and number keys mid-run only work inside the garage ring", async () => {
+    it("G mid-run only works inside the garage ring, the number keys only in the garage (INPUT-HOTKEYS)", async () => {
         await withGame((game) => {
             const { state } = game;
             state.unlockedCars.push(CAR_MODELS[1].id);
@@ -1870,9 +2424,11 @@ describe("hotkey scoping and storm audio (BUG-R4, BUG-UI1, FLOW-P, AUD-14)", () 
             game.runtime.placePlayer(garage.x, garage.z, 0);
             game.step(1, idle());
             game.runtime.switchCar(1);
-            assert.equal(state.playerModelIndex, 1, "inside the garage ring the number keys swap cars");
+            assert.equal(state.playerModelIndex, 0, "even inside the ring the number keys do not swap cars mid-run");
             game.step(1, idle().press("g"));
             assert.equal(state.screen, "garage");
+            game.runtime.switchCar(1);
+            assert.equal(state.playerModelIndex, 1, "in the garage the number keys swap cars");
         });
     });
 
@@ -2642,7 +3198,7 @@ describe("walls, props and bodies (Phase 1 collision)", () => {
             return { steps: 20, input: idle() };
         };
         const copHit = (game) => {
-            game.runtime.setHeat(2);
+            game.runtime.setHeat(4);
             game.step(1, idle());
             const [cop, ...rest] = game.runtime.entities.police;
             rest.forEach((agent) => Object.assign(agent, { x: -60, z: 60 }));
@@ -3988,9 +4544,9 @@ describe("allocations (Phase 3: PERF-R6, PERF-2)", () => {
         assert.ok(result.cops >= 8, `the cops of heat 5 are out (${result.cops})`);
         assert.equal(result.copsAfter, result.cops, "a fixed cop count: frozen spawns also freeze retiring and knock-outs");
         assert.equal(result.collections, 0, "no GC inside the measured windows");
-        // Regression ceiling over the measured ~136 MB (Phase 5; ~150 MB before its quick distance rejects).
-        // History and the remaining sources: docs/perf-baseline.md.
-        assert.ok(result.kb < 170 * 1024, `steady allocation regressed: ${result.kb.toFixed(0)} KB`);
+        // Regression ceiling, 6 % over the measured 217 MB (synchronous JIT, see allocInFreshProcess: the number
+        // repeats on every machine). History and the remaining sources: docs/perf-baseline.md.
+        assert.ok(result.kb < 230 * 1024, `steady allocation regressed: ${result.kb.toFixed(0)} KB`);
     });
 
     // The plan's Phase 3 acceptance value. Not reached: the rest is mostly doubles boxed by interpreted or
@@ -4004,7 +4560,11 @@ describe("allocations (Phase 3: PERF-R6, PERF-2)", () => {
         assert.ok(steadyRun.kb <= 64, `${steadyRun.kb.toFixed(0)} KB / 3600 steps`);
     });
 
-    // TEST-1/ai: the same measurement with everything running, cops leaving and coming.
+});
+
+// A suite of its own: each measuring child blocks its shard for seconds, so the two run in different shards.
+describe("allocations including spawns (Phase 5: TEST-1/ai)", () => {
+    // The same measurement with everything running, cops leaving and coming.
     const spawnRun = allocInFreshProcess(DEFAULT_SEED, "spawns");
     it("heat 5 including spawns is measured over 3600 steps without a GC", () => {
         const result = spawnRun;
@@ -4012,8 +4572,8 @@ describe("allocations (Phase 3: PERF-R6, PERF-2)", () => {
         assert.equal(result.screen, "playing");
         assert.ok(result.spawned >= 12, `spawns inside the measured windows (${result.spawned})`);
         assert.equal(result.collections, 0, "no GC inside the measured windows");
-        // Regression ceiling over the measured ~138 MB.
-        assert.ok(result.kb < 170 * 1024, `allocation with spawns regressed: ${result.kb.toFixed(0)} KB`);
+        // Regression ceiling, 7 % over the measured 266 MB (synchronous JIT).
+        assert.ok(result.kb < 285 * 1024, `allocation with spawns regressed: ${result.kb.toFixed(0)} KB`);
     });
 
     // The plan's Phase 5 acceptance value. Not reached: see docs/perf-baseline.md (boxed doubles in the AI,
@@ -4920,8 +5480,13 @@ describe("props (Phase 4a: world/props.js, GPU-R10, GPU-R15, BUG-RESET1)", () =>
             const before = scaleOf(tag);
             assert.ok(Math.abs(before.scale - 1) < 1e-6 && Math.abs(before.x - tag.x) < 1e-4 && Math.abs(before.z - tag.z) < 1e-4, "the instance stands at the tag");
             game.runtime.placePlayer(tag.x, tag.z, 0);
+            const { cash } = game.state;
+            const { loot } = game.state.run;
             game.step(1, idle());
             assert.ok(tag.collected, "driven over: collected");
+            // A tag counts once, so its reward goes to the bank and survives a bust.
+            assert.ok(game.state.cash >= cash + 40, "paid into the bank");
+            assert.equal(game.state.run.loot, loot, "not part of the loot");
             assert.equal(scaleOf(tag).scale, 0, "collected: scaled to 0");
             const roof = tags.find((entry) => entry.roof && !entry.collected);
             if (roof) {
@@ -5883,6 +6448,8 @@ const { allPoliceModels } = fleet;
 
 /** Heat `level` with the queue given time to bring the cops out; the player is healed and the heat held. */
 function fillCops(game, level, seconds, input = idle()) {
+    // Police behaviour under test: a parked player among the cops must not end the run.
+    game.runtime.setBustEnabled(false);
     for (let i = 0; i < seconds * 60; i += 1) {
         game.state.player.health = 100;
         if (game.state.wanted.level !== level) game.runtime.setHeat(level);
@@ -6386,6 +6953,15 @@ describe("police contact, roles, driving and search (Phase 5: POL-R1, POL-R2, PO
             assert.ok(player.health < 100, `no damage within 10 s (cop ${agent.state} at ${agent.speed.toFixed(1)} m/s)`);
         }));
 
+    it("a standing player at heat 2 is arrested by the real police AI, not wrecked", () =>
+        withGame((game) => {
+            const { state } = game;
+            game.runtime.setHeat(2);
+            for (let i = 0; i < 3600 && state.running; i += 1) game.step(1, idle());
+            assert.equal(state.run.result, "busted");
+            assert.ok(state.player.health > 40, `health ${state.player.health}`);
+        }));
+
     it("pickSirenTargets: nearest first, without unrevealed, leaving or patrolling cops (POL-9, AUD-M1)", () => {
         const a = cop({ id: "a", x: 30, z: 0 });
         const hidden = cop({ id: "hidden", x: 2, z: 0, revealed: false });
@@ -6544,8 +7120,10 @@ describe("near miss and close call zones (TRAF-3, GP-NM1, SCORE-1)", () => {
             assert.equal(game.state.stats.closeCalls, before);
         }));
 
-    it("the pursuit mission stays completable with close calls on the real police", () =>
-        withGame((game) => {
+    it("the pursuit mission stays completable with close calls on the real police", async () => {
+        // One seed says little: the driver is blind to all but the nearest cop. Most of five runs must succeed.
+        const seeds = [1337, 1, 2, 3, 4];
+        const drive = (seed) => withGame((game) => {
             const player = game.state.player;
             const range = 30;
             let x = 3.5;
@@ -6582,14 +7160,16 @@ describe("near miss and close call zones (TRAF-3, GP-NM1, SCORE-1)", () => {
                 game.runtime.placePlayer(x, z, direction > 0 ? 0 : Math.PI);
                 Object.assign(player, { vx: 0, vz: direction * 16, speed: 16, speedMag: 16 });
                 game.step(1, idle());
-                if (i > 600 && missions() > before) {
-                    console.log(`pursuit mission done with close calls after ${((i - 600) / 60).toFixed(1)} s`);
-                    return;
-                }
+                if (i > 600 && missions() > before) return (i - 600) / 60;
                 if (i === 600) assert.equal(mission.type, "pursuit");
             }
-            assert.fail(`pursuit mission not completed (${game.state.stats.closeCalls} close calls)`);
-        }));
+            return null;
+        }, { seed });
+        const seconds = [];
+        for (const seed of seeds) seconds.push(await drive(seed));
+        console.log(`pursuit mission done after (s): ${seconds.map((s) => s?.toFixed(1) ?? "not").join(", ")}`);
+        assert.ok(seconds.filter((s) => s !== null).length >= 3, "three of five drivers complete the mission");
+    });
 });
 
 const clampRange = (value, min, max) => Math.max(min, Math.min(max, value));
@@ -6913,6 +7493,8 @@ describe("Phase 5 acceptance: heat 5 for 120 s", () => {
     before(async () => {
         run = await withGame((game) => {
             const { runtime, state } = game;
+            // A measuring drive on a fixed loop: no arrest while the script holds the car among the cops.
+            runtime.setBustEnabled(false);
             const { police, traffic, roadblocks, hazards } = runtime.entities;
             const view = createViewFrustum(game.camera);
             const input = idle();
@@ -7008,15 +7590,15 @@ describe("Phase 5 acceptance: heat 5 for 120 s", () => {
     });
 });
 
-// Recorded on commit b42a4fb (before the Phase 6a split). A refactoring must reproduce them; only a phase that
-// changes the game on purpose may record new ones.
+// Re-recorded with Phase 6b (run loop, then exploits, witnesses and balancing; first: b42a4fb, before the 6a
+// split). A refactoring must reproduce them; only a phase that changes the game on purpose may record new ones.
 const GOLDEN_HASHES = {
-    1337: { final: "a5745da6", checkpoints: "63aedb5a f66f15f3 252f734c d5426014 8805aee0 3c7d1eab 6abeb358 d721cb8f b9654aa8 a8db9030 d2a152a3 53075026 4bde6fa0 9c92df52 a3eae36a 08eed72d 6892bf4d f6b0fc79" },
-    42: { final: "8f4b2269", checkpoints: "df8dab95 5d5a4c8d e7c96275 dec12907 9e7de6cd 976a005c fb04a5a7 3d9e08bd 807b2bc9 5a763529 ea69d7cb 59683770 a61814f0 a87ef1d1 5fc830df c16db12e 72ef8817 8c2fb407" },
-    7: { final: "04e1ffbe", checkpoints: "20809b56 38f281d6 ddb7504f 57121718 ef60e863 5b93fc85 312f0185 8e06bd5a 0cf53b30 f0235b83 fb4e0b04 3fee83a8 8cb0a56a 38523d45 0687c1ee 6dc6bc5d d07f6f73 050bd5c6" },
+    1337: { final: "3f319995", checkpoints: "dc18d05b a5e0d724 ddc0265a e528d44d 726dc00b ac8bb78d 5a92f3bb e4b2e4cf 60f87d3e 3d02235b 819d0617 7a272805 8ef734bb 3fcce2ab f61c12c3 3d81bc71 6d128ac2 fa5fcc78 4a34169b 19ec3746" },
+    42: { final: "8ecea2c5", checkpoints: "a9723052 6e884732 b446c6c7 8bad540f e3903f39 590eba6f a69d5ebf 1ac16add 3a9fcac9 be9886ca 5374e869 4dae3587 2b1bc700 71eae444 426425be ca3f247a 86252cad 5cc8a48a 2c077043" },
+    7: { final: "c70695a2", checkpoints: "0f05a7a0 ccdfde1e 9cf79a60 ce259fd3 1cced6cf 3f474b5b a4a85ac2 b79f17ea 1362d7f2 ddb49407 83d7be36 a7a6f67f eda7e74f 5ff7e373 3c5c8e5e 2bd0f389 44a4d01e b5e520c8 bbbc1b95 947ed580" },
 };
 const GOLDEN_PATHS = ["pickup", "tag", "garageOpen", "repair", "turnIn", "fail", "retry", "roadblock", "spike", "helicopter", "emp", "safehouse", "scanner",
-    "destroy:crate", "destroy:lamp", "hazard", "closure", "race", "pause", "gameOver", "restart"];
+    "destroy:crate", "destroy:lamp", "hazard", "closure", "race", "pause", "gameOver", "restart", "bank", "bust"];
 
 describe("golden run (Phase 6a: the split changes no behaviour)", () => {
     const script = fileURLToPath(new URL("./lib/goldenRun.mjs", import.meta.url));

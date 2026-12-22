@@ -213,10 +213,20 @@ export function createMissionSystem({
         if (missionConfig.route?.length) state.mission.to = missionConfig.route[0];
         // A pickup mission seeds at least as many pickups as it asks for.
         missionPickups = missionConfig.pickupSeed ? seedMissionDistrictPickups(missionDistrict, Math.max(missionConfig.pickupSeed, missionConfig.target), stage) : [];
-        if (missionConfig.minimumHeat) updateWanted(Math.max(state.wanted.level, missionConfig.minimumHeat));
+        // The mission's heat is a trigger: at the start, or once the cargo is on board (GP-HEAT-1).
+        state.mission.minimumHeat = missionConfig.minimumHeat ?? 0;
+        state.mission.heatOn = missionConfig.heatOn ?? "onStart";
+        raiseMissionHeat("onStart");
         if (missionConfig.bossType) spawnMissionBoss(missionConfig, missionDistrict);
         applyTravelFloor();
         updateMissionBonusProgress();
+    }
+
+    function raiseMissionHeat(trigger) {
+        const mission = state.mission;
+        if (mission.heatOn !== trigger || mission.minimumHeat <= state.wanted.level) return;
+        updateWanted(mission.minimumHeat);
+        notify(`Auftrag: Die Polizei ist alarmiert (Heat ${mission.minimumHeat}).`, { priority: "critical", duration: 2.6, key: "mission-heat" });
     }
 
     /** Seconds the mission's legs take at MISSION_PACE (0 for a pursuit: it has no place). */
@@ -287,6 +297,7 @@ export function createMissionSystem({
             if (!state.mission.cargo && distanceTo(state.mission.from.x, state.mission.from.z) < CONFIG.map.poiRadius) {
                 state.mission.cargo = true;
                 notify("Paket geladen. Ziel aktualisiert.", { duration: 2.2, key: "mission-step" });
+                raiseMissionHeat("onCargo");
             }
             if (state.mission.cargo && distanceTo(state.mission.to.x, state.mission.to.z) < CONFIG.map.poiRadius) {
                 state.mission.turnInReady = true;
@@ -308,8 +319,9 @@ export function createMissionSystem({
         if (state.mission.type === "heist") {
             if (!state.mission.cargo && distanceTo(state.mission.from.x, state.mission.from.z) < CONFIG.map.poiRadius) {
                 state.mission.cargo = true;
+                raiseMissionHeat("onCargo");
                 updateWanted(Math.max(state.wanted.level, 4));
-                notify("Beute geladen. Bring sie ins Safehouse.", { duration: 2.2, key: "mission-step" });
+                notify("Beute geladen, Alarm ausgelöst. Bring sie ins Safehouse.", { priority: "critical", duration: 2.6, key: "mission-step" });
             }
             if (state.mission.cargo && distanceTo(state.mission.to.x, state.mission.to.z) < CONFIG.map.poiRadius) {
                 state.mission.turnInReady = true;
@@ -345,7 +357,7 @@ export function createMissionSystem({
             chainCash = addCash(180 + state.mission.stage * 35);
         }
         if (state.mission.type === "escape" || state.mission.type === "bossHeli") {
-            updateWanted(Math.max(0, state.wanted.level - 2));
+            updateWanted(Math.max(0, state.wanted.level - 2), "mission");
         }
         state.player.nitro = Math.min(getNitroMax(), state.player.nitro + 30);
         addReputation(state.mission.districtId, state.mission.isBoss ? REPUTATION_GAINS.boss : REPUTATION_GAINS.mission);
@@ -355,7 +367,7 @@ export function createMissionSystem({
         refreshProgress();
         audio?.mission();
         const missionName = state.mission.chainName;
-        const statusParts = [`${missionName} abgeschlossen.`, `Bank +$${cashGain}`];
+        const statusParts = [`${missionName} abgeschlossen.`, `Beute +$${cashGain}`];
         if (hotMultiplier > 1) statusParts.push(`Hot Drop x${hotMultiplier.toFixed(2)}`);
         if ((state.modifiers.reward ?? 1) > 1) statusParts.push(`${state.modifiers.label} x${state.modifiers.reward.toFixed(2)}`);
         if (bonusCash > 0) statusParts.push(`Bonus +$${bonusCash}`);
@@ -432,7 +444,7 @@ export function createMissionSystem({
         const preferred = Object.entries(district.pickupWeights ?? {})
             .sort((left, right) => right[1] - left[1])
             .map(([key]) => key)
-            .filter((type) => type !== "intel");
+            .filter((type) => type !== "intel" && type !== "emp");
         const spots = pickupSpots(district, count);
         const created = [];
         // Make room: the pickups farthest from the player give way to the mission's own.
@@ -649,6 +661,7 @@ export function createMissionSystem({
                     state.mission.from = null;
                     state.mission.to = { ...getPoi("safehouse") };
                     notify("Transporter geknackt. Bring die Fracht zum Safehouse.", { duration: 2.4, key: "boss" });
+                    raiseMissionHeat("onCargo");
                 }
             } else if (distanceTo(state.mission.to.x, state.mission.to.z) < CONFIG.map.poiRadius) {
                 state.mission.turnInReady = true;

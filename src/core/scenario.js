@@ -38,6 +38,8 @@ function findBoxin(world) {
  */
 export function setupBoxin({ runtime, state, world, simSteps = BOXIN_STEPS }) {
     runtime.disableSaving();
+    // The scene is for looking at the cops closing in: no arrest (turn it on in the pane with setBustEnabled(true)).
+    runtime.setBustEnabled(false);
     runtime.startRun();
     const boxin = findBoxin(world);
     if (!boxin) return null;

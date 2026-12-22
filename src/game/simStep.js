@@ -1,12 +1,17 @@
 import { savePose } from "../core/loop.js";
 import { profiler } from "../core/profiler.js";
 
+// Natural decay from 4 to 0 alone takes about 45 s unseen, on top of getting away.
+const CLEAN_ESCAPE_SECONDS = 90;
+
 /** The fixed 60 Hz physics step: timers, then every system in a fixed order. */
 export function createSimStep(ctx) {
     const { state, modes, systems, notify } = ctx;
     const { traffic, police, eventPickups } = ctx.entities;
 
     function stepPhysics(dt, input) {
+        // A night that ended in an earlier step of this frame does not go on.
+        if (!state.running) return;
         profiler.begin("physics");
         // Prompts are rebuilt every step by whoever owns the spot (boss mission, hand-in, garage, safehouse).
         state.actionPrompt = "";
@@ -24,6 +29,8 @@ export function createSimStep(ctx) {
         profiler.begin("physics");
         systems.player.update(dt, input);
         systems.player.passiveRegen(dt);
+        // The witnesses judge how the player just drove.
+        systems.wanted.step(dt);
         systems.missions.update(dt);
         systems.environment.updateDistrict();
         systems.scanner.updateScannerZones(dt);
@@ -38,6 +45,8 @@ export function createSimStep(ctx) {
         systems.helicopter.updateHelicopter(dt);
         systems.missions.interact(input);
         systems.pois.updatePoiEffects(dt, input);
+        // Last: the arrest and the dawn see the step's final positions.
+        systems.run.step(dt);
         profiler.end("physics");
     }
 
@@ -56,26 +65,31 @@ export function createSimStep(ctx) {
         }
     }
 
+    /**
+     * Clean escape: starts once when the heat first reaches 4 and pays when it has decayed to 0 in time without
+     * a crash. Any other drop (bribe, hideout, mission) ends it (game/wanted.js); it is armed again at heat 0.
+     */
     function tickCleanEscape(dt) {
-        // Phase 6.2: Clean-Escape tracking (Heat 4+ -> 0 without crash in 60s = $500)
-        if (state.cleanEscape) {
-            if (!state.cleanEscape.active && state.wanted.level >= 4) {
-                state.cleanEscape.active = true;
-                state.cleanEscape.elapsed = 0;
-                state.cleanEscape.crashes = 0;
-            } else if (state.cleanEscape.active) {
-                state.cleanEscape.elapsed += dt;
-                const elapsed = state.cleanEscape.elapsed;
-                if (state.wanted.level === 0 && state.cleanEscape.crashes === 0 && elapsed < 60) {
-                    systems.economy.addCash(500);
-                    systems.economy.addScore(700, true, "escape");
-                    systems.feedback.spawnPopup("CLEAN ESCAPE +$500", "bounty");
-                    notify("Saubere Flucht: Heat 4 -> 0 ohne Crash. +$500.", { duration: 2.6, key: "escape" });
-                    state.cleanEscape.active = false;
-                } else if (elapsed > 60 || state.cleanEscape.crashes > 0) {
-                    state.cleanEscape.active = false;
-                }
+        const escape = state.cleanEscape;
+        if (!escape) return;
+        if (escape.active) {
+            escape.elapsed += dt;
+            if (escape.crashes > 0 || escape.elapsed > CLEAN_ESCAPE_SECONDS) escape.active = false;
+        }
+        if (state.wanted.level === 0) {
+            if (escape.active) {
+                const cash = systems.economy.addCash(500);
+                systems.economy.addScore(700, true, "escape");
+                systems.feedback.spawnPopup(`CLEAN ESCAPE +$${cash}`, "bounty");
+                notify(`Saubere Flucht: Heat 4 -> 0 ohne Crash. +$${cash}.`, { duration: 2.6, key: "escape" });
             }
+            escape.active = false;
+            escape.spent = false;
+        } else if (!escape.spent && state.wanted.level >= 4) {
+            escape.spent = true;
+            escape.active = true;
+            escape.elapsed = 0;
+            escape.crashes = 0;
         }
     }
 

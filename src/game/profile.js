@@ -11,7 +11,7 @@ export function createProfile(ctx) {
     let profileDirty = false;
     let savingDisabled = false;
     let lastProfileFlush = 0;
-    window.addEventListener("pagehide", () => flushProfile());
+    window.addEventListener("pagehide", () => saveNow());
 
     /** Once per frame: writes a dirty profile when the throttle window is over. */
     function tick() {
@@ -23,10 +23,12 @@ export function createProfile(ctx) {
         applyProfile(state, createDefaultProfile(CAR_MODELS, UPGRADES));
         systems.tags.resetTags();
         state.upgradeVersion = (state.upgradeVersion ?? 0) + 1;
-        currentLook(state);
-        replaceCarModel(playerCar, CAR_MODELS[state.playerModelIndex], sharedMaterials);
+        // Nothing of the current run carries into the fresh profile (BUG-SAVE1).
+        state.score = 0;
+        state.run.loot = 0;
+        Object.assign(state.contract, { base: 0, progress: 0, completed: false, claimed: false });
+        systems.runReset.reset({ showMenu: true });
         notify("Profil gelöscht. Neustart bereit.", { duration: 2, key: "profile" });
-        systems.screenControl.openMenu();
     }
 
     // Saves are throttled: callers only mark the profile dirty, the actual localStorage
@@ -39,9 +41,14 @@ export function createProfile(ctx) {
 
     function persistProfile() {
         if (savingDisabled) return;
-        state.bestScore = Math.max(state.bestScore, Math.round(state.score));
         profileDirty = true;
         if (performance.now() - lastProfileFlush >= PROFILE_FLUSH_MS) flushProfile();
+    }
+
+    /** Leaving the page or hiding the tab: whatever changed since the last write is saved. */
+    function saveNow() {
+        persistProfile();
+        flushProfile();
     }
 
     function flushProfile() {
@@ -53,5 +60,5 @@ export function createProfile(ctx) {
         saveProfile(state.profile);
     }
 
-    return { persistProfile, flushProfile, disableSaving, resetProfile, tick };
+    return { persistProfile, flushProfile, saveNow, disableSaving, resetProfile, tick };
 }

@@ -46,6 +46,8 @@ export const BENCH_SCENE_SETUP = {
 
 function prepareScene({ runtime, state }, setup, seed) {
     installSeededRandom(seed);
+    // A measurement must not end in an arrest.
+    runtime.setBustEnabled(false);
     runtime.reset({ showMenu: setup.menu });
     if (!setup.menu) {
         runtime.setWeather(setup.weather);

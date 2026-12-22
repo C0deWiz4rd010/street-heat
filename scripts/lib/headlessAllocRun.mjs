@@ -1,6 +1,6 @@
 /**
- * Child process for the allocation baseline: `node --expose-gc --max-semi-space-size=64
- * --min-semi-space-size=64 headlessAllocRun.mjs <seed> [scenario]` prints {kb, steps, collections, gcKinds, screen, ...}.
+ * Child process for the allocation baseline: `node --expose-gc --max-semi-space-size=128
+ * --min-semi-space-size=128 --no-concurrent-recompilation headlessAllocRun.mjs <seed> [scenario]` prints {kb, steps, collections, gcKinds, screen, ...}.
  * Scenarios: "drive" (default: the scripted drive as it comes) and "steady" (Phase 3 steady state: heat 5,
  * the cop count fixed once the cops are out, police/pickup/event spawns frozen) and "spawns" (Phase 5: heat 5
  * with everything running; in every window the heat drops to 2 for a while, so cops drive off and new ones come).
@@ -28,6 +28,8 @@ const spawning = scenario === "spawns";
 // "spawns": the share of a window spent at heat 2 (surplus cops leave) before heat 5 calls them back.
 const LOW_HEAT_STEPS = 240;
 const game = await createHeadlessRuntime({ seed });
+// A measuring run must not end in an arrest (the scripted car is often held by cops).
+game.runtime.setBustEnabled(false);
 // Keeps the run in the expensive "playing" branch: a wrecked car would end in the cheap game-over screen.
 // The steady scenario also pins heat 5 every step (the wanted level would otherwise decay or rise).
 const police = () => game.runtime.entities.police;
@@ -66,7 +68,7 @@ const observer = new PerformanceObserver((list) => {
 });
 observer.observe({ entryTypes: ["gc"] });
 
-// Each window starts right after a full gc(): with a 64 MB young generation no minor GC should run
+// Each window starts right after a full gc(): with a 128 MB young generation no minor GC should run
 // inside a window, so heapUsed growth equals the bytes allocated.
 const windows = [];
 let bytes = 0;
