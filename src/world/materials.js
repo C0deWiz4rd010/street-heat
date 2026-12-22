@@ -3,6 +3,7 @@ import { createMaterial } from "../vehicles.js";
 import { mulberry32 } from "../core/rng.js";
 import { markReflective } from "../render/materials.js";
 import { enableVertexSurface } from "./cityMesh.js";
+import { applyOcclusionFade } from "./occlusionShader.js";
 
 /** Materials and canvas textures of the city. */
 
@@ -13,9 +14,15 @@ export function createCityBuckets(sharedMaterials) {
     asphalt.needsUpdate = true;
     const facade = new THREE.MeshStandardMaterial({ name: "city:facade", vertexColors: true, map: getFacadeTexture(), roughness: 0.55, metalness: 0.12 });
     const roof = new THREE.MeshStandardMaterial({ name: "city:roof", vertexColors: true, map: getRoofTexture(), roughness: 0.45, metalness: 0.25 });
+    // Buildings (and landmarks) are spread over flat, solid, facade and roof: those fade when they hide the car
+    // (CAM-3). The ground in "flat" lies below the fade's keep height; asphalt never fades.
+    const flat = applyOcclusionFade(enableVertexSurface(new THREE.MeshStandardMaterial({ name: "city:flat" })));
+    const solid = applyOcclusionFade(enableVertexSurface(new THREE.MeshStandardMaterial({ name: "city:solid" })));
+    applyOcclusionFade(facade);
+    applyOcclusionFade(roof);
     return {
-        flat: { material: enableVertexSurface(new THREE.MeshStandardMaterial({ name: "city:flat" })), cast: false, receive: true },
-        solid: { material: enableVertexSurface(new THREE.MeshStandardMaterial({ name: "city:solid" })), cast: true, receive: true },
+        flat: { material: flat, cast: false, receive: true },
+        solid: { material: solid, cast: true, receive: true },
         asphalt: { material: asphalt, cast: false, receive: true },
         facade: { material: facade, cast: true, receive: true },
         // The body already casts the building's shadow; the thin roof slab would only add shadow work (GPU-R10).

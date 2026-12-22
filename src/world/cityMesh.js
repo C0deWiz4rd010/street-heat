@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { applyOcclusionFade } from "./occlusionShader.js";
 
 /**
  * Static world batching (GPU-R1): every static mesh of the city (ground, roads, block surfaces, sidewalks,
@@ -86,6 +87,7 @@ export function toLambert(material) {
         fog: material.fog,
     });
     if (material.userData.cityVertexSurface) enableVertexSurface(lambert);
+    if (material.userData.occlusionFade) applyOcclusionFade(lambert);
     lambert.userData.shared = true;
     return lambert;
 }
@@ -128,6 +130,7 @@ export function toReducedStandard(material) {
         linkProperty(reduced, material, "roughness");
         linkProperty(reduced, material, "metalness");
     }
+    if (material.userData.occlusionFade) applyOcclusionFade(reduced);
     reduced.userData.shared = true;
     return reduced;
 }

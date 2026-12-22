@@ -9,6 +9,7 @@ import { addGarage, addGarageWall, createBuilding, flushBuildingEmitters } from 
 import { BUILDING_PAD, CITY_EDGE, CITY_HALF, CITY_SEED, getCity } from "./cityGen.js";
 import { CHUNK_SIZE, createCityMeshBuilder } from "./cityMesh.js";
 import { buildGrid, createObb } from "./collision.js";
+import { applyOcclusionFade } from "./occlusionShader.js";
 import { HEIGHTS, OVERLAYS, setSurfaceCity, surfaceHeightAt } from "./heights.js";
 import { createCityBuckets, createDistrictMaterials, createWaterMaterial } from "./materials.js";
 import { createProp, defineProps } from "./propKinds.js";
@@ -59,6 +60,8 @@ function buildWorld(scene, sharedMaterials) {
     build.windowMaterial.userData.cityMerge = "self";
     build.neonMaterial = new THREE.MeshBasicMaterial({ name: "city:neon", color: "#ffffff", vertexColors: true, side: THREE.DoubleSide });
     build.neonMaterial.userData.cityMerge = "self";
+    applyOcclusionFade(build.windowMaterial);
+    applyOcclusionFade(build.neonMaterial);
     const buildings = [];
     const obstacles = [];
     // Container stacks: oriented boxes (DRIVE-7), checked like buildings by every car.

@@ -3,6 +3,7 @@ import { createMaterial } from "../vehicles.js";
 import { markReflective } from "../render/materials.js";
 import { build } from "./buildContext.js";
 import { OVERLAYS } from "./heights.js";
+import { applyOcclusionFade } from "./occlusionShader.js";
 
 /** One-off objects: container stacks, pavilion, crane, pipes, POI markers, scanner rings and landmarks. */
 
@@ -189,6 +190,7 @@ export function createLandmarkTower(x, z) {
     const glassMaterial = markReflective(new THREE.MeshStandardMaterial({ color: "#63c8ff", roughness: 0.08, metalness: 0.72, emissive: "#1a4d6e", emissiveIntensity: 0.3, transparent: true, opacity: 0.72 }));
     glassMaterial.name = "city:landmarkGlass";
     glassMaterial.userData.cityMerge = "self";
+    applyOcclusionFade(glassMaterial);
     for (const side of [-1, 1]) {
         const glass = new THREE.Mesh(new THREE.BoxGeometry(5.6, 14, 0.1), glassMaterial);
         glass.position.set(0, 26, side * 3.55);

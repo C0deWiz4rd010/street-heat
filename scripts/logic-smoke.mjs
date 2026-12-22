@@ -5686,3 +5686,154 @@ describe("anchors (Phase 4b: world/anchors.js, legacy remap, mission bot)", () =
         });
     });
 });
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 4d: occlusion fade (CAM-3).
+
+const occlusionModule = await import("../src/world/occlusion.js");
+const { applyOcclusionFade } = await import("../src/world/occlusionShader.js");
+
+describe("occlusion fade (Phase 4d: CAM-3)", () => {
+    const { FADE_SLOTS, createFadeUniforms, createOcclusion, segmentHitsBox } = occlusionModule;
+    // Chase camera behind a car at the origin that heads +z (24 m high, 12.8 m back).
+    const eye = { x: 0, y: 24, z: -12.8 };
+    const pose = { x: 0, z: 0, rotation: 0 };
+    // A tower whose near wall is `gap` metres behind the car.
+    const tower = (gap, x = 0, h = 18) => ({ x, z: -gap - 3, hw: 3, hd: 3, h });
+
+    it("the slab test finds a segment through a box and misses one beside, above or behind it", () => {
+        const box = [-1, 1, 0, 5, 4, 6];
+        assert.equal(segmentHitsBox(0, 1, 0, 0, 1, 10, ...box), true);
+        assert.equal(segmentHitsBox(3, 1, 0, 3, 1, 10, ...box), false);
+        assert.equal(segmentHitsBox(0, 8, 0, 0, 8, 10, ...box), false);
+        assert.equal(segmentHitsBox(0, 1, 0, 0, 1, 3, ...box), false);
+    });
+
+    it("a tower 4 m behind the car is detected, one in front of it or far behind is not", () => {
+        for (const [box, expected] of [[tower(4), 1], [{ x: 0, z: 7, hw: 3, hd: 3, h: 18 }, 0], [tower(30), 0]]) {
+            const uniforms = createFadeUniforms();
+            createOcclusion({ buildings: [box] }, uniforms).update(1 / 60, eye, pose);
+            assert.equal(uniforms.uFadeCount.value, expected, JSON.stringify(box));
+        }
+    });
+
+    it("uniform arrays: deterministic, at most 8, sorted by distance, independent of the list order", () => {
+        // Twelve thin slabs stacked behind the car, all crossing the sight line.
+        const boxes = Array.from({ length: 12 }, (_, i) => ({ x: 0, z: -2 - i * 0.8, hw: 3, hd: 0.3, h: 30 }));
+        const run = (list) => {
+            const uniforms = createFadeUniforms();
+            const occlusion = createOcclusion({ buildings: list }, uniforms);
+            for (let i = 0; i < 3; i += 1) occlusion.update(1 / 60, eye, pose);
+            return uniforms;
+        };
+        const a = run(boxes);
+        const b = run([...boxes].reverse());
+        assert.equal(a.uFadeCount.value, FADE_SLOTS);
+        assert.deepEqual(a.uFadeBoxes.value, b.uFadeBoxes.value);
+        assert.deepEqual(a.uFadeHeight.value, b.uFadeHeight.value);
+        assert.deepEqual(a.uFadeAmount.value, b.uFadeAmount.value);
+        // Sorted: each next box ends further behind the car; the four farthest slabs are left out.
+        const maxZ = Array.from({ length: FADE_SLOTS }, (_, i) => a.uFadeBoxes.value[i * 4 + 3]);
+        assert.deepEqual(maxZ, [...maxZ].sort((x, y) => y - x));
+        assert.ok(Math.abs(maxZ[0] - (-1.7 + 0.05)) < 1e-5 && maxZ[7] > -8, JSON.stringify(maxZ));
+    });
+
+    it("the amount rises and falls monotonically; the slot is freed only when the building is solid again", () => {
+        const uniforms = createFadeUniforms();
+        const occlusion = createOcclusion({ buildings: [tower(4)] }, uniforms);
+        const clear = { x: 40, z: 0, rotation: 0 };
+        const clearEye = { x: 40, y: 24, z: -12.8 };
+        let last = 0;
+        for (let i = 0; i < 90; i += 1) {
+            occlusion.update(1 / 60, eye, pose);
+            const amount = uniforms.uFadeAmount.value[0];
+            assert.ok(amount >= last && amount <= 1, `rise ${i}: ${amount}`);
+            last = amount;
+        }
+        assert.equal(last, 1);
+        occlusion.update(1 / 60, clearEye, clear);
+        assert.equal(uniforms.uFadeCount.value, 1, "still fading out");
+        for (let i = 0; i < 90; i += 1) {
+            const amount = uniforms.uFadeCount.value ? uniforms.uFadeAmount.value[0] : 0;
+            assert.ok(amount <= last, `fall ${i}: ${amount}`);
+            last = amount;
+            occlusion.update(1 / 60, clearEye, clear);
+        }
+        assert.equal(uniforms.uFadeCount.value, 0);
+    });
+
+    it("reset and inactive screens clear the fade; reduced motion switches at once", () => {
+        const uniforms = createFadeUniforms();
+        const occlusion = createOcclusion({ buildings: [tower(4)] }, uniforms);
+        occlusion.update(1 / 60, eye, pose, { instant: true });
+        assert.equal(uniforms.uFadeAmount.value[0], 1);
+        occlusion.reset();
+        assert.equal(uniforms.uFadeCount.value, 0);
+        occlusion.update(1 / 60, eye, pose);
+        occlusion.update(1 / 60, eye, pose, { active: false });
+        assert.equal(uniforms.uFadeCount.value, 0);
+    });
+
+    it("finds the towers of the generated city through the grid, and the garage roof over the car", () => {
+        const { world } = buildWorldScene();
+        const uniforms = createFadeUniforms();
+        const occlusion = createOcclusion(world, uniforms);
+        const block = world.city.buildings.find((record) => record.kind === "tower");
+        // The car just north of the tower (+z), the camera south of it (-z), heading north.
+        const z = block.z + block.d / 2 + 3;
+        occlusion.update(1, { x: block.x, y: 24, z: z - 12.8 }, { x: block.x, z, rotation: 0 });
+        assert.ok(uniforms.uFadeCount.value >= 1);
+        const garage = world.city.garages[0];
+        occlusion.reset();
+        occlusion.update(1, { x: garage.x, y: 24, z: garage.z - 12.8 }, { x: garage.x, z: garage.z, rotation: 0 });
+        assert.ok(uniforms.uFadeCount.value >= 1, "garage roof");
+        const stack = world.city.landmarks.find((landmark) => landmark.kind === "smokestack");
+        occlusion.reset();
+        occlusion.update(1, { x: stack.x, y: 24, z: stack.z + 3 - 12.8 }, { x: stack.x, z: stack.z + 3, rotation: 0 });
+        // Neighbouring buildings may fade too, so look for the slot that holds the stack itself.
+        const slots = Array.from({ length: uniforms.uFadeCount.value }, (_, i) => uniforms.uFadeBoxes.value.subarray(i * 4, i * 4 + 4));
+        assert.ok(slots.some(([minX, minZ, maxX, maxZ]) => Math.abs((minX + maxX) / 2 - stack.x) < 0.01 && Math.abs((minZ + maxZ) / 2 - stack.z) < 0.01), "smokestack");
+    });
+
+    it("the discard is injected into the r170 standard, lambert and basic shaders with distinct cache keys", () => {
+        const { enableVertexSurface } = cityMeshModule;
+        const cases = [
+            ["standard", applyOcclusionFade(enableVertexSurface(new THREE_LIB.MeshStandardMaterial()))],
+            ["lambert", applyOcclusionFade(new THREE_LIB.MeshLambertMaterial())],
+            ["basic", applyOcclusionFade(new THREE_LIB.MeshBasicMaterial())],
+        ];
+        const keys = new Set();
+        for (const [name, material] of cases) {
+            const shader = { uniforms: {}, vertexShader: THREE_LIB.ShaderLib[name].vertexShader, fragmentShader: THREE_LIB.ShaderLib[name].fragmentShader };
+            material.onBeforeCompile(shader);
+            assert.ok(shader.vertexShader.includes("vFadeWorld = (modelMatrix * fadeWorld).xyz") && shader.vertexShader.includes("instanceMatrix * fadeWorld"), name);
+            assert.ok(shader.fragmentShader.includes("uniform vec4 uFadeBoxes[8]") && shader.fragmentShader.includes("discard;"), name);
+            assert.equal(shader.uniforms.uFadeBoxes, occlusionModule.occlusionUniforms.uFadeBoxes, `${name}: the shared uniforms`);
+            assert.ok(!shader.fragmentShader.includes("sin(time"), "stable threshold");
+            keys.add(material.customProgramCacheKey());
+        }
+        assert.equal(keys.size, 3);
+        assert.notEqual(new THREE_LIB.MeshBasicMaterial().customProgramCacheKey(), cases[2][1].customProgramCacheKey());
+        assert.ok(cases[0][1].customProgramCacheKey().includes("city-surface"), "keeps the material's own key");
+    });
+
+    it("every building material and its tier twins fade; the asphalt and the player's materials do not", () => {
+        const { scene } = buildWorldScene();
+        const meshes = cityMeshes(scene);
+        const fading = ["city:flat", "city:solid", "city:facade", "city:roof", "city:windows", "city:neon", "city:landmarkGlass"];
+        const props = scene.getObjectByName("props").children.filter((mesh) => ["antenna", "beaconA", "beaconB"].includes(mesh.userData.propPart));
+        assert.deepEqual([...new Set(props.map((mesh) => mesh.userData.propPart))].sort(), ["antenna", "beaconA", "beaconB"]);
+        assert.ok(props.every((mesh) => mesh.material.userData.occlusionFade && mesh.customDepthMaterial === undefined));
+        for (const tier of ["high", "low", "mobile"]) {
+            renderModule.applyTierToScene(scene, quality.QUALITY_LEVELS[tier]);
+            const seen = new Set();
+            for (const mesh of meshes) {
+                const base = mesh.userData.cityBucket.standard;
+                assert.equal(Boolean(mesh.material.userData.occlusionFade), fading.includes(base.name), `${tier} ${mesh.name}`);
+                assert.equal(mesh.customDepthMaterial, undefined, "the shadow pass keeps the plain depth material");
+                seen.add(base.name);
+            }
+            for (const name of fading) assert.ok(seen.has(name), `${tier}: ${name}`);
+        }
+    });
+});

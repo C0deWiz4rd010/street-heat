@@ -421,3 +421,12 @@ Gemessen am 2026-12-22 im Browser-Pane mit `?seed=1337&dynres=0&audiotest&mode=p
 - `countDrawables` headless (`npm test`): nur Welt Ø 118,6 (unverändert), ganzes Spiel im Menü (high) Ø 196,4.
 - Allokationen (3600 Schritte, 0 GCs im Fenster): Steady ≈ 130 000–163 000 KB, schwankt von Lauf zu Lauf; 4b lag bei ≈ 146 000–149 300. Die oberen Werte sind eine bekannte, nicht per Profiler zugeordnete Verschlechterung (vermutlich geboxte Doubles) und in Phase 5 zu beheben; das 64-KB-Ziel bleibt TODO.
 - Build: `index-*.js` 392,82 kB (gzip 140,81; 4b: 381,72), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,60 kB (1,69), `index-*.css` 18,21 kB (4,55).
+
+## Phase 4d (Verdeckung)
+
+Gemessen am 2026-12-22 im Browser-Pane mit `?seed=1337&dynres=0&audiotest&mode=poses`, Konsole ohne Fehler.
+
+- **Bench-Posen:** `menu`, `core`, `docks` × high, low, mobile liefern in jeder Pose dieselben Haupt-Calls, Schatten-Calls und Dreiecke wie die Tabelle aus Phase 4c. Der Dither-Discard fügt keinen Draw und keinen Pass hinzu. Die Budgetabweichung aus 4c (`core` low, Pose 1: 166 bei 160) bleibt.
+- **Gleiche Pose mit und ohne Ausblenden** (Auto 3,5 m hinter einem 18-m-Turm in Neon Core, Spawns eingefroren): high 107 / 106, low 77 / 77, mobile 56 / 56 Calls (Ziel ±2). Ohne Ausblenden ist der Bildschirm dort fast schwarz (Dach vor der Kamera), mit Ausblenden ist das Auto auf allen drei Stufen sichtbar.
+- Build: `index-*.js` 397,95 kB (gzip 142,93; 4c: 392,82), `three-*.js` unverändert 516,08 kB.
+- Nur auf echter Hardware prüfbar: die Fragment-Kosten. Der `discard` kann auf Kachel-GPUs das frühe Z für die Stadt-Materialien abschalten; die Schleife läuft nur über `uFadeCount` (höchstens 8) Boxen.

@@ -38,6 +38,7 @@ import { profiler } from "./core/profiler.js";
 import { currentSeed, skipRandom, withPrivateRandom } from "./core/rng.js";
 import { PHYSICS_DT, applyPose, createFixedLoop, createFrameTrace, interpolatePose, savePose } from "./core/loop.js";
 import { setFadeOpacity } from "./render/materials.js";
+import { createOcclusion } from "./world/occlusion.js";
 
 const PROFILE_FLUSH_MS = 2000;
 const NEON_UNLOCK = "Kosmetik Unterboden-Neon";
@@ -106,6 +107,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     const roadGraph = buildRoadGraph(world.city);
     const crashLog = [];
     const cameraSystem = createCameraSystem({ state, camera, post, police });
+    // Buildings between the camera and the car dither away (CAM-3).
+    const occlusion = createOcclusion(world);
+    // Scratch options for occlusion.update, so the per-frame call allocates nothing.
+    const occlusionOptions = { active: false, instant: false };
     const weatherFx = createWeatherSystem({ state, scene, renderer, lights, post, audio, world, effects });
     const debugClock = { frames: 0, timer: 0 };
     let scannerCharge = 0;
@@ -237,6 +242,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         loop.reset();
         frameTrace.reset();
         cameraSystem.snap();
+        occlusion.reset();
 
         pickups.length = 0;
         clearEntities(police);
@@ -442,6 +448,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     /** Audio, HUD and the render submit, each measured, then the profiler frame is closed. */
     function presentFrame(realDt) {
         pickupMeshes.sync(pickups);
+        updateOcclusion(realDt);
         // Paused in a run the picture is still: the pipeline stops submitting after 2 frames (GPU-M4).
         post.setStill?.(state.paused && state.screen === "playing");
         // The sky is only visible from the menu and garage orbit (GPU-R13).
@@ -456,6 +463,13 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         post.render(realDt, state.player, renderPose);
         profiler.frame();
         domCounter.frame();
+    }
+
+    /** Fades the buildings that hide the drawn car from the camera; off in menu and garage. */
+    function updateOcclusion(dt) {
+        occlusionOptions.active = state.screen !== "menu" && state.screen !== "garage";
+        occlusionOptions.instant = Boolean(state.settings?.reducedMotion);
+        occlusion.update(dt, camera.position, renderPose, occlusionOptions);
     }
 
     /**
@@ -474,6 +488,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             effects.updateRain(PHYSICS_DT);
             updateVehicleVisuals(PHYSICS_DT);
             cameraSystem.update(PHYSICS_DT);
+            updateOcclusion(PHYSICS_DT);
         }
         pickupMeshes.sync(pickups);
     }
@@ -495,6 +510,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         playerCar.rotation.y = rotation;
         snapPlayerPose();
         cameraSystem.cut();
+        occlusion.reset();
     }
 
     /** Sets the heat level directly (bench scenes, tests). */
@@ -2419,6 +2435,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         // Fixed-step clock and chase camera (tests, F3).
         loop,
         cameraRig: cameraSystem,
+        occlusion,
         // Dev-only handles for in-browser checks.
         debug: import.meta.env?.DEV ? { startRace: raceSystem.start, tags: tagSystem.tags, traffic, police, missions: missionSystem, splats, effects } : null,
     };

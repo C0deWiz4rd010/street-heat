@@ -4,6 +4,7 @@ import { markShared } from "../effects.js";
 import { createMaterial } from "../vehicles.js";
 import { addDecor, build } from "./buildContext.js";
 import { surfaceHeightAt } from "./heights.js";
+import { applyOcclusionFade } from "./occlusionShader.js";
 import { instanceEmissive, lampPoolType, partMatrix, propFrame } from "./props.js";
 import { createDockCrane, createPavilion } from "./structures.js";
 
@@ -44,9 +45,11 @@ export function defineProps(materials) {
     part("beaconBand", new THREE.CylinderGeometry(0.24, 0.3, 0.12, 12), white(0.3, 0.16));
 
     // Decor.
-    part("antenna", new THREE.CylinderGeometry(0.05, 0.08, 1, 6), new THREE.MeshStandardMaterial({ color: "#2a323a", roughness: 0.5, metalness: 0.6 }), { cast: true, smallCaster: true });
+    // Roof props fade with their building (CAM-3), else they would float above a faded tower.
+    part("antenna", new THREE.CylinderGeometry(0.05, 0.08, 1, 6), applyOcclusionFade(new THREE.MeshStandardMaterial({ color: "#2a323a", roughness: 0.5, metalness: 0.6 })), { cast: true, smallCaster: true });
     const beaconGeometry = new THREE.SphereGeometry(0.22, 8, 6);
     const beaconMaterials = [new THREE.MeshBasicMaterial({ color: "#ff2a2a" }), new THREE.MeshBasicMaterial({ color: "#ff2a2a" })];
+    beaconMaterials.forEach((material) => applyOcclusionFade(material));
     part("beaconA", beaconGeometry, beaconMaterials[0]);
     part("beaconB", beaconGeometry, beaconMaterials[1]);
     part("trunk", new THREE.CylinderGeometry(0.2, 0.32, 2.2, 8), new THREE.MeshStandardMaterial({ color: "#77583a", roughness: 0.8 }), { cast: true, smallCaster: true });

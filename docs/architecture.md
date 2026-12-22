@@ -18,6 +18,8 @@ main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio un
  │   ├─ world/cityGen.js    rein, mit Seed: Stadt 640 × 640 m (Boulevards 16 m, Avenues 10 m, Gassen 5 m, eine Diagonale), Graph, Blöcke, Gebäude, Props, Container, Garagen (`cover`), Straßennamen, Oberflächen-Raster; fünf Bezirke (`districtIdAt`)
  │   ├─ world/lanes.js      rein: gerichtete Spuren je Graph-Kante (Rechtsverkehr, Versatz je Straßenklasse), Kreuzungsbögen, Abbiegewahl, Konfliktprüfung, Spawn-Raster
  │   ├─ world/anchors.js    rein: Anker-API aus der Stadt (`world.anchors`): POIs, Missionspunkte je Bezirk, Tag-Spots (`${district}-${n}`), Boss-Sites, Event-Spots, Scanner, Spawn-Knoten; `legacyPoint` für alte Koordinaten
+ │   ├─ world/occlusion.js  rein: welche Gebäude die Sicht Kamera → Auto verdecken (Slab-Test, höchstens 8 Fade-Slots, gemeinsame Uniforms)
+ │   ├─ world/occlusionShader.js  Dither-Discard dieser Boxen in den Gebäude-Materialien
  │   └─ world/collision.js  Räumliches Gitter, Push-out aus Gebäuden, Props am Auto, Körpertrennung, nudgePlayer
  ├─ systems.js     Spiellogik in einer Closure: createGameRuntime(...); fester 60-Hz-Takt über core/loop.js, danach syncVisuals(alpha)
  │   ├─ systems/camera.js   Verfolgerkamera (62°, Gier aus Fahrtrichtung, geglätteter Blickpunkt), Heat-Zoom, FOV, Shake; Einstellung chase|north
@@ -40,6 +42,17 @@ main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio un
 ```
 
 Das Datenmodell lebt in `state.js` (`createInitialState`, `applyProfile`, `profileFromState`), der Spielstand in `save.js`. Upgrades und Looks gelten pro Auto (Car Mastery): `state.carUpgrades` und `state.carLooks` halten sie je Auto-Id, `state.upgrades` und `state.look` sind Accessoren auf den Eintrag des gewählten Autos, daher lesen `deriveSpec`, Tuning-Teile, Garage und Economy automatisch das aktive Auto. Alle Werte zum Balancing stehen in `config.js`.
+
+## Verdeckung (CAM-3)
+
+`systems.js` ruft einmal pro gezeigtem Frame (und je Bench-Schritt) `occlusion.update(dt, camera.position, renderPose, ...)` auf; `reset()` läuft bei Run-Reset und Teleport, in Menü und Garage ist die Verdeckung aus.
+
+- **Erkennung** (`world/occlusion.js`): fünf Sichtlinien (Mitte, Bug, Heck, Flanken des Autos) zur Kamera gegen die Gebäude-AABBs aus dem räumlichen Gitter, dazu Garagendächer und der Schlot der Foundry. Erst oberhalb von 1,5 m zählt ein Treffer.
+- **Slots:** höchstens 8, nach Abstand zum Auto sortiert; `amount` folgt mit 6/s. Ein Slot wird erst frei, wenn sein Gebäude wieder voll sichtbar ist. Mit reduzierter Bewegung wird sofort umgeschaltet.
+- **Shader-Vertrag:** `uFadeBoxes[8]` (vec4 minX, minZ, maxX, maxZ), `uFadeHeight[8]`, `uFadeAmount[8]`, `uFadeCount`, ein Objekt für alle Materialien. `applyOcclusionFade(material)` hängt den Discard an `onBeforeCompile` und erweitert `customProgramCacheKey`; `toLambert` und `toReducedStandard` übernehmen ihn. Betroffen sind die Buckets flat, solid, facade, roof, windows, neon, landmarkGlass sowie Antennen und Warnleuchten, nicht Asphalt, Wasser, übrige Props und Autos.
+- **Darstellung:** festes 4×4-Bayer-Muster im Opaque-Pass (13 von 16 Pixeln bei voller Stärke), unterhalb 1,5 m bleibt alles stehen. Die im Plan genannte Schwelle mit `sin(time)` wurde nicht übernommen, weil sie sichtbar pulsiert. Das Schatten-Material bleibt unverändert, ausgeblendete Gebäude werfen weiter Schatten.
+
+Wer ein neues Gebäude-Material anlegt, muss `applyOcclusionFade` darauf anwenden (ein Test prüft die Stadt-Buckets).
 
 ## Reine Logikmodule
 
