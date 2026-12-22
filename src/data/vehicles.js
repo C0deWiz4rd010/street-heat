@@ -5,6 +5,7 @@
 // model's length (L) or width (W); `height` values are metres above the body's top edge.
 
 import { canonicalDistrictId } from "../config.js";
+import { random } from "../core/rng.js";
 
 export const BODY_ARCHETYPES = {
     coupe: {
@@ -275,7 +276,7 @@ export function shadeColor(hex, factor) {
  * (with a small brightness shift so a street of grey cars does not look cloned) and optional roof extras.
  * `rng` returns [0, 1) and can be seeded for tests.
  */
-export function pickCivilian(districtId, rng = Math.random) {
+export function pickCivilian(districtId, rng = random) {
     const fleet = DISTRICT_FLEETS[canonicalDistrictId(districtId)] ?? DISTRICT_FLEETS.core;
     let roll = rng() * fleet.reduce((sum, [, weight]) => sum + weight, 0);
     let typeId = fleet[fleet.length - 1][0];
@@ -290,7 +291,7 @@ export function pickCivilian(districtId, rng = Math.random) {
 }
 
 /** Builds one civilian vehicle of a given type: palette colour, roof extras, light and wheel styles. */
-export function buildCivilian(typeId, districtId, rng = Math.random) {
+export function buildCivilian(typeId, districtId, rng = random) {
     const type = CIVILIAN_TYPES[typeId];
     const palette = PALETTES[type.palette ?? canonicalDistrictId(districtId)] ?? PALETTES.core;
     const base = pickFrom(palette, rng);
@@ -340,7 +341,7 @@ export const POLICE_LOOKS = {
 };
 
 /** Picks the look of a police unit; some looks only appear from a certain heat level (the Interceptor from 3). */
-export function policeModelFor(unitType, heat = 0, rng = Math.random) {
+export function policeModelFor(unitType, heat = 0, rng = random) {
     const looks = POLICE_LOOKS[unitType] ?? POLICE_LOOKS.patrol;
     const eligible = looks.filter((look) => (look.minHeat ?? 0) <= heat);
     const look = pickFrom(eligible.length ? eligible : looks, rng);
@@ -383,7 +384,7 @@ function shuffled(list, rng) {
 }
 
 /** `count` rival models built on different bodies (as far as the base list allows) with different looks. */
-export function pickRivalModels(baseModels, count, rng = Math.random) {
+export function pickRivalModels(baseModels, count, rng = random) {
     const bases = shuffled(baseModels, rng);
     const styles = shuffled(RIVAL_STYLES, rng);
     return Array.from({ length: count }, (_, index) => ({

@@ -50,7 +50,7 @@ Mit `?gallery` an der Dev-URL zeigt eine Galerie alle Fahrzeugmodelle (Tag/Nacht
 
 ### Aufbau
 
-Die Architektur steht in [`docs/architecture.md`](docs/architecture.md). Kurz: `main.js` verdrahtet alles, `systems.js` ist die Spiellogik (wird schrittweise in `src/systems/` zerlegt), reine Logik liegt in kleinen Modulen (`physics/`, `ai/`, `scoring.js`, `economy.js`, `progression.js`, `music.js`, `siren.js` …) und wird von `scripts/logic-smoke.mjs` ohne Browser getestet. Alle Zahlen zum Balancing stehen in `src/config.js`.
+Die Architektur steht in [`docs/architecture.md`](docs/architecture.md). Kurz: `main.js` verdrahtet alles, `systems.js` verdrahtet die Spielmodule aus `src/game/` und die Systeme aus `src/systems/`, reine Logik liegt in kleinen Modulen (`physics/`, `ai/`, `scoring.js`, `economy.js`, `progression.js`, `music.js`, `siren.js` …) und wird von `scripts/logic-smoke.mjs` ohne Browser getestet. Alle Zahlen zum Balancing stehen in `src/config.js`.
 
 ### Spielstand
 

@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { DISTRICTS, POIS } from "../config.js";
 import { markShared } from "../effects.js";
-import { mulberry32 } from "../core/rng.js";
+import { mulberry32, skipRandom, withPrivateRandom } from "../core/rng.js";
 import { setFadeOpacity } from "../render/materials.js";
 import { getAnchors, legacyPoint } from "./anchors.js";
 import { addDecor, build, flatSurface } from "./buildContext.js";
@@ -30,15 +30,12 @@ import { addWater } from "./water.js";
  * the game's (seeded) random stream must not depend on how many objects the city mesh happens to create.
  */
 export function createWorld(scene, sharedMaterials) {
-    const gameRandom = Math.random;
-    Math.random = mulberry32(CITY_SEED ^ 0x1d5);
     try {
-        return buildWorld(scene, sharedMaterials);
+        return withPrivateRandom(CITY_SEED ^ 0x1d5, () => buildWorld(scene, sharedMaterials));
     } finally {
-        Math.random = gameRandom;
         const draws = worldBuilds === 0 ? LEGACY_WORLD_DRAWS.first : LEGACY_WORLD_DRAWS.again;
         worldBuilds += 1;
-        for (let i = 0; i < draws; i += 1) gameRandom();
+        skipRandom(draws);
     }
 }
 
@@ -160,7 +157,7 @@ function buildWorld(scene, sharedMaterials) {
     const grid = {
         buildings: buildGrid(buildings, 6),
         obstacles: buildGrid(obstacles, 8),
-        // Margin 8 like the props: the crane cover check (systems.js) looks 7.2 m around a dock stack.
+        // Margin 8 like the props: the crane cover check (game/cover.js) looks 7.2 m around a dock stack.
         obbs: buildGrid(obbs, 8),
     };
     const lamps = obstacles.filter((obstacle) => obstacle.type === "lamp");

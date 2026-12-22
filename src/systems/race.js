@@ -12,7 +12,7 @@ import { savePose } from "../core/loop.js";
 export function createRaceSystem({
     state, scene, world, audio, sharedMaterials, roadGraph,
     getDistrictAt, distanceTo, removeMesh,
-    addCash, addReputation, addScore, refreshProgress, setStatus, spawnPopup, updateWanted,
+    addCash, addReputation, addScore, refreshProgress, notify, spawnPopup, updateWanted,
 }) {
     // ---- Street race: start ring -> 4 checkpoints against 2 AI rivals. -------------------------------
     const raceMarker = new THREE.Mesh(
@@ -48,7 +48,7 @@ export function createRaceSystem({
         updateWanted(state.wanted.level + 1);
         raceMarker.visible = true;
         spawnPopup("RENNEN!", "bounty");
-        setStatus(`Illegales Rennen in ${district.name}: ${RACE.checkpoints} Checkpoints, ${RACE.rivals} Rivalen. Sei Erster!`, 3.5);
+        notify(`Illegales Rennen in ${district.name}: ${RACE.checkpoints} Checkpoints, ${RACE.rivals} Rivalen. Sei Erster!`, { priority: "critical", duration: 3.5, key: "race" });
         audio?.mission?.();
     }
 
@@ -87,7 +87,7 @@ export function createRaceSystem({
                     end(false, race.racers.filter((racer) => racer.finished).length + 1);
                     return;
                 }
-                setStatus(`Checkpoint ${race.player.index}/${total} | Platz ${racePlaceNow()}/${race.racers.length + 1}`, 1.4);
+                notify(`Checkpoint ${race.player.index}/${total} | Platz ${racePlaceNow()}/${race.racers.length + 1}`, { duration: 1.4, key: "race" });
             }
         }
 
@@ -120,7 +120,7 @@ export function createRaceSystem({
                 if (racer.index >= total) {
                     racer.finished = true;
                     race.order.push(racer);
-                    setStatus("Ein Rivale ist im Ziel!", 1.4);
+                    notify("Ein Rivale ist im Ziel!", { duration: 1.4, key: "race" });
                 }
             }
         }
@@ -138,7 +138,7 @@ export function createRaceSystem({
         if (silent) return;
         const payout = RACE.payouts[place - 1];
         if (!payout) {
-            setStatus(place === 0 ? "Rennen verloren: Zeit abgelaufen." : "Rennen beendet ohne Platzierung.", 2.6);
+            notify(place === 0 ? "Rennen verloren: Zeit abgelaufen." : "Rennen beendet ohne Platzierung.", { priority: "critical", duration: 2.6, key: "race" });
             return;
         }
         addScore(payout.score, true, "events");
@@ -148,7 +148,7 @@ export function createRaceSystem({
         state.lifetime.events += 1;
         refreshProgress();
         spawnPopup(`PLATZ ${place}!`, "bounty");
-        setStatus(`Rennen: Platz ${place} von ${race.racers.length + 1}. Preisgeld +$${cash}.`, 3.2);
+        notify(`Rennen: Platz ${place} von ${race.racers.length + 1}. Preisgeld +$${cash}.`, { priority: "critical", duration: 3.2, key: "race" });
         audio?.mission?.();
     }
 

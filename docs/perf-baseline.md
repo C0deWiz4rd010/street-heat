@@ -509,3 +509,42 @@ Ohne Versteck entkommt dieser Fahrer kaum (1 von 24 Läufen, vorher ebenfalls 1 
 ### Build (`npm run build`)
 
 `index-*.js` 418,88 kB (gzip 151,91; 4d: 397,95), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,31 kB (1,56), `index-*.css` 18,40 kB (4,61).
+
+## Phase 6a (Architektur-Schnitt ohne Verhaltensänderung)
+
+Gemessen am 2026-12-22, headless (Node 24.17, Seed 1337), dieselbe Maschine, Vergleich mit `b42a4fb` (Phase 5 nach Review).
+
+### Golden-Run
+
+`scripts/lib/goldenRun.mjs` liefert für `b42a4fb` und den Stand nach dem Schnitt an allen 18 Prüfpunkten und am Ende dieselben Hashes:
+
+| Seed | End-Hash |
+|---|---|
+| 1337 | `a5745da6` |
+| 42 | `8f4b2269` |
+| 7 | `04e1ffbe` |
+
+### Allokationen (3600 Schritte, je 3 Läufe, 0 GCs im Fenster)
+
+| Stand | Fahrt KB | Steady KB | mit Spawns KB |
+|---|---|---|---|
+| `b42a4fb` | 100 480–100 645 | 165 447–165 933 | 151 398–151 973 |
+| Phase 6a | 99 875–100 466 | 165 998–166 373 | 150 352–151 542 |
+
+Keine Regression. Die Werte liegen im Bereich der Phase-5-Tabelle (Steady ≈ 163 000–166 000, Spawns ≈ 151 000–154 000); die dort genannte Fahrt-Zahl (≈ 195 000) stammt von einem früheren Zwischenstand. Die TODO-Ziele (64 KB und 256 KB) bleiben offen.
+
+### Bench-Posen im Browser-Pane (`?bench=…&mode=poses&seed=1337&dynres=0&audiotest`)
+
+Alle 9 Kombinationen, Konsole ohne Fehler.
+
+| Szene / Tier | Haupt-Calls Ø / max | Schatten max | Dreiecke max |
+|---|---|---|---|
+| core high / low / mobile | 156 / 190 · 132 / 161 · 102 / 131 | 59 / 9 / 0 | 48 512 / 37 582 / 33 338 |
+| docks high / low / mobile | 114 / 137 · 94 / 108 · 72 / 87 | 35 / 11 / 0 | 26 470 / 20 772 / 18 918 |
+| menu high / low / mobile | 197 / 205 · 165 / 174 · 138 / 147 | 37 / 8 / 0 | 42 036 / 38 928 / 38 564 |
+
+Calls und Dreiecke sind gleich wie in Phase 5, mit einer Ausnahme: `docks high` hat 26 470 statt 26 410 Dreiecke. Das ist kein Unterschied des Codes: `b42a4fb` lieferte im selben Pane einmal 26 410 und bei Wiederholung 26 470, je Pose identisch mit dem Stand nach dem Schnitt.
+
+### Build (`npm run build`)
+
+`index-*.js` 430,94 kB (gzip 156,31; Phase 5: 418,88 / 151,91), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,29 kB (1,55), `index-*.css` 18,40 kB (4,61).

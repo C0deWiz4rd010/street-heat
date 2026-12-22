@@ -1,6 +1,6 @@
 # Architektur
 
-Stand nach Phase 8 des Verbesserungsplans. Alles ist Vanilla-JavaScript (ES Modules), Three.js und DOM-HUD.
+Stand nach Phase 6a (Neon Nights v3). Alles ist Vanilla-JavaScript (ES Modules), Three.js und DOM-HUD.
 
 ## Überblick
 
@@ -21,7 +21,14 @@ main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio un
  │   ├─ world/occlusion.js  rein: welche Gebäude die Sicht Kamera → Auto verdecken (Slab-Test, höchstens 8 Fade-Slots, gemeinsame Uniforms)
  │   ├─ world/occlusionShader.js  Dither-Discard dieser Boxen in den Gebäude-Materialien
  │   └─ world/collision.js  Räumliches Gitter, Push-out aus Gebäuden, Props am Auto, Körpertrennung, nudgePlayer
- ├─ systems.js     Spiellogik in einer Closure: createGameRuntime(...); fester 60-Hz-Takt über core/loop.js, danach syncVisuals(alpha)
+ ├─ core/          Grundbausteine ohne Spielregeln
+ │   ├─ eventBus.js          `on`/`emit`, synchron
+ │   ├─ screens.js           der eine Screen-Zustand, Übergänge, `inert` und Fokus
+ │   ├─ modes.js             Modus-Host (`enter/update/exit/hud/isActive`)
+ │   ├─ notify.js            Toasts mit Priorität und Dedupe-Key, Adapter auf die Statuszeile
+ │   ├─ rng.js               mulberry32, Seed, `random()` als Quelle der Simulation
+ │   └─ loop.js, profiler.js, bench.js, scenario.js, sceneSetup.js, urlOverrides.js, fakeInput.js
+ ├─ systems.js     nur Verdrahtung (< 300 Zeilen): createGameRuntime(...) baut ctx, Module und Systeme, liefert das Runtime-Handle
  │   ├─ systems/camera.js   Verfolgerkamera (62°, Gier aus Fahrtrichtung, geglätteter Blickpunkt), Heat-Zoom, FOV, Shake; Einstellung chase|north
  │   ├─ systems/traffic.js  Verkehr auf den Spuren des Stadtgraphen (world/lanes.js): Vorfahrt, Vorausschau, Trennung, Recycling, Beinahe-Treffer, Stau vor Sperren, Ausweichen vor Sirenen
  │   ├─ systems/police.js   Polizei: Rollen, Straßenverfolgung, Sichtlinie, Abgang, Kollisionen
@@ -29,8 +36,16 @@ main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio un
  │   ├─ systems/missions.js Missionen: Auswahl aus Daten, Modifier, Bonusziele, Abgabe, Bosse, Fail und Retry
  │   ├─ systems/weather.js  Dauer-Nacht-Atmosphäre, Wetterfarben und -licht, Blitze, Dampf
  │   ├─ systems/night.js    rein: Nachtuhr, time.cycle 0 (22:00) bis 2 (Morgengrauen), Dämmerungsfaktor
- │   ├─ systems/tags.js     Graffiti-Tags
  │   └─ systems/race.js     illegales Straßenrennen
+ ├─ game/          Spielregeln, je eine Fabrik `createX(ctx)` (Phase 6a)
+ │   ├─ simStep.js, frameLoop.js, presentation.js   fester Schritt, Frame mit Hotkeys, Interpolation + Audio + HUD + Render
+ │   ├─ runReset.js          reine `resetRunState(state, spawn)` und der Run-Neustart
+ │   ├─ economy.js, wanted.js, cover.js, queries.js  Score/Cash/Ruf/Contracts, Heat und EMP, Deckung, reine Stadtfragen
+ │   ├─ pickups.js, events.js, spawnDirector.js      Pickups, Welt-Events, wo etwas erscheint
+ │   ├─ roadblocks.js, hazards.js, destruction.js, helicopter.js, scanner.js, pois.js, environment.js
+ │   ├─ garage.js, profile.js, screenControl.js      Shop, gedrosseltes Speichern, Menü/Pause/Tab
+ │   ├─ vehicleVisuals.js, meshes.js, feedback.js, perfStats.js
+ │   └─ tags.js              Graffiti-Tags
  ├─ vehicles.js    Fahrzeug-Builder: Spielerauto (eigener Lack, Details und Lichter vertexfarbig pro Look, 4 drehende Räder mit je 1 Draw, ≤ 9 Draws) und NPCs (geteilte Materialien, ≤ 9 Draws, Polizei ≤ 11, LOD 2 Draws über setCarLod/npcLodDist, voll gebaut höchstens `maxFullNpc` Autos je Stufe: die nächsten) (gallery.js: Dev-Galerie mit ?gallery)
  ├─ effects.js     Partikel als SoA-Pools mit Swap-Remove (Trümmer, Funken, Rauch als 2 InstancedMeshes, Regen), Kapazität je Tier; Bremsspuren in festen Slots mit addUpdateRange
  ├─ ui.js          HUD, Menüs, Modals, Minimap (rein lesend auf dem State); Text, Tacho und Minimap im 30-Hz-Takt, Garage und Menü-Contract nur auf ihrem Screen
@@ -45,7 +60,7 @@ Das Datenmodell lebt in `state.js` (`createInitialState`, `applyProfile`, `profi
 
 ## Verdeckung (CAM-3)
 
-`systems.js` ruft einmal pro gezeigtem Frame (und je Bench-Schritt) `occlusion.update(dt, camera.position, renderPose, ...)` auf; `reset()` läuft bei Run-Reset und Teleport, in Menü und Garage ist die Verdeckung aus.
+`game/presentation.js` ruft einmal pro gezeigtem Frame (und je Bench-Schritt) `occlusion.update(dt, camera.position, renderPose, ...)` auf; `reset()` läuft bei Run-Reset und Teleport, in Menü und Garage ist die Verdeckung aus.
 
 - **Erkennung** (`world/occlusion.js`): fünf Sichtlinien (Mitte, Bug, Heck, Flanken des Autos) zur Kamera gegen die Gebäude-AABBs aus dem räumlichen Gitter, dazu Garagendächer und der Schlot der Foundry. Erst oberhalb von 1,5 m zählt ein Treffer.
 - **Slots:** höchstens 8, nach Abstand zum Auto sortiert; `amount` folgt mit 6/s. Ein Slot wird erst frei, wenn sein Gebäude wieder voll sichtbar ist. Mit reduzierter Bewegung wird sofort umgeschaltet.
@@ -97,22 +112,25 @@ Diese Module kennen weder DOM noch Three.js und laufen in `npm test` headless:
 
 **Abweichung Phase 4b (Old Town):** `MISSION_DISTRICT_ORDER` kennt nur die vier alten Bezirke. Old Town hat Missionsanker, aber weder Kette noch Boss; seine Aufträge kommen mit den Jobs in Phase 6c. Bis dahin gibt es dort Events, Pickups, Tags und Kontrakte.
 
-## Muster für ausgelagerte Systeme
+## Module und ctx.systems (Phase 6a)
 
-Neue Teile aus `systems.js` bekommen eine Fabrik mit einem Kontextobjekt und geben ein kleines Interface zurück:
+`systems.js` baut ein `ctx` mit den gemeinsam genutzten Objekten (Szene, State, Audio, Effekte, Splats, Spielerauto, Takt, Screens, Modi, `notify`), den Entity-Arrays (`ctx.entities`) und `ctx.systems`. Jedes Modul in `src/game/` ist eine Fabrik `createX(ctx)` mit kleinem Rückgabe-Interface.
 
 ```js
-const raceSystem = createRaceSystem({ state, scene, world, audio, ...helferfunktionen });
-raceSystem.update(dt);
+systems.pickups = createPickups(ctx);
+// im Modul, erst beim Aufruf nachgeschlagen:
+systems.economy.addScore(info.score, false, "pickups");
 ```
 
-Helferfunktionen (`addScore`, `setStatus`, `spawnPopup` …) sind Funktionsdeklarationen in der Runtime und stehen deshalb schon vor ihrer Textstelle zur Verfügung. Nach jedem Auslagern prüft ein Test-Run, dass nichts fehlt (Import-Check per Parser, Browser-Lauf, `npm test`).
-
-Noch in `systems.js`: Pickups, Welt-Events, Roadblocks und Gefahren, Helikopter, Scanner-Zonen, zerstörbare Props, Garage und Economy-Aktionen, Speichern, dazu die gemeinsamen Helfer (`addScore`, `setStatus`, `spawnParticle` ...), die alle Systeme hineingereicht bekommen. Die Datei ist damit vor allem noch Verdrahtung plus diese kleineren Systeme. `traffic`, `police`, `pickups` und `roadblocks` sind weiter Arrays der Runtime, die Kamera, Minimap und Audio mitlesen.
+- **Lazy-Lookup:** Ein Modul liest `ctx.systems.x` nur beim Aufruf, nie beim Erzeugen. Die Reihenfolge der Module untereinander ist dadurch egal. Gemeinsame Objekte (`playerCar`, `loop`, `hudView` ...) müssen vor ihren Nutzern in `ctx` liegen.
+- Module importieren einander nicht (außer reinen Helfern wie `queries.js` und `RIDE_HEIGHT`), es gibt also keine Importzyklen.
+- Die Systeme in `src/systems/` behalten ihre Funktions-Injektion (`createPoliceSystem({ ..., addScore })`); `systems.js` reicht ihnen die Funktionen der Module hinein.
+- `traffic`, `police`, `pickups`, `roadblocks`, `hazards`, `eventPickups` sind Arrays der Runtime, die Kamera, Minimap und Audio mitlesen.
+- Der Golden-Run (`scripts/lib/goldenRun.mjs <seed>`) prüft, dass ein Umbau nichts am Verhalten ändert.
 
 Regeln an den Nahtstellen (Phase 0):
-- **E-Taste an POIs:** `missionSystem.interact(input)` läuft im Physikschritt vor `updatePoiEffects`. Eine abgabebereite Mission am POI bekommt E zuerst; `poiClaimedByMission(poi)` hält Garage und Safehouse dann still. Safehouse: kein Effekt während einer Verfolgung, sonst Heat −1 alle 4,5 s; E besticht für $120 (Sperre 1,8 s) und startet den Gratis-Takt neu, statt mit ihm zu stapeln.
-- **Hotkeys:** G und die Zifferntasten wirken in Menü und Garage, im Run nur innerhalb des Garagen-Rings (`state.atGarage`, `garageKeysAllowed()`); sonst meldet die Statuszeile den Grund. P schaltet nur die Run-Pause um (`state.running && state.screen === "playing"`), Menüs, Garage und Game Over behalten ihr eigenes `paused`. `openGarage()` nimmt das Game-Over-Overlay herunter.
+- **E-Taste an POIs:** `missionSystem.interact(input)` läuft im Physikschritt vor `updatePoiEffects` (`game/pois.js`). Eine abgabebereite Mission am POI bekommt E zuerst; `poiClaimedByMission(poi)` hält Garage und Safehouse dann still. Safehouse: kein Effekt während einer Verfolgung, sonst Heat −1 alle 4,5 s; E besticht für $120 (Sperre 1,8 s) und startet den Gratis-Takt neu, statt mit ihm zu stapeln.
+- **Hotkeys:** G und die Zifferntasten wirken in Menü und Garage, im Run nur innerhalb des Garagen-Rings (`state.atGarage`, `garageKeysAllowed()`); sonst meldet die Statuszeile den Grund. P und Esc schalten nur zwischen `playing` und `paused` um (siehe Screens), Menü, Garage und Ergebnis bleiben unberührt.
 - **Verborgener Tab:** `visibilitychange` ruft `setHidden()`: Profil speichern, laufenden Run pausieren (bleibt nach dem Zurückkehren pausiert), `audio.setSuspended(hidden)`. Mit `keepRunningHidden` (main.js setzt es bei `?audiotest` und `?bench`) wird nur gespeichert, damit Pane-Skripte im verborgenen Pane weiterlaufen.
 - **Kollision (Phase 1):** Wände und Props schaden nur mit der Geschwindigkeit *in* die Fläche (> 4 m/s) und höchstens alle 0,35 s (`player.wallHitCooldown`); Schaden `= v_n·1,1/(Masse·0,75+0,25)`. Beim Streifen dreht die Nase mit 10/s zur Wandtangente, das Substepping läuft weiter, Wandreibung ist proportional zur Normalgeschwindigkeit. Nicht zerstörbare Props verhalten sich wie Wände; nur ein Prop, der bricht, bremst (anteilig zum frontalen Anteil). Spieler↔Verkehr und Spieler↔Polizei trennen sich in jedem Schritt über `resolveBodies`, der Cooldown begrenzt nur Impuls, Schaden und Effekte. Jede Positionskorrektur von außen (Verkehr, Polizei, Gefahren) läuft über `nudgePlayer`.
 - **Schaden:** `player.damage(amount, source)` ist die einzige Stelle für Rüstung (`armorDamageFactor`), `mission.collisionCount` (crash/hazard) und `cleanEscape.crashes` (crash). Aufrufer übergeben den rohen Treffer.
@@ -120,7 +138,27 @@ Regeln an den Nahtstellen (Phase 0):
 - **Recycling:** Wer in 4 s keine 2,4 m weiterkommt oder mehr als 75 m weg ist, und nicht im Bild ist, bekommt einen freien Spurpunkt 45–70 m vor oder neben dem Spieler außerhalb des Frustums (`prev = cur`, Mesh wird weiterverwendet, höchstens eines pro Schritt). Abweichung vom Plan: Ein stehendes Auto im Bild verschwindet nicht schon nach 4 s, sondern erst, wenn es aus dem Bild ist, spätestens nach 12 s (echter Stau). Die Abnahme „höchstens 2 Autos länger als 4 s“ gilt darum für Autos außerhalb des Bildes und während der Fahrt; hinter dem geparkten Spieler stehen im Bild bis zu 6 Autos. Ist vor oder neben dem Spieler nichts frei, wird nach 0,5 s erneut gesucht; hinter ihn wird nie versetzt. Roadblocks, Gefahren, Konvois, Rivalen und Boss sperren Punkte (`isSpotBlocked`); diese Fahrzeuge selbst fasst der Verkehr nicht an. Die Anzahl hängt nicht vom Grafik-Tier ab.
 - **Spieler-Effekte:** Nitro-Flammen hängen in `playerCar.userData.fx`, einer Gruppe mit `userData.persistent = true`. `replaceCarModel` (Reset, Autowechsel) lässt sie hängen und gibt sie nicht frei; Geometrie und Material sind geteilt (`markShared`).
 
-Hinweis zur Reihenfolge: Die Fabriken werden mitten in `createGameRuntime` aufgerufen. Was ihnen als Wert übergeben wird, muss dort schon existieren, deshalb sind die Helfer Funktionsdeklarationen (hoisted) und keine `const`-Pfeilfunktionen.
+Hinweis zur Reihenfolge: Die Systeme aus `src/systems/` bekommen Funktionen als Werte. Ihre Fabriken stehen in `systems.js` deshalb nach den Modulen. Was ein System aus `src/systems/` von einem anderen braucht (`damagePlayer`, `triggerNearMiss`, `completeMission`), ist eine spät bindende Funktion, die `ctx.systems` erst beim Aufruf liest; untereinander ist ihre Reihenfolge damit egal.
+
+## Screens
+
+`state.screen` ist `menu`, `playing`, `paused`, `garage` oder `results`; ein eigenes `paused`-Flag gibt es nicht. Die Regeln stehen rein in `core/screens.js`: `isSimulating(state)` (laufender Run auf `playing`), `inRun(screen)` (fährt oder pausiert), `garageKeysAllowed(state)`. Gewechselt wird nur über `createScreens({state, bus})` (`set`, `togglePause`, `pause`, `resume`, `openGarage`, `closeGarage`). Jeder Wechsel geht als `screen`-Ereignis `{from, to}` über den Bus; `systems.js` abonniert es und ruft `syncScreenDom` (genau ein Overlay sichtbar, alle anderen `inert`) und den Fokus-Nachlauf auf: beim Wechsel nach `playing` oder aus einem verborgenen Overlay verliert das aktive Element den Fokus, das Menü bekommt ihn auf den zuletzt genutzten Knopf zurück. Game Over ist der Screen `results`. `renderHud` ruft `syncScreenDom` zusätzlich pro Frame auf (schreibt nur Änderungen).
+
+## Modi
+
+`core/modes.js` führt höchstens einen Modus: `register(id, {enter, update, exit, hud, isActive})`, `start(id, payload)`, `stop()`, `update(dt)`. Der Schritt ruft nur `modes.update`; ein Modus, der selbst fertig ist (`isActive()` false), fällt heraus, ein Run-Reset bricht ihn mit `stop()` ab. Bisher gibt es `race` (gestartet vom Welt-Event, Logik in `systems/race.js`). `modes.hud()` liest noch niemand (Renn-Chip in Phase 7).
+
+## Meldungen (notify)
+
+`ctx.notify(text, {priority, duration, key})` mit `critical|info|flavor`. `core/notify.js` hält höchstens 3 wartende Toasts; gleicher `key` ersetzt, ist die Liste voll, weicht der älteste der niedrigsten Priorität, und ein unwichtigerer Neuzugang wird verworfen. Alle altern, gezeigt wird der wichtigste (bei Gleichstand der neueste). `syncStatus` schreibt ihn nach `state.statusMessage`/`statusTimer`, also in die bestehende Statuszeile; ohne wartenden Toast ist sie ausgeblendet. Von außen: `runtime.notify`.
+
+## Zufall
+
+Spiellogik ruft `random()` aus `core/rng.js`, nie `Math.random` (ein Test prüft das; Ausnahme ist der reine Klang in `audio.js`). `random()` liest `Math.random` beim Aufruf, also gelten Seed (`installSeededRandom`) und private Ströme (`withPrivateRandom`, `withRandomSource`) weiter. Auch rein optische Würfe der Simulation (Trümmerformen, Driftrauch, Nitro-Flackern, Blitze) ziehen aus diesem Strom: ein eigener Strom würde die Reihenfolge und damit die gemessenen Szenarien verschieben. Partikel haben schon länger ihren eigenen Strom (`effects.random`).
+
+## Run-Reset
+
+`resetRunState(state, spawn)` (`game/runReset.js`) setzt alle reinen State-Felder eines neuen Runs, ohne Meshes, Entities oder Zufall. Die Wirkung entspricht dem alten `reset()`; was der Plan darüber hinaus zurücksetzen will (u. a. `combo.best`), ergänzt Phase 6b. Den Rest (Contract-Wurf, Systeme, Entities, erste Spawns) macht `createRunReset(ctx).reset`.
 
 ## Fixer Takt und Reihenfolge pro Frame
 
@@ -134,6 +172,10 @@ Hinweis zur Reihenfolge: Die Fabriken werden mitten in `createGameRuntime` aufge
 - Ghosts: `streetheat.v5.ghost.<track>` (x, z, Rotation als Tripel), Tages-Bestenliste: `streetheat.v5.daily` (`{date, entries}`, höchstens 10). Beide liegen außerhalb des Profils; „Profil löschen“ lässt sie stehen.
 - Einstellungen: `street-heat-settings` mit `settingsVersion` (`SETTINGS_VERSION` 2; ohne Feld = 1). Ein älteres Format wird beim Laden normalisiert und einmal zurückgeschrieben. Die Grafikstufe schreibt die Render-Pipeline zusätzlich unter `street-heat-quality`.
 - Speichern ist gedrosselt (höchstens alle 2 s) und passiert zusätzlich bei Game Over, Tab-Wechsel (`visibilitychange`) und `pagehide`.
+
+## Golden-Run
+
+`node scripts/lib/goldenRun.mjs <seed> [repoRoot] [--dump=<schritt>]` spielt headless 5430 Schritte nach festem Drehbuch (Fahren, Tags, Garage, Missionen, Fail und Retry, Sperren, Spikes, Hubschrauber, EMP, Safehouse, Scanner, Zerstörung, Events, Rennen, Pause, Game Over, Neustart) und gibt alle 300 Schritte einen Hash des Zustands aus, dazu einen End-Hash und die erreichten Pfade. Mit `repoRoot` läuft dasselbe Skript gegen eine andere Kopie des Codes; `--dump` zeigt den Zustand eines Schritts, um eine Abweichung zu finden. `npm test` vergleicht die Seeds 1337, 42 und 7 mit `GOLDEN_HASHES` in `logic-smoke.mjs`. Ändert eine Phase das Verhalten absichtlich, werden die Werte neu aufgenommen; Meldungstexte gehören nicht zum Hash.
 
 ## Tests
 

@@ -2,7 +2,10 @@
 // process. It is started directly with node, not through the test-runner child process.
 import assert from "node:assert/strict";
 import { before, describe as nodeDescribe, it } from "node:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { createStubElement, domWrites, fireEvent, installDomStub, resetDomWrites, totalDomWrites } from "./lib/domStub.mjs";
 import { createAudioParam, installAudioMock } from "./lib/audioMock.mjs";
 import { allocInFreshProcess, createHeadlessRuntime, hashInFreshProcess, weaveInFreshProcess } from "./lib/headlessRuntime.mjs";
@@ -53,6 +56,10 @@ const { minimapArrowAngle, worldToMinimap } = await import("../src/util/minimap.
 const { createDomCounter, domCounter, setClass, setHTML, setNumber, setOpacity, setScaleX, setText } = await import("../src/ui/dom.js");
 const { HUD_HZ } = await import("../src/ui.js");
 const { PARAM_EPSILON, jumpParam, setParam } = await import("../src/audio/params.js");
+const { createEventBus } = await import("../src/core/eventBus.js");
+const { createModeHost } = await import("../src/core/modes.js");
+const { MAX_TOASTS, createNotifier } = await import("../src/core/notify.js");
+const { SCREENS, SCREEN_ROOTS, createScreens, garageKeysAllowed, inRun, isSimulating, syncScreenDom } = await import("../src/core/screens.js");
 
 // Shared fixtures
 const builderMaterials = {
@@ -772,16 +779,16 @@ describe("settings and onboarding", () => {
     });
 
     it("the onboarding tour advances, pauses and finishes", () => {
-        const tipState = { screen: "playing", paused: false, running: true, player: { speed: 0, drift: 0, nitroActive: false }, wanted: { level: 0 }, stats: { missions: 0 } };
+        const tipState = { screen: "playing", running: true, player: { speed: 0, drift: 0, nitroActive: false }, wanted: { level: 0 }, stats: { missions: 0 } };
         let finished = false;
         const tour = createOnboarding({ onComplete: () => { finished = true; } });
         assert.equal(tour.update(tipState, 0.1), ONBOARDING_STEPS[0].text);
         tipState.player.speed = 10;
         assert.equal(tour.update(tipState, 1), ONBOARDING_STEPS[0].text, "a step stays visible for a minimum time");
         assert.equal(tour.update(tipState, 3), ONBOARDING_STEPS[1].text, "then advances once the action is done");
-        tipState.paused = true;
+        tipState.screen = "paused";
         assert.equal(tour.update(tipState, 500), ONBOARDING_STEPS[1].text, "paused time does not count");
-        tipState.paused = false;
+        tipState.screen = "playing";
         for (let i = 0; i < 30; i += 1) tour.update(tipState, 20);
         assert.equal(tour.active, false, "all steps time out eventually");
         assert.equal(finished, true);
@@ -860,7 +867,7 @@ describe("music and siren", () => {
         assert.equal(music.layerGains(5, "menu").kick, 0, "the menu track has no drums");
         assert.equal(music.musicModeFor("playing"), "game");
         assert.equal(music.musicModeFor("garage"), "menu");
-        assert.equal(music.musicModeFor("gameover"), "off");
+        assert.equal(music.musicModeFor("results"), "off");
         assert.notEqual(music.chordRoot(0, "core"), music.chordRoot(0, "docks"), "each district has its own key");
         assert.equal(new Set(DISTRICTS.map((district) => music.chordRoot(0, district.id))).size, DISTRICTS.length, "five districts, five keys");
         assert.equal(music.chordRoot(4, "hillside"), music.chordRoot(0, "hillside"), "the progression loops every four bars");
@@ -1833,9 +1840,9 @@ describe("hotkey scoping and storm audio (BUG-R4, BUG-UI1, FLOW-P, AUD-14)", () 
         await withGame((game) => {
             const { state } = game;
             state.running = false;
-            state.screen = "gameover";
+            state.screen = "results";
             game.step(1, idle().press("e").press("g"));
-            assert.equal(state.screen, "gameover", "G no longer opens the garage under the game-over panel");
+            assert.equal(state.screen, "results", "G no longer opens the garage under the game-over panel");
 
             // The game-over "Garage" button still opens it and takes the overlay down (BUG-R4).
             game.ui.gameOver.classList.add("show");
@@ -1844,9 +1851,9 @@ describe("hotkey scoping and storm audio (BUG-R4, BUG-UI1, FLOW-P, AUD-14)", () 
             assert.equal(state.screen, "garage");
 
             game.runtime.reset({ showMenu: true });
-            assert.deepEqual([state.screen, state.paused], ["menu", true]);
+            assert.equal(state.screen, "menu");
             game.step(1, idle().press("p"));
-            assert.equal(state.paused, true, "P in the menu does not unpause");
+            assert.equal(state.screen, "menu", "P in the menu does not start anything");
         });
     });
 
@@ -1872,10 +1879,10 @@ describe("hotkey scoping and storm audio (BUG-R4, BUG-UI1, FLOW-P, AUD-14)", () 
     it("storm with paused: the audio proxy counts no thunder", async () => {
         await withGame((game) => {
             game.runtime.setWeather("storm");
-            game.state.paused = true;
+            game.state.screen = "paused";
             game.step(600, idle());
             assert.equal(game.audio.counts.thunder ?? 0, 0, "no thunder over the pause menu");
-            game.state.paused = false;
+            game.state.screen = "playing";
             game.step(60, idle());
             assert.ok((game.audio.counts.thunder ?? 0) > 0, "live play still thunders");
         });
@@ -1892,19 +1899,19 @@ describe("hidden tab (AUD-1, AUDIO-VIS1)", () => {
             const context = mock.contexts[0];
             await withGame((game) => {
                 game.step(30);
-                assert.equal(game.state.paused, false);
+                assert.equal(game.state.screen, "playing");
                 const resumes = context.counts.resume;
                 document.hidden = true;
                 fireEvent(document, "visibilitychange");
                 assert.deepEqual([context.counts.suspend, context.state], [1, "suspended"]);
-                assert.equal(game.state.paused, true, "the run pauses itself");
+                assert.equal(game.state.screen, "paused", "the run pauses itself");
 
                 context.advance(5);
                 document.hidden = false;
                 fireEvent(document, "visibilitychange");
                 assert.deepEqual([context.counts.resume - resumes, context.state], [1, "running"]);
                 assert.ok(Math.abs(audio.musicNextTime - (context.currentTime + 0.1)) < 1e-9, "music restarts 0.1 s ahead");
-                assert.equal(game.state.paused, true, "the player resumes deliberately");
+                assert.equal(game.state.screen, "paused", "the player resumes deliberately");
             }, { audio });
         } finally {
             document.hidden = false;
@@ -3097,7 +3104,6 @@ describe("chase camera (Phase 2: CAM-1, CAM-2, CAM-4)", () => {
             game.runtime.openMenu();
             for (let i = 0; i < 120; i += 1) frame(game, 1 / 60, idle());
             game.state.screen = "playing";
-            game.state.paused = false;
             game.runtime.placePlayer(0, -50, 0);
             frame(game, 1 / 60, idle());
             assert.ok(game.camera.position.y < 30, `placePlayer is a hard cut to the chase camera (y ${game.camera.position.y.toFixed(1)})`);
@@ -3755,7 +3761,7 @@ describe("splats (Phase 3: src/render/splats.js)", () => {
             game.post.setQuality("mobile");
             game.step(10);
             state.running = false;
-            state.screen = "gameover";
+            state.screen = "results";
             game.step(2);
             assert.ok(splats.count("multiply") >= 1, "the wreck keeps its blob shadow");
             assert.ok(splats.count("add") >= 1, "and the headlight pool");
@@ -4159,7 +4165,7 @@ describe("HUD writes (Phase 3: PERF-R2, PERF-R3, PERF-R7, GPU-M2, PERF-HUD-DOM, 
             assert.equal("shadowBlur" in tacho, false, "no shadowBlur above 75 % speed");
 
             // Standing still in the pause menu: nothing changes, so the tacho is not redrawn.
-            game.state.paused = true;
+            game.state.screen = "paused";
             game.step(4);
             const still = tachoDraws;
             game.step(30);
@@ -4260,7 +4266,6 @@ describe("audio costs (Phase 3: PERF-R9, AUD-11, AUD-12)", () => {
             const tickState = createInitialState();
             tickState.screen = "playing";
             tickState.running = true;
-            tickState.paused = false;
             const run = (frames) => {
                 for (let i = 0; i < frames; i += 1) {
                     context.advance(1 / 60);
@@ -5390,7 +5395,7 @@ function planRoadRoute(city, graph, from, to) {
 
 /**
  * Headless mission bot: the real mission system (systems/missions.js) on the city anchors, with a point car that
- * steers by nextWaypoint (like cops and racers) at `speed` m/s. Pickups are collected like systems.js does. A
+ * steers by nextWaypoint (like cops and racers) at `speed` m/s. Pickups are collected like game/pickups.js does. A
  * pursuit has no place (its progress comes from close calls with the police, systems/police.js), so the bot
  * gets one close call every CLOSE_CALL_EVERY s.
  */
@@ -5416,7 +5421,7 @@ function runMissionBot({ citySeed = cityGen.CITY_SEED, randomSeed = DEFAULT_SEED
             updateWanted: (level) => { state.wanted.level = Math.max(0, Math.min(5, level)); },
             audio: null,
             spawnPopup() {},
-            setStatus() {},
+            notify() {},
             spendCash: () => true,
             distanceTo,
             addScore: (value) => value,
@@ -5557,7 +5562,7 @@ function botTarget(state, pickups) {
     return mission.to;
 }
 
-/** systems.js collectPickup for the bot: a pickup of the mission's district counts towards it. */
+/** game/pickups.js collectPickup for the bot: a pickup of the mission's district counts towards it. */
 function collectBotPickups(state, pickups, system) {
     for (let i = pickups.length - 1; i >= 0; i -= 1) {
         const pickup = pickups[i];
@@ -6838,7 +6843,7 @@ describe("?scenario=boxin", () => {
             const distances = scene.cops.map((agent) => Math.hypot(agent.x - player.x, agent.z - player.z));
             assert.ok(distances.filter((d) => d < 16).length >= 2, `closing in: ${distances.map((d) => d.toFixed(0)).join(", ")} m`);
             assert.equal(game.state.screen, "playing");
-            assert.equal(game.state.paused, false);
+            assert.ok(isSimulating(game.state), "not paused");
             game.clock.advance(5000);
             game.step(5, idle());
             assert.equal(localStorage.getItem(save.PROFILE_KEY), null, "the profile is not written");
@@ -7000,5 +7005,309 @@ describe("Phase 5 acceptance: heat 5 for 120 s", () => {
         assert.equal(run.nan, 0);
         assert.equal(run.tooMany, 0, `up to ${run.maxActive} active cops`);
         assert.ok(run.maxRoadblocks <= CONFIG.police.roadblockMax, `${run.maxRoadblocks} roadblocks`);
+    });
+});
+
+// Recorded on commit b42a4fb (before the Phase 6a split). A refactoring must reproduce them; only a phase that
+// changes the game on purpose may record new ones.
+const GOLDEN_HASHES = {
+    1337: { final: "a5745da6", checkpoints: "63aedb5a f66f15f3 252f734c d5426014 8805aee0 3c7d1eab 6abeb358 d721cb8f b9654aa8 a8db9030 d2a152a3 53075026 4bde6fa0 9c92df52 a3eae36a 08eed72d 6892bf4d f6b0fc79" },
+    42: { final: "8f4b2269", checkpoints: "df8dab95 5d5a4c8d e7c96275 dec12907 9e7de6cd 976a005c fb04a5a7 3d9e08bd 807b2bc9 5a763529 ea69d7cb 59683770 a61814f0 a87ef1d1 5fc830df c16db12e 72ef8817 8c2fb407" },
+    7: { final: "04e1ffbe", checkpoints: "20809b56 38f281d6 ddb7504f 57121718 ef60e863 5b93fc85 312f0185 8e06bd5a 0cf53b30 f0235b83 fb4e0b04 3fee83a8 8cb0a56a 38523d45 0687c1ee 6dc6bc5d d07f6f73 050bd5c6" },
+};
+const GOLDEN_PATHS = ["pickup", "tag", "garageOpen", "repair", "turnIn", "fail", "retry", "roadblock", "spike", "helicopter", "emp", "safehouse", "scanner",
+    "destroy:crate", "destroy:lamp", "hazard", "closure", "race", "pause", "gameOver", "restart"];
+
+describe("golden run (Phase 6a: the split changes no behaviour)", () => {
+    const script = fileURLToPath(new URL("./lib/goldenRun.mjs", import.meta.url));
+    const runs = new Map();
+    before(async () => {
+        const run = promisify(execFile);
+        await Promise.all(Object.keys(GOLDEN_HASHES).map(async (seed) => {
+            const { stdout } = await run(process.execPath, [script, seed]);
+            runs.set(seed, JSON.parse(stdout));
+        }));
+    });
+
+    for (const [seed, expected] of Object.entries(GOLDEN_HASHES)) {
+        it(`seed ${seed} reproduces every checkpoint and the final hash`, () => {
+            const run = runs.get(seed);
+            assert.ok(run.steps >= 3600, `${run.steps} steps`);
+            assert.equal(run.checkpoints.map(([, hash]) => hash).join(" "), expected.checkpoints);
+            assert.equal(run.final, expected.final);
+            for (const path of GOLDEN_PATHS) assert.ok(run.paths[path] > 0, `the script reaches "${path}"`);
+        });
+    }
+});
+
+describe("screens (Phase 6a: FLOW-P, BUG-R4, BUG-UI1)", () => {
+    const fresh = (screen = "playing") => {
+        const state = { screen, running: true, atGarage: false };
+        const bus = createEventBus();
+        const changes = [];
+        bus.on("screen", ({ from, to }) => changes.push(`${from}>${to}`));
+        return { state, changes, screens: createScreens({ state, bus }) };
+    };
+
+    it("only a run pauses; the simulation runs on the playing screen alone", () => {
+        const { state, changes, screens } = fresh();
+        assert.equal(isSimulating(state), true);
+        assert.equal(screens.togglePause(), true);
+        assert.deepEqual([state.screen, isSimulating(state), inRun(state.screen)], ["paused", false, true]);
+        assert.equal(screens.pause(), false, "already paused");
+        screens.resume();
+        assert.deepEqual(changes, ["playing>paused", "paused>playing"]);
+        for (const screen of ["menu", "garage", "results"]) {
+            const other = fresh(screen);
+            assert.equal(other.screens.togglePause(), false, `no pause on ${screen}`);
+            assert.equal(other.screens.resume(), false);
+            assert.equal(other.state.screen, screen);
+            assert.equal(isSimulating(other.state), false);
+        }
+        assert.deepEqual([...SCREENS], ["menu", "playing", "paused", "garage", "results"]);
+        assert.throws(() => screens.set("gameover"), /unknown screen/);
+    });
+
+    it("the garage returns to the run it was opened from, else to the menu", () => {
+        for (const [from, back] of [["playing", "playing"], ["paused", "playing"], ["menu", "menu"], ["results", "menu"]]) {
+            const { state, screens } = fresh(from);
+            screens.openGarage();
+            screens.openGarage();
+            screens.closeGarage();
+            assert.equal(state.screen, back, `from ${from}`);
+        }
+    });
+
+    it("garage keys: menu and garage always, a run only in the garage ring, results never", () => {
+        const allowed = (screen, atGarage) => garageKeysAllowed({ screen, atGarage });
+        assert.deepEqual([allowed("menu", false), allowed("garage", false)], [true, true]);
+        assert.deepEqual([allowed("playing", false), allowed("playing", true), allowed("paused", true)], [false, true, true]);
+        assert.equal(allowed("results", true), false);
+    });
+
+    it("each screen shows its own overlay and makes the others inert", () => {
+        const ui = { mainMenu: createStubElement(), pauseOverlay: createStubElement(), garagePanel: createStubElement(), gameOver: createStubElement() };
+        for (const screen of SCREENS) {
+            syncScreenDom(ui, screen);
+            for (const [owner, key] of SCREEN_ROOTS) {
+                assert.equal(ui[key].classList.contains("show"), owner === screen, `${key} on ${screen}`);
+                assert.equal(ui[key].inert, owner !== screen, `${key} inert on ${screen}`);
+            }
+        }
+    });
+
+    it("UX-R5: the hidden drawer is inert and Space in the run has no focused garage button to click", async () => {
+        const { document } = dom;
+        try {
+            await withGame((game) => {
+                const { ui, runtime, state } = game;
+                let clicks = 0;
+                const button = createStubElement("button");
+                button.click = () => { clicks += 1; };
+                button.blur = () => { document.activeElement = null; };
+                ui.garagePanel.contains = (element) => element === button;
+                game.step(1, idle());
+                assert.equal(ui.garagePanel.inert, true, "closed drawer: not focusable");
+
+                const garage = poi("garage");
+                runtime.placePlayer(garage.x, garage.z, 0);
+                game.step(1, idle());
+                game.step(1, idle().press("g"));
+                assert.deepEqual([state.screen, ui.garagePanel.inert], ["garage", false]);
+                document.activeElement = button;
+                game.step(1, idle().press("g"));
+                assert.deepEqual([state.screen, ui.garagePanel.inert], ["playing", true]);
+                // A browser turns Space into a click on the focused button: there is none left.
+                document.activeElement?.click();
+                assert.deepEqual([document.activeElement, clicks], [null, 0]);
+
+                // Leaving a hidden overlay drops the focus too, also without entering the run.
+                runtime.openMenu();
+                runtime.openGarage();
+                document.activeElement = button;
+                runtime.closeGarage();
+                assert.deepEqual([state.screen, document.activeElement], ["menu", null]);
+            });
+        } finally {
+            document.activeElement = null;
+        }
+    });
+});
+
+describe("toasts (Phase 6a: UX-STATUS-1)", () => {
+    it("a flavor message never replaces a critical one", () => {
+        const notifier = createNotifier();
+        notifier.notify("Mission gescheitert", { priority: "critical", duration: 8 });
+        notifier.notify("Kisten zerplatzt", { priority: "flavor", duration: 1.4 });
+        notifier.notify("Wetterwechsel", { duration: 1.8 });
+        assert.equal(notifier.top().text, "Mission gescheitert");
+        notifier.tick(9);
+        assert.equal(notifier.top(), null, "waiting messages age while hidden");
+    });
+
+    it("flavor with the same key does not replace a critical toast, info does", () => {
+        const notifier = createNotifier();
+        notifier.notify("Rennen gestartet", { priority: "critical", duration: 3, key: "race" });
+        assert.equal(notifier.notify("Staub", { priority: "flavor", key: "race" }), false);
+        assert.equal(notifier.top().text, "Rennen gestartet");
+        notifier.notify("Checkpoint 2", { priority: "info", key: "race" });
+        assert.deepEqual(notifier.list.map((toast) => toast.text), ["Checkpoint 2"]);
+    });
+
+    it("the same key updates the toast instead of stacking", () => {
+        const notifier = createNotifier();
+        notifier.notify("Near-Miss Streak x3", { priority: "flavor", duration: 1.4, key: "near-miss" });
+        notifier.tick(1);
+        notifier.notify("Near-Miss Streak x4", { priority: "flavor", duration: 1.4, key: "near-miss" });
+        assert.equal(notifier.list.length, 1);
+        assert.deepEqual([notifier.top().text, notifier.top().timer], ["Near-Miss Streak x4", 1.4]);
+    });
+
+    it("at most three wait: the weakest gives way, a weaker newcomer is dropped", () => {
+        const notifier = createNotifier();
+        for (const text of ["a", "b", "c"]) notifier.notify(text, { priority: "info" });
+        assert.equal(notifier.notify("flavor", { priority: "flavor" }), false);
+        notifier.notify("d", { priority: "critical" });
+        assert.deepEqual(notifier.list.map((toast) => toast.text), ["b", "c", "d"]);
+        assert.equal(notifier.list.length, MAX_TOASTS);
+    });
+
+    it("the status line shows the top toast and hides when nothing waits", () =>
+        withGame((game) => {
+            game.step(1, idle());
+            game.runtime.notifier.clear();
+            game.runtime.notify("LETZTER AUSWEG", { priority: "critical", duration: 0.5 });
+            game.runtime.notify("Schild umgerissen.", { priority: "flavor", duration: 1.4 });
+            game.step(4, idle());
+            assert.equal(game.ui.status.textContent, "LETZTER AUSWEG");
+            assert.equal(game.ui.status.style.opacity, "1");
+            game.runtime.notifier.clear();
+            game.step(4, idle());
+            assert.equal(game.state.statusTimer, 0);
+            assert.equal(game.ui.status.style.opacity, "0");
+        }));
+});
+
+describe("event bus and modes (Phase 6a)", () => {
+    it("subscribers get the payload until they unsubscribe", () => {
+        const bus = createEventBus();
+        const seen = [];
+        const off = bus.on("x", (value) => seen.push(value));
+        bus.emit("x", 1);
+        bus.emit("y", 2);
+        off();
+        bus.emit("x", 3);
+        assert.deepEqual(seen, [1]);
+    });
+
+    it("one mode at a time: it ends on its own or is aborted", () => {
+        const calls = [];
+        let running = false;
+        const host = createModeHost();
+        host.register("demo", {
+            enter: (value) => { running = true; calls.push(`enter ${value}`); },
+            update: () => calls.push("update"),
+            exit: () => calls.push("exit"),
+            isActive: () => running,
+            hud: () => "demo",
+        });
+        host.update(1);
+        host.start("demo", 1);
+        assert.deepEqual([host.activeId, host.hud()], ["demo", "demo"]);
+        host.update(1);
+        running = false;
+        host.update(1);
+        assert.deepEqual([host.activeId, host.hud()], [null, null], "finished modes drop out");
+        host.start("demo", 2);
+        host.stop();
+        host.stop();
+        assert.deepEqual(calls, ["enter 1", "update", "update", "enter 2", "exit"]);
+    });
+
+    it("the race runs as a mode and a run reset aborts it", () =>
+        withGame((game) => {
+            const { runtime, state } = game;
+            runtime.modes.start("race", { x: state.player.x, z: state.player.z });
+            game.step(1, idle());
+            assert.equal(runtime.modes.activeId, "race");
+            assert.ok(runtime.modes.hud().total > 0);
+            runtime.reset();
+            assert.deepEqual([runtime.modes.activeId, state.race], [null, null]);
+        }));
+});
+
+describe("architecture (Phase 6a: HEALTH-1)", () => {
+    const read = (path) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
+    const gameFiles = readdirSync(new URL("../src/game/", import.meta.url)).map((file) => `game/${file}`);
+
+    it("systems.js is wiring only (under 300 lines)", () => {
+        const lines = read("systems.js").split("\n").length;
+        assert.ok(lines < 300, `${lines} lines`);
+    });
+
+    it("no simulation module calls Math.random itself (core/rng.js random() is the one source)", () => {
+        // audio.js only shapes sound (noise buffers, loop offsets); core/rng.js owns the generator.
+        const allowed = new Set(["audio.js", "core/rng.js"]);
+        const files = readdirSync(new URL("../src/", import.meta.url), { recursive: true })
+            .map((file) => file.replaceAll("\\", "/"))
+            .filter((file) => file.endsWith(".js") && !allowed.has(file));
+        assert.ok(files.includes("game/spawnDirector.js") && files.includes("systems/police.js"), "the scan is recursive");
+        for (const file of files) {
+            const code = read(file).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+            assert.doesNotMatch(code, /Math\.random/, file);
+        }
+    });
+
+    it("resetRunState is pure: a used state starts over like a fresh one, without drawing randomness", async () => {
+        const { resetRunState } = await import("../src/game/runReset.js");
+        const spawn = { x: 0, z: 0, rotation: 0 };
+        const used = createInitialState();
+        Object.assign(used.player, { speed: 30, vx: 5, health: 1, lastChanceUsed: true });
+        used.wanted.level = 4;
+        used.combo.chain = 7;
+        used.stats.pickups = 9;
+        used.weather.mode = "storm";
+        const fresh = createInitialState();
+        const native = Math.random;
+        Math.random = () => assert.fail("resetRunState draws randomness");
+        try {
+            resetRunState(used, spawn);
+            resetRunState(fresh, spawn);
+        } finally {
+            Math.random = native;
+        }
+        assert.deepEqual([used.player, used.wanted, used.combo, used.stats, used.weather], [fresh.player, fresh.wanted, fresh.combo, fresh.stats, fresh.weather]);
+    });
+
+    it("one upgrade price formula, used by the shop and the HUD", () => {
+        for (const path of ["systems.js", "ui.js", ...gameFiles]) assert.doesNotMatch(read(path), /level \* level \* 0\.18|baseCost \*/, path);
+        for (const path of ["ui.js", "game/garage.js"]) assert.match(read(path), /upgradeCost\(id, level\)/, path);
+    });
+
+    it("game modules import neither systems.js nor each other's factories", () => {
+        for (const path of gameFiles) {
+            const source = read(path);
+            assert.doesNotMatch(source, /from "\.\.\/systems\.js"/, path);
+            // Shared helpers and constants only; a module reaches another one through ctx.systems.
+            assert.doesNotMatch(source, /import \{[^}]*\bcreate[A-Z]\w*[^}]*\} from "\.\//, path);
+        }
+    });
+
+    it("every ctx.systems member a module calls exists on the built runtime", () => {
+        const wiring = read("systems.js");
+        for (const path of ["systems.js", ...gameFiles]) {
+            for (const [, owner] of read(path).matchAll(/systems\.(\w+)\.\w+/g)) assert.ok(wiring.includes(`systems.${owner} = `), `${path}: systems.${owner} is never created`);
+        }
+        for (const path of gameFiles) {
+            const name = path.slice(5, -3);
+            // The factory is the file's exported create function; its body ends at the first closing brace in column 0.
+            const factory = read(path).split(/^export function create/m).at(-1).split(/^\}/m)[0];
+            const returned = factory?.match(/^ {4}return \{ (.*) \};\r?$/m)?.[1];
+            if (!returned) continue;
+            const members = returned.split(",").map((item) => item.split(":")[0].trim());
+            for (const other of ["systems.js", ...gameFiles]) {
+                for (const [, member] of read(other).matchAll(new RegExp(`systems\\.${name}\\.(\\w+)`, "g"))) assert.ok(members.includes(member), `${other}: ${name}.${member} is missing`);
+            }
+        }
     });
 });

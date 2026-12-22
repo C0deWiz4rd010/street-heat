@@ -2,6 +2,8 @@ import * as THREE from "three";
 import { WEATHER_MODES } from "../config.js";
 import { distanceSq } from "../util/math.js";
 import { dawnFactor } from "./night.js";
+import { isSimulating } from "../core/screens.js";
+import { random } from "../core/rng.js";
 
 // Top of the Foundry smokestack mesh (world/structures.js createSmokestack: a 26 m chimney on the ground).
 const SMOKESTACK_TOP = 26;
@@ -82,14 +84,14 @@ export function createWeatherSystem({ state, scene, renderer, lights, post, audi
         state.weather.wetness = wet < wetTarget ? Math.min(wetTarget, wet + dt * 0.12) : Math.max(wetTarget, wet - dt * 0.05);
 
         // Lightning and thunder only during live play: never over the pause menu, garage or game over (AUD-14).
-        const live = state.running && !state.paused && state.screen === "playing";
+        const live = isSimulating(state);
         if (mode === "storm" && live) {
             lightningTimer -= dt;
             if (lightningTimer <= 0) {
                 post.flashLightning(1);
-                audio?.thunder(0.3 + Math.random() * 0.9);
-                secondFlash = 0.16 + Math.random() * 0.12;
-                lightningTimer = 3 + Math.random() * 7;
+                audio?.thunder(0.3 + random() * 0.9);
+                secondFlash = 0.16 + random() * 0.12;
+                lightningTimer = 3 + random() * 7;
             }
         }
         if (secondFlash > 0) {

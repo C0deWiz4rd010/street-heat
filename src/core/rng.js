@@ -29,6 +29,14 @@ export function restoreRandom() {
     activeSeed = null;
 }
 
+/**
+ * The simulation's random draws; game code calls this instead of Math.random. It reads Math.random at call time,
+ * so the seed (and a private stream around a build) applies and the draw order stays that of one shared stream.
+ */
+export function random() {
+    return Math.random();
+}
+
 /** The seed currently driving Math.random, or null when the native generator is active. */
 export function currentSeed() {
     return activeSeed;

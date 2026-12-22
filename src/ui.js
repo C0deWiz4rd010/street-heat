@@ -2,11 +2,12 @@ import { LOOK_GROUPS, isUnlocked } from "./data/looks.js";
 import { carRequirement, reputationTier } from "./progression.js";
 import { clamp } from "./util/math.js";
 import { minimapArrowAngle, worldToMinimap } from "./util/minimap.js";
-import { maxHealth, nitroCapacity } from "./economy.js";
+import { maxHealth, nitroCapacity, upgradeCost } from "./economy.js";
 import { REPUTATION_TIERS } from "./config.js";
 import { ACHIEVEMENTS, COMBO_TIERS, CONFIG, CAR_MODELS, CONTRACTS, UPGRADES } from "./config.js";
 import { profiler } from "./core/profiler.js";
 import { setAttr, setClass, setClassName, setHTML, setHidden, setNumber, setOpacity, setScaleX, setText } from "./ui/dom.js";
+import { inRun, syncScreenDom } from "./core/screens.js";
 
 // Colours come from the CSS tokens (:root) so the HUD canvas and the stylesheet stay in sync.
 const palette = {};
@@ -482,7 +483,7 @@ export function renderHud(ui, state, view, dt) {
         if (state.screen === "garage") renderGarageHud(ui, state, hud);
         // The minimap is measured on its own; the caller measures the rest of the HUD as "hud".
         // It only moves while driving; other screens draw it once when they open.
-        if (force || (state.screen === "playing" && !state.paused)) {
+        if (force || state.screen === "playing") {
             profiler.end("hud");
             profiler.begin("minimap");
             renderMinimap(ui, state, view);
@@ -492,10 +493,8 @@ export function renderHud(ui, state, view, dt) {
     }
     renderPopup(ui, state);
     renderDebug(ui, state);
-    setClass(ui.tip, "show", Boolean(state.tip) && state.screen === "playing" && !state.paused);
-    setClass(ui.pauseOverlay, "show", state.paused && state.screen === "playing");
-    setClass(ui.mainMenu, "show", state.screen === "menu");
-    setClass(ui.garagePanel, "show", state.screen === "garage");
+    setClass(ui.tip, "show", Boolean(state.tip) && state.screen === "playing");
+    syncScreenDom(ui, state.screen);
 }
 
 function renderHudText(ui, state, hud, selectedCar, pois) {
@@ -545,7 +544,7 @@ function renderHudText(ui, state, hud, selectedCar, pois) {
     renderContractHud(ui, state, hud);
 
     setText(ui.status, state.statusMessage);
-    setOpacity(ui.status, state.statusTimer > 0 ? 1 : 0.78);
+    setOpacity(ui.status, state.statusTimer > 0 ? 1 : 0);
     setText(ui.tip, state.tip ?? "");
     setText(ui.actionPrompt, state.actionPrompt);
     setClass(ui.actionPrompt, "show", Boolean(state.actionPrompt));
@@ -612,10 +611,6 @@ export function showGameOver(ui, state) {
     setClass(ui.gameOver, "show", true);
 }
 
-export function hideGameOver(ui) {
-    setClass(ui.gameOver, "show", false);
-}
-
 // Tacho arc colours, built once per hue (the redraw must not format colour strings).
 const HOT_COLORS = [];
 const WARM_COLORS = [];
@@ -635,7 +630,7 @@ function tachoColor(ratio) {
 /** Redrawn on the 30 Hz tick, and only when speed, nitro or the nitro state changed. Glow without shadowBlur (PERF-R7). */
 function renderTacho(ui, state, carModel, hud) {
     const player = state.player;
-    const speedMag = state.screen === "playing" ? (player.speedMag ?? Math.abs(player.speed)) : 0;
+    const speedMag = inRun(state.screen) ? (player.speedMag ?? Math.abs(player.speed)) : 0;
     const kmh = Math.round(Math.abs(player.speed) * 12);
     const ratioStep = Math.round(Math.min(1, speedMag / (carModel.maxSpeed * 1.15)) * 200);
     const nitroStep = Math.round(clamp(player.nitro / nitroCapacity(state.upgrades), 0, 1) * 100);
@@ -908,7 +903,7 @@ function renderGarageHud(ui, state, hud) {
     setHTML(ui.upgradeList, `<h3>Tuning: ${tunedCar.name}</h3>` + Object.entries(UPGRADES).map(([id, upgrade]) => {
         const level = state.upgrades[id] ?? 0;
         const capped = level >= upgrade.max;
-        const cost = getUpgradeCost(id, level, upgrade);
+        const cost = upgradeCost(id, level);
         return `
             <button class="upgrade-card" data-upgrade-id="${id}" ${capped ? "disabled" : ""}>
                 <span>${upgrade.label} ${level}/${upgrade.max}</span>
@@ -1312,8 +1307,4 @@ function nearestPoi(pois, player, out) {
     out.poi = best;
     out.distance = Math.sqrt(bestD);
     return out;
-}
-
-function getUpgradeCost(id, level, upgrade) {
-    return Math.round(upgrade.baseCost * (1 + level * 0.72 + level * level * 0.18) / 10) * 10;
 }

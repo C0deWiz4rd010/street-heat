@@ -1,0 +1,147 @@
+import { ACHIEVEMENTS, CONTRACTS, HEAT_TIERS, canonicalDistrictId, districtById } from "../config.js";
+import { maxHealth, nitroCapacity } from "../economy.js";
+import { registerCombo, tickCombo } from "../scoring.js";
+import { reputationTier } from "../progression.js";
+import { inRun } from "../core/screens.js";
+import { clamp } from "../util/math.js";
+import { random } from "../core/rng.js";
+
+/** Score, cash, reputation, contracts and achievements of the running game (formulas: src/economy.js). */
+export function createEconomy(ctx) {
+    const { state, audio, systems, notify } = ctx;
+
+    /** New run: an unclaimed contract carries its progress into it (and across reloads), else a new one is drawn. */
+    function rollContract() {
+        const previousContract = CONTRACTS.find((item) => item.id === state.contract.id);
+        const stillValid = previousContract && !state.contract.claimed && isContractAvailable(previousContract);
+        if (stillValid) {
+            state.contract.base = state.contract.progress;
+        } else {
+            const pool = CONTRACTS.filter(isContractAvailable);
+            state.contract.id = pool[Math.floor(random() * pool.length)].id;
+            state.contract.base = 0;
+            state.contract.progress = 0;
+            state.contract.claimed = false;
+        }
+        state.contract.completed = false;
+    }
+
+    function addScore(amount, missionReward = false, category = missionReward ? "missions" : "other") {
+        if (amount <= 0) return 0;
+        registerCombo(state.combo, {
+            missionReward,
+            heatScore: HEAT_TIERS[state.wanted.level].score,
+            provokeBonus: (state.provoke?.active ?? 0) > 0 ? 0.5 : 0,
+        });
+        const gained = amount * state.combo.multiplier;
+        state.score += gained;
+        state.stats.breakdown[category] = (state.stats.breakdown[category] ?? 0) + gained;
+        refreshProgress();
+        return gained;
+    }
+
+    /** Adds district reputation and announces tier-ups (with their unlock) once. */
+    function addReputation(rawDistrictId, amount) {
+        // Missions and data may still name an old district (downtown, park, ...): reputation is kept per new id.
+        const districtId = canonicalDistrictId(rawDistrictId);
+        if (!districtId || amount <= 0) return;
+        const before = reputationTier(state.reputation[districtId] ?? 0).index;
+        state.reputation[districtId] = (state.reputation[districtId] ?? 0) + amount;
+        const after = reputationTier(state.reputation[districtId]);
+        if (after.index > before) {
+            const name = districtById(districtId)?.name ?? districtId;
+            const unlock = after.tier.unlock;
+            if (unlock && !state.unlocks.includes(unlock)) {
+                state.unlocks.push(unlock);
+                state.upgradeVersion = (state.upgradeVersion ?? 0) + 1;
+            }
+            notify(`Ruf in ${name}: ${after.tier.name}! ${unlock ? `Freigeschaltet: ${unlock}.` : ""}`, { priority: "critical", duration: 4, key: "reputation" });
+            systems.feedback.spawnPopup(`RUF: ${after.tier.name.toUpperCase()}`, "bounty");
+            audio?.upgrade?.();
+        }
+        systems.profile.persistProfile();
+    }
+
+    function addCash(amount) {
+        if (!amount) return 0;
+        let multiplier = inRun(state.screen) ? state.district?.cashMultiplier ?? 1 : 1;
+        if (inRun(state.screen) && state.district) {
+            multiplier *= 1 + reputationTier(state.reputation[state.district.id] ?? 0).tier.cashBonus;
+        }
+        // Phase 6.1: provoke cash boost on pickups
+        if ((state.provoke?.active ?? 0) > 0) multiplier *= 1.5;
+        const gained = Math.round(amount * multiplier);
+        state.cash += gained;
+        state.stats.cashEarned += gained;
+        systems.profile.persistProfile();
+        return gained;
+    }
+
+    function spendCash(amount) {
+        if (state.cash < amount) return false;
+        state.cash -= amount;
+        systems.profile.persistProfile();
+        return true;
+    }
+
+    function updateCombo(dt) {
+        // Only an expiring combo drops unbanked drift points. Clearing the bank on every step without a
+        // combo meant a drift could never fill it, so drifting alone never scored (and never showed its popup).
+        if (tickCombo(state.combo, dt) && !state.player.driftActive) state.combo.driftBank = 0;
+    }
+
+    function getMaxHealth() {
+        return maxHealth(state.upgrades);
+    }
+
+    function getNitroMax() {
+        return nitroCapacity(state.upgrades);
+    }
+
+    function getHeatTier() {
+        return HEAT_TIERS[clamp(state.wanted.level, 0, HEAT_TIERS.length - 1)];
+    }
+
+    function isContractAvailable(contract) {
+        return !contract.district || reputationTier(state.reputation[contract.district] ?? 0).index >= 2;
+    }
+
+    function refreshProgress() {
+        const contract = CONTRACTS.find((item) => item.id === state.contract.id) ?? CONTRACTS[0];
+        state.contract.progress = Math.min(contract.target, (state.contract.base ?? 0) + getRunMetric(contract.metric));
+        if (!state.contract.claimed && state.contract.progress >= contract.target) {
+            state.contract.completed = true;
+            state.contract.claimed = true;
+            addCash(contract.reward);
+            notify(`Contract abgeschlossen: ${contract.label}. +$${contract.reward}`, { priority: "critical", duration: 2.6, key: "contract" });
+            audio?.mission();
+        }
+
+        for (const achievement of ACHIEVEMENTS) {
+            if (state.achievements.includes(achievement.id)) continue;
+            if (getLifetimeMetric(achievement.metric) >= achievement.target) {
+                state.achievements.push(achievement.id);
+                state.stats.unlocked.push(achievement.label);
+                addCash(achievement.reward);
+                notify(`Achievement: ${achievement.label}. +$${achievement.reward}`, { priority: "critical", duration: 3, key: `achievement:${achievement.id}` });
+                audio?.achievement();
+            }
+        }
+        systems.profile.persistProfile();
+    }
+
+    function getRunMetric(metric) {
+        return state.stats[metric] ?? 0;
+    }
+
+    function getLifetimeMetric(metric) {
+        if (metric === "lifetimeMissions") return state.lifetime.missions;
+        if (metric === "lifetimePickups") return state.lifetime.pickups;
+        if (metric === "lifetimeProps") return state.lifetime.props;
+        if (metric === "bestScore") return Math.max(state.bestScore, Math.round(state.score));
+        if (metric === "unlockedCars") return state.unlockedCars.length;
+        return 0;
+    }
+
+    return { addScore, addReputation, addCash, spendCash, updateCombo, getHeatTier, rollContract, refreshProgress, getMaxHealth, getNitroMax };
+}

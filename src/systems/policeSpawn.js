@@ -1,5 +1,6 @@
 import { CONFIG } from "../config.js";
 import { insideBuilding, obstacleAt } from "../world/spatial.js";
+import { random } from "../core/rng.js";
 
 // Road edges at least this long (m) also offer their middle as a spawn spot: the crossings alone lie 75 m apart.
 const MIN_MID_EDGE = 20;
@@ -68,7 +69,7 @@ export function createPoliceSpawner({ world, roadGraph, view, isBlocked }) {
     /** A random valid entry of candidates[from, from + count), or null; rejected entries are swapped out. */
     function pickFrom(from, count, radius) {
         while (count > 0) {
-            const at = from + Math.floor(Math.random() * count);
+            const at = from + Math.floor(random() * count);
             const spot = spots[candidates[at]];
             if (isValid(spot, radius)) return spot;
             count -= 1;

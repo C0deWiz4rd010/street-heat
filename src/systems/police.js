@@ -11,6 +11,7 @@ import { policeModelFor } from "../data/vehicles.js";
 import { addCollisionSpin, addPitSpin, vehicleRadius } from "../physics/vehicle.js";
 import { coverAt, pushOutBuildings } from "../world/spatial.js";
 import { createBodyContact, nudgePlayer, resolveBodies } from "../world/collision.js";
+import { random } from "../core/rng.js";
 
 /**
  * Closing speed of a cop on the player (m/s, positive = getting closer): the radial relative velocity, so it is
@@ -54,7 +55,7 @@ export function createPoliceSystem({
     crashFx,
     spawnParticle,
     addCash,
-    setStatus,
+    notify,
     isInEscapeCover,
     updateWanted,
     sharedMaterials,
@@ -190,7 +191,7 @@ export function createPoliceSystem({
             agent.losTimer -= dt;
             if (agent.losTimer <= 0) {
                 agent.los = dist < CONFIG.police.searchDistance * 1.45 && seesTarget(world, agent.x, agent.z, player.x, player.z, playerCover);
-                agent.losTimer = 0.2 + Math.random() * 0.1;
+                agent.losTimer = 0.2 + random() * 0.1;
             }
             const unit = POLICE_UNITS[agent.unitType] ?? POLICE_UNITS.patrol;
             // Cops only pursue what they can see; hiding behind buildings works.
@@ -214,7 +215,7 @@ export function createPoliceSystem({
                 if (!agent.revealed) {
                     agent.revealed = true;
                     agent.mesh.userData.parts?.reveal?.();
-                    setStatus("Zivilstreife enttarnt!", 1.6);
+                    notify("Zivilstreife enttarnt!", { duration: 1.6, key: "unmasked" });
                 }
                 agent.lastX = player.x;
                 agent.lastZ = player.z;
@@ -227,7 +228,7 @@ export function createPoliceSystem({
             // The mesh follows in syncVisuals (interpolated between steps).
             driver.drive(agent, dt, dirX, dirZ, dist, clock);
 
-            // A van ahead of the player sets a barrier on his line (30 m ahead, systems.js).
+            // A van ahead of the player sets a barrier on his line (30 m ahead, game/roadblocks.js).
             if (agent.unitType === "van" && agent.role === "block-ahead" && agent.state === "chase" && dist < 34
                 && (agent.x - player.x) * dirX + (agent.z - player.z) * dirZ > 0
                 && state.roadblockCooldown <= 0 && agent.deployCooldown <= 0) {
@@ -265,7 +266,7 @@ export function createPoliceSystem({
             state.wanted.decay = decayStep.decay;
             // Mini-pursuit wave during decay at heat >= 3
             state.miniPursuitTimer = (state.miniPursuitTimer ?? 0) + dt;
-            if (!state.spawnsFrozen && state.wanted.level >= 3 && state.miniPursuitTimer > 5 && Math.random() < 0.1) {
+            if (!state.spawnsFrozen && state.wanted.level >= 3 && state.miniPursuitTimer > 5 && random() < 0.1) {
                 state.miniPursuitTimer = 0;
                 startPressureWave();
             }
@@ -388,10 +389,10 @@ export function createPoliceSystem({
             addCash(bounty);
             addScore(80 + state.wanted.level * 25);
             spawnPopup(`BOUNTY +$${bounty}`, "bounty");
-            setStatus(`Motorrad-Einheit ausgeschaltet. Kopfgeld +$${bounty}.`, 1.6);
+            notify(`Motorrad-Einheit ausgeschaltet. Kopfgeld +$${bounty}.`, { duration: 1.6, key: "bounty" });
         } else if (agent.unitType === "motorcycle" && playerSpeedMag > 14) {
             retiredAgents.push(agent);
-            setStatus("Motorrad-Einheit ausgeschaltet.", 1.2);
+            notify("Motorrad-Einheit ausgeschaltet.", { duration: 1.2, key: "bounty" });
         }
         return true;
     }
@@ -552,12 +553,12 @@ export function createPoliceSystem({
         const heat = state.wanted.level;
         // Heat 0 patrols are always marked cars.
         if (heat <= 0) return "patrol";
-        const roll = Math.random();
+        const roll = random();
         if (heat >= 4 && roll < 0.24) return "van";
         if (heat >= 3 && roll < 0.52) return "suv";
         if (heat >= 2 && roll < 0.78) return "motorcycle";
         // Early on, some patrols are unmarked: dark cars with hidden lights that reveal themselves in a chase.
-        return heat <= 3 && Math.random() < 0.3 ? "unmarked" : "patrol";
+        return heat <= 3 && random() < 0.3 ? "unmarked" : "patrol";
     }
 
     function createPoliceUnitModel(unitType) {

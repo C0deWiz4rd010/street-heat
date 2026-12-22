@@ -4,7 +4,7 @@ import { FINISHES, lookKey } from "./data/looks.js";
 import { archetypeFor, archetypeId, sideContour, wheelLayout } from "./data/vehicles.js";
 import { LIGHT_STYLES, PARTS, RIM_STYLES, TIRE_STYLES, box, partContext } from "./vehicleParts.js";
 import { markReflective, setFadeOpacity } from "./render/materials.js";
-import { mulberry32, withRandomSource } from "./core/rng.js";
+import { mulberry32, withRandomSource, random } from "./core/rng.js";
 
 // Car builder. Two kinds of cars share the cached geometry:
 // - the player car (options.player or options.headlightSpot): per-car paint (looks, liveries), details and
@@ -994,7 +994,7 @@ export function createCar(model, sharedMaterials, options = {}) {
         tune: null,
         tuneState: null,
         // Police: one of two shared phase groups (one random draw, as the old per-car offset).
-        siren: options.police ? { phase: Math.random() < 0.5 ? 0 : 1 } : null,
+        siren: options.police ? { phase: random() < 0.5 ? 0 : 1 } : null,
         revealed: !options.hidden,
     };
     if (options.police) parts.reveal = () => revealParts(parts);

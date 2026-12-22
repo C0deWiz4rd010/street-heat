@@ -11,6 +11,7 @@ import { createBodyContact, nudgePlayer, resolveBodies } from "../world/collisio
 import { savePose } from "../core/loop.js";
 import { createZoneVisit, stepZoneVisit, zoneCloseness } from "../scoring.js";
 import { ROAD_CLASSES } from "../world/cityGen.js";
+import { random } from "../core/rng.js";
 
 // A junction is asked for this far before the end of the lane.
 const JUNCTION_REACH = 9;
@@ -154,7 +155,7 @@ export function createTrafficSystem({
         if (car.s < car.turnLength) return;
         car.s -= car.turnLength;
         car.edge = car.next;
-        car.next = chooseNextEdge(graph, car.edge, Math.random);
+        car.next = chooseNextEdge(graph, car.edge, random);
         car.piece = 0;
         car.holdNode = -1;
     }
@@ -162,7 +163,7 @@ export function createTrafficSystem({
     /** Puts the car on lane `edgeId` at `s` (spawn, recycle, tests), standing on the lane with prev = cur. */
     function placeOnEdge(car, edgeId, s) {
         car.edge = edgeId;
-        car.next = chooseNextEdge(graph, edgeId, Math.random);
+        car.next = chooseNextEdge(graph, edgeId, random);
         car.piece = 0;
         car.s = Math.min(s, edges[edgeId].drive);
         car.holdNode = -1;
@@ -632,12 +633,12 @@ export function createTrafficSystem({
             count += 1;
         }
         for (let tries = 0; tries < 24 && count > 0; tries += 1) {
-            const pick = Math.floor(Math.random() * count);
+            const pick = Math.floor(random() * count);
             const i = candidates[pick];
             const x = samples.x[i];
             const z = samples.z[i];
             const district = districtById(districtIdAt(x, z)) ?? DISTRICTS[0];
-            if (tries < 12 && Math.random() * MAX_TRAFFIC_WEIGHT > (district.traffic ?? 1)) continue;
+            if (tries < 12 && random() * MAX_TRAFFIC_WEIGHT > (district.traffic ?? 1)) continue;
             if ((hidden && isOnScreen(x, z, radius)) || !isFree(x, z, radius, self)) {
                 count -= 1;
                 candidates[pick] = candidates[count];
@@ -671,14 +672,14 @@ export function createTrafficSystem({
     function spawn() {
         // The spot is searched with room for the longest vehicle; the model then follows the spot's district.
         let spot = pickSpot(SPAWN_RING, SPAWN_CLEARANCE, null, { ahead: false, hidden: false });
-        if (spot < 0) spot = Math.floor(Math.random() * samples.count);
+        if (spot < 0) spot = Math.floor(random() * samples.count);
         const district = districtById(districtIdAt(samples.x[spot], samples.z[spot])) ?? DISTRICTS[0];
         const model = pickCivilian(district.id);
         const radius = vehicleRadius(model);
         // Spawned as the 2-draw LOD; the runtime switches near cars to full detail before the next render.
         const mesh = createCar(model, sharedMaterials, { lod: "low" });
         scene.add(mesh);
-        const naturalSpeed = (BASE_SPEEDS[district.id] ?? 5.1) + Math.random() * 3.2;
+        const naturalSpeed = (BASE_SPEEDS[district.id] ?? 5.1) + random() * 3.2;
         const car = {
             mesh, x: 0, z: 0, rotation: 0, radius, model, districtId: district.id, speed: naturalSpeed, naturalSpeed,
             vx: 0, vz: 0, pushVx: 0, pushVz: 0, edge: 0, next: 0, piece: 0, s: 0, tx: 0, tz: 0, hx: 0, hz: 1,
@@ -706,7 +707,7 @@ export function createTrafficSystem({
         const limit = CONFIG.map.size * 0.46;
         const lo = Math.max(-limit, axis === "x" ? bounds.minX : bounds.minZ);
         const hi = Math.min(limit, axis === "x" ? bounds.maxX : bounds.maxZ);
-        return lo + Math.random() * (hi - lo);
+        return lo + random() * (hi - lo);
     }
 
     return {

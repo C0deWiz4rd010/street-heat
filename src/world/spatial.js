@@ -2,6 +2,7 @@ import { CONFIG, POIS } from "../config.js";
 import { clamp } from "../util/math.js";
 import { CITY_SEED, getCity, lineWidth, nearestRoadPoint } from "./cityGen.js";
 import { buildingsNear, circleTouchesObb, obbsNear, obstaclesNear, pushOutObbs } from "./collision.js";
+import { random } from "../core/rng.js";
 
 /**
  * Spatial queries of the built world (overlaps, push-outs, road snapping, cover zones). No three.js: the
@@ -92,7 +93,7 @@ export function nearestStreet(value) {
 /** The nearest road line coordinate to `value`, jittered across the lane (spawns on the line grid). */
 export function snapStreet(value) {
     const best = nearestStreet(value);
-    return best + (Math.random() - 0.5) * lineWidth(best) * 0.55;
+    return best + (random() - 0.5) * lineWidth(best) * 0.55;
 }
 
 const roadPoint = { x: 0, z: 0, road: null };
@@ -129,7 +130,7 @@ export function seesIntoCover(cover, wx, wz) {
 export function snapToRoad(x, z, jitter = 0.55) {
     nearestRoadPoint(getCity(CITY_SEED, POIS), x, z, roadPoint);
     const road = roadPoint.road;
-    const across = (Math.random() - 0.5) * road.width * jitter;
+    const across = (random() - 0.5) * road.width * jitter;
     const length = Math.hypot(road.bx - road.ax, road.bz - road.az) || 1;
     // Across = the road direction turned by 90 degrees.
     roadPoint.x += (-(road.bz - road.az) / length) * across;

@@ -5,8 +5,9 @@ import { createInput } from "./input.js";
 import { countDrawables, createRenderPipeline, installReflectionEnvironment } from "./render.js";
 import { createFrameCap, isTouchDevice, resolveQualityChoice } from "./render/quality.js";
 import { createInitialState, currentLook } from "./state.js";
+import { inRun } from "./core/screens.js";
 import { createGameRuntime } from "./systems.js";
-import { closeModal, closeTopModal, hideGameOver, mountHud, openModal, topModalPanel } from "./ui.js";
+import { closeModal, closeTopModal, mountHud, openModal, topModalPanel } from "./ui.js";
 import { ACTION_LABELS, DEFAULT_BINDINGS, keyLabel, rebind } from "./bindings.js";
 import { confirmFocus, moveFocus } from "./menuNav.js";
 import { createOnboarding } from "./onboarding.js";
@@ -110,16 +111,16 @@ function menuScope() {
     const modal = topModalPanel();
     if (modal) return modal;
     if (state.screen === "garage") return ui.garagePanel;
-    if (state.screen === "gameover") return ui.gameOver;
+    if (state.screen === "results") return ui.gameOver;
     if (state.screen === "menu") return ui.mainMenu;
-    if (state.paused && state.screen === "playing") return ui.pauseOverlay;
+    if (state.screen === "paused") return ui.pauseOverlay;
     return null;
 }
 
 const input = createInput({
     bindings: settings.values.bindings,
     onRestart: () => {
-        if (state.screen === "playing" || state.screen === "gameover") runtime.reset();
+        if (inRun(state.screen) || state.screen === "results") runtime.reset();
     },
     onSwitchCar: (index) => runtime.switchCar(index),
     onUserGesture: () => audio.unlock(),
@@ -135,11 +136,10 @@ const input = createInput({
     onMenuBack: () => {
         if (topModalPanel()) closeTopModal();
         else if (state.screen === "garage") runtime.closeGarage();
-        else if (state.paused && state.screen === "playing") state.paused = false;
+        else runtime.resume();
     },
     onPadConnection: (connected) => {
-        state.statusMessage = connected ? "Controller verbunden." : "Controller getrennt.";
-        state.statusTimer = 2.5;
+        runtime.notify(connected ? "Controller verbunden." : "Controller getrennt.", { duration: 2.5, key: "pad" });
     },
 });
 state.rumble = (force) => input.rumble(force);
@@ -186,22 +186,14 @@ ui.muteBtn.addEventListener("click", () => {
 });
 
 // Pause menu
-ui.pauseResumeBtn.addEventListener("click", () => {
-    state.paused = false;
-});
+ui.pauseResumeBtn.addEventListener("click", () => runtime.resume());
 ui.pauseSettingsBtn.addEventListener("click", () => openSettings());
 ui.pauseRestartBtn.addEventListener("click", () => runtime.reset());
 ui.pauseMenuBtn.addEventListener("click", () => runtime.openMenu());
 
 // Game over
-ui.gameOverGarageBtn.addEventListener("click", () => {
-    hideGameOver(ui);
-    runtime.openGarage();
-});
-ui.gameOverMenuBtn.addEventListener("click", () => {
-    hideGameOver(ui);
-    runtime.openMenu();
-});
+ui.gameOverGarageBtn.addEventListener("click", () => runtime.openGarage());
+ui.gameOverMenuBtn.addEventListener("click", () => runtime.openMenu());
 
 // Settings, controls, wipe confirmation
 const controlsById = (id) => document.getElementById(id);
@@ -240,8 +232,7 @@ controlsById("settingsCloseBtn").addEventListener("click", () => closeModal(ui.s
 controlsById("setOnboarding").addEventListener("click", () => {
     settings.set("onboardingDone", false);
     onboarding.restart();
-    state.statusMessage = "Tutorial zurückgesetzt. Es startet im nächsten Run.";
-    state.statusTimer = 2.5;
+    runtime.notify("Tutorial zurückgesetzt. Es startet im nächsten Run.", { duration: 2.5, key: "settings" });
 });
 ui.menuSettingsBtn.addEventListener("click", () => openSettings());
 ui.menuControlsBtn.addEventListener("click", () => openModal(ui.controlsPanel));
@@ -265,7 +256,7 @@ document.addEventListener("click", (event) => {
 
 // Buttons keep focus after a click; drop it while driving so Space (drift) cannot re-trigger them.
 document.addEventListener("click", (event) => {
-    if (state.screen === "playing" && !state.paused) event.target.closest?.("button")?.blur();
+    if (state.screen === "playing") event.target.closest?.("button")?.blur();
 });
 ui.startBtn.addEventListener("click", () => {
     audio.unlock();
@@ -347,8 +338,7 @@ window.addEventListener("resize", () => {
 renderer.domElement.addEventListener("webglcontextlost", (event) => {
     event.preventDefault();
     state.running = false;
-    state.statusMessage = "Grafik-Kontext verloren. Bitte Seite neu laden.";
-    state.statusTimer = 99;
+    runtime.notify("Grafik-Kontext verloren. Bitte Seite neu laden.", { priority: "critical", duration: 99, key: "context" });
 });
 
 const perf = { snapshot: () => runtime.perfSnapshot(), profiler };

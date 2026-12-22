@@ -159,7 +159,7 @@ export function createScannerZones(scene, scannerZones, definitions) {
         core.position.set(zone.x, OVERLAYS.scannerCore.top - 0.02, zone.z);
         scene.add(core);
 
-        // coreLevel 0..1: the core only glows while the player is near (systems.js fades it, GPU-R8).
+        // coreLevel 0..1: the core only glows while the player is near (game/scanner.js fades it, GPU-R8).
         scannerZones.push({ ...zone, ring, core, pulse: build.random() * Math.PI * 2, coreLevel: 0 });
     }
 }

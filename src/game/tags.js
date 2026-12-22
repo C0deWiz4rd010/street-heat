@@ -4,7 +4,7 @@ import { skipRandom, withPrivateRandom } from "../core/rng.js";
 
 // Until Phase 4a every tag was its own mesh (40 meshes, 4 materials, 1 geometry: 45 three.js uuids of 4
 // Math.random draws each). The batches are built on a private stream and the game stream skips those draws,
-// so a seeded run keeps its scenario (like PICKUP_LEGACY_DRAWS in systems.js).
+// so a seeded run keeps its scenario (like PICKUP_LEGACY_DRAWS in game/pickups.js).
 const TAG_LEGACY_DRAWS = 180;
 const TAG_MESH_SEED = 0x7a65;
 const TAG_SIZE = Object.freeze({ width: 2.4, depth: 1.5 });
@@ -21,7 +21,7 @@ const UP = new THREE.Vector3(0, 1, 0);
  * Drawn as one InstancedMesh per district (GPU-R1: 4 draws instead of 40 meshes); a tag record keeps a handle
  * {mesh, index}. A collected tag scales its instance to 0, the roof bob writes the instance's y.
  */
-export function createTagSystem({ state, scene, world, addCash, addReputation, addScore, refreshProgress, setStatus, spawnParticle, spawnPopup }) {
+export function createTagSystem({ state, scene, world, addCash, addReputation, addScore, refreshProgress, notify, spawnParticle, spawnPopup }) {
     // ---- Graffiti tags: 10 per district, picked up by driving close. -------------------------------
     // The spots and their generator-stable ids (`${district}-${n}`) come from the city anchors (world/anchors.js).
     const tagDefs = world.anchors.tagSpots;
@@ -81,12 +81,12 @@ export function createTagSystem({ state, scene, world, addCash, addReputation, a
             const cash = addCash(40);
             addReputation(tag.districtId, REPUTATION_GAINS.tag);
             spawnParticle(tag.x, tag.z, district?.color ?? "#ffffff", 14);
-            setStatus(`Graffiti-Tag ${owned}/${TAGS_PER_DISTRICT} in ${district?.name}. +$${cash}`, 1.8);
+            notify(`Graffiti-Tag ${owned}/${TAGS_PER_DISTRICT} in ${district?.name}. +$${cash}`, { priority: "flavor", duration: 1.8, key: "tag" });
             if (owned === TAGS_PER_DISTRICT) {
                 addCash(500);
                 addReputation(tag.districtId, REPUTATION_GAINS.tagSet);
                 spawnPopup(`${district?.name.toUpperCase()} KOMPLETT`, "bounty");
-                setStatus(`Alle Tags in ${district?.name} gesprüht! Bonus +$500.`, 3.5);
+                notify(`Alle Tags in ${district?.name} gesprüht! Bonus +$500.`, { duration: 3.5, key: "tag" });
             }
             refreshProgress();
         }

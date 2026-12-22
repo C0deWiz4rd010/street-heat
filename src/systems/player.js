@@ -6,6 +6,8 @@ import { clamp, lerp, wrapAngle } from "../util/math.js";
 import { createContact, propContact, pushOutCar, setCarCircles } from "../world/collision.js";
 import { replaceCarModel } from "../vehicles.js";
 import { showGameOver } from "../ui.js";
+import { inRun, isSimulating } from "../core/screens.js";
+import { random } from "../core/rng.js";
 
 const NO_STICK = { x: 0, y: 0 };
 // Drift points per banked score payout.
@@ -80,7 +82,8 @@ export function createPlayerSystem({
     getDistrictAt,
     playerCar,
     getMaxHealth,
-    setStatus,
+    notify,
+    setScreen,
     audio,
     persistProfile,
     flushProfile,
@@ -197,7 +200,7 @@ export function createPlayerSystem({
         if (banked >= DRIFT_POPUP_MIN) spawnPopup(`DRIFT! +${Math.round(banked)}`, "drift");
 
         // Drift smoke from rear wheels
-        if (player.drift > 0.55 && Math.random() < dt * 8) {
+        if (player.drift > 0.55 && random() < dt * 8) {
             const rearX = player.x - newFwdX * 1.7;
             const rearZ = player.z - newFwdZ * 1.7;
             spawnDriftSmoke(rearX + newLatX * 0.85, rearZ + newLatZ * 0.85);
@@ -337,7 +340,7 @@ export function createPlayerSystem({
     function damageEffects(dt) {
         const player = state.player;
         const level = damageLevel(player.health, getMaxHealth());
-        if (!level || !state.running || state.screen !== "playing") return;
+        if (!level || !state.running || !inRun(state.screen)) return;
         player.damageTimer = (player.damageTimer ?? 0) - dt;
         if (player.damageTimer > 0) return;
         const model = CAR_MODELS[state.playerModelIndex];
@@ -386,13 +389,13 @@ export function createPlayerSystem({
                 state.combo.multiplier = 1;
                 state.combo.timer = 0;
                 state.cameraShake = 1.2;
-                setStatus("LETZTER AUSWEG — Karosserie kritisch! Garage ansteuern!", 3.5);
+                notify("LETZTER AUSWEG — Karosserie kritisch! Garage ansteuern!", { priority: "critical", duration: 3.5, key: "health" });
                 spawnPopup("LETZTE CHANCE!", "normal");
                 return;
             }
             state.player.health = 0;
             state.running = false;
-            state.screen = "gameover";
+            setScreen("results");
             audio?.gameOver();
             state.stats.newRecord = Math.round(state.score) > state.bestScore;
             state.bestScore = Math.max(state.bestScore, Math.round(state.score));
@@ -404,13 +407,13 @@ export function createPlayerSystem({
 
     // Phase 6.1: Provoke action
     function provoke() {
-        if (!state.running || state.paused || state.screen !== "playing") return;
+        if (!isSimulating(state)) return;
         if (state.provoke.cooldown > 0) {
-            setStatus(`Provoke wieder bereit in ${state.provoke.cooldown.toFixed(0)}s.`, 1.2);
+            notify(`Provoke wieder bereit in ${state.provoke.cooldown.toFixed(0)}s.`, { duration: 1.2, key: "provoke" });
             return;
         }
         if (state.wanted.level >= 5) {
-            setStatus("Heat maximal — Provoke nicht möglich.", 1.2);
+            notify("Heat maximal — Provoke nicht möglich.", { duration: 1.2, key: "provoke" });
             return;
         }
         updateWanted(state.wanted.level + 1);
@@ -418,7 +421,7 @@ export function createPlayerSystem({
         state.provoke.active = 20;
         state.provoke.fxTimer = 0.4;
         spawnPopup("PROVOKE", "drift");
-        setStatus("Provoziert. Heat +1, Multiplikator +0.5 für 20s, Cash x1.5.", 2.2);
+        notify("Provoziert. Heat +1, Multiplikator +0.5 für 20s, Cash x1.5.", { duration: 2.2, key: "provoke" });
     }
 
     function addSkidMark() {
@@ -447,14 +450,14 @@ export function createPlayerSystem({
         spawnPopup(`CLOSE! +${earned}`, "nearMiss");
         audio?.nearMiss?.();
         if (nearMiss.streak >= 3) {
-            setStatus(`Near-Miss Streak x${nearMiss.streak}! Tempo behalten.`, 1.4);
+            notify(`Near-Miss Streak x${nearMiss.streak}! Tempo behalten.`, { priority: "flavor", duration: 1.4, key: "near-miss" });
         }
     }
 
     function switchCar(index) {
         if (!CAR_MODELS[index] || index === state.playerModelIndex) return;
         if (!state.unlockedCars.includes(CAR_MODELS[index].id)) {
-            setStatus(`${CAR_MODELS[index].name} ist noch gesperrt. In der Garage freischalten.`, 1.8);
+            notify(`${CAR_MODELS[index].name} ist noch gesperrt. In der Garage freischalten.`, { duration: 1.8, key: "shop" });
             audio?.denied();
             return;
         }
@@ -467,7 +470,7 @@ export function createPlayerSystem({
         replaceCarModel(playerCar, CAR_MODELS[index], sharedMaterials);
         playerCar.rotation.y = oldRotation;
         persistProfile();
-        setStatus(`Fahrzeug gewechselt: ${CAR_MODELS[index].name}.`, 1.8);
+        notify(`Fahrzeug gewechselt: ${CAR_MODELS[index].name}.`, { duration: 1.8, key: "car" });
     }
 
     return { update, damage, passiveRegen, provoke, addSkidMark, spawnDriftSmoke, nearMiss, switchCar };

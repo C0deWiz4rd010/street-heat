@@ -48,7 +48,6 @@ function prepareScene({ runtime, state }, setup, seed) {
     installSeededRandom(seed);
     runtime.reset({ showMenu: setup.menu });
     if (!setup.menu) {
-        state.paused = false;
         runtime.setWeather(setup.weather);
         runtime.setHeat(setup.heat);
     }

@@ -1,3 +1,5 @@
+import { inRun } from "./core/screens.js";
+
 // Pure data and helpers for the procedural synthwave score (the Web Audio part lives in audio.js).
 
 export const TEMPOS = { game: 104, menu: 84 };
@@ -50,7 +52,7 @@ export function layerGains(heat, mode = "game") {
 
 /** Which screen plays which track. */
 export function musicModeFor(screen) {
-    if (screen === "playing") return "game";
+    if (inRun(screen)) return "game";
     if (screen === "menu" || screen === "garage") return "menu";
     return "off";
 }

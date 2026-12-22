@@ -3,6 +3,7 @@ import { CAR_MODELS } from "./config.js";
 import { createSiren, sirenLevelFor, sirenModeFor } from "./siren.js";
 import { BASS_STEPS, CHORD_TONES, HAT_STEPS, KICK_STEPS, LEAD_ARP, SNARE_STEPS, STEPS_PER_BAR, chordRoot, layerGains, musicModeFor, semitoneHz, stepSeconds } from "./music.js";
 import { setParam } from "./audio/params.js";
+import { isSimulating } from "./core/screens.js";
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -368,7 +369,7 @@ export function createAudioDirector() {
         const pitchBase = model.enginePitchBase ?? 58;
         if (model.engineTone !== appliedTone) applyEngineTone(model);
         const speedMag = player.speedMag ?? Math.abs(player.speed);
-        const active = state.running && !state.paused && state.screen === "playing";
+        const active = isSimulating(state);
 
         // Engine: five simulated gears, pitch drop on each upshift, filter opens with the throttle.
         const ratio = clamp(speedMag / (model.maxSpeed * 1.3), 0, 1);

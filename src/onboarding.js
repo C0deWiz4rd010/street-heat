@@ -1,3 +1,5 @@
+import { isSimulating } from "./core/screens.js";
+
 // First-run tips, shown one at a time. A step ends when the player did the thing or its time ran out.
 export const ONBOARDING_STEPS = [
     { id: "drive", text: "Fahren: WASD oder Pfeiltasten. Gib Gas!", done: (s) => Math.abs(s.player.speed) > 6, max: 20 },
@@ -17,7 +19,7 @@ export function createOnboarding({ steps = ONBOARDING_STEPS, isDone = () => fals
     function update(state, dt) {
         if (index >= steps.length) return "";
         // The clock only runs during active play, never in menus or while paused.
-        if (state.screen !== "playing" || state.paused || !state.running) return steps[index].text;
+        if (!isSimulating(state)) return steps[index].text;
         elapsed += dt;
         const step = steps[index];
         if (elapsed >= MIN_SHOW_SECONDS && (step.done(state) || elapsed >= step.max)) {

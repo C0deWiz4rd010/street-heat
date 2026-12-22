@@ -6,6 +6,7 @@ import { axisYaw, clamp, distanceSq } from "../util/math.js";
 import { createCar } from "../vehicles.js";
 import { savePose } from "../core/loop.js";
 import { REPUTATION_GAINS } from "../config.js";
+import { random } from "../core/rng.js";
 
 // Checkpoint and hot-drop points, still on the old 128 m map until Phase 6c: missionPointsFor() moves them to
 // the nearest mission anchors of the new districts (world/anchors.js legacyPoints), keeping their names.
@@ -111,7 +112,7 @@ export function createMissionSystem({
     updateWanted,
     audio,
     spawnPopup,
-    setStatus,
+    notify,
     spendCash,
     distanceTo,
     addScore,
@@ -250,25 +251,25 @@ export function createMissionSystem({
         clearBoss();
         audio?.denied?.();
         spawnPopup("MISSION GESCHEITERT", "bounty");
-        setStatus(`Zeit abgelaufen. [X] Erneut für $${mission.failCost}, sonst geht es in ${mission.failTimer}s weiter.`, 8);
+        notify(`Zeit abgelaufen. [X] Erneut für $${mission.failCost}, sonst geht es in ${mission.failTimer}s weiter.`, { priority: "critical", duration: 8, key: "mission" });
     }
 
     function retryMission() {
         const mission = state.mission;
         if (!spendCash(mission.failCost)) {
-            setStatus(`Zu wenig Cash für einen neuen Versuch ($${mission.failCost}).`, 1.8);
+            notify(`Zu wenig Cash für einen neuen Versuch ($${mission.failCost}).`, { priority: "critical", duration: 1.8, key: "mission-retry" });
             audio?.denied?.();
             return;
         }
         set(mission.stage, { keepModifier: state.modifiers.id ?? null });
-        setStatus("Neuer Versuch. Gleiche Mission, gleiche Regeln.", 2);
+        notify("Neuer Versuch. Gleiche Mission, gleiche Regeln.", { duration: 2, key: "mission" });
     }
 
     function update(dt) {
         if (state.mission.failed) {
             state.mission.failTimer -= dt;
             if (state.mission.failTimer <= 0 && state.running) {
-                setStatus("Mission übersprungen. Nächster Auftrag.", 2);
+                notify("Mission übersprungen. Nächster Auftrag.", { duration: 2, key: "mission" });
                 advance();
             }
             return;
@@ -285,7 +286,7 @@ export function createMissionSystem({
         if (state.mission.type === "delivery") {
             if (!state.mission.cargo && distanceTo(state.mission.from.x, state.mission.from.z) < CONFIG.map.poiRadius) {
                 state.mission.cargo = true;
-                setStatus("Paket geladen. Ziel aktualisiert.", 2.2);
+                notify("Paket geladen. Ziel aktualisiert.", { duration: 2.2, key: "mission-step" });
             }
             if (state.mission.cargo && distanceTo(state.mission.to.x, state.mission.to.z) < CONFIG.map.poiRadius) {
                 state.mission.turnInReady = true;
@@ -299,7 +300,7 @@ export function createMissionSystem({
                 state.mission.routeIndex += 1;
                 state.mission.to = state.mission.route[state.mission.routeIndex] ?? target;
                 addScore(120 + state.mission.stage * 10);
-                setStatus(target ? `${target.name} passiert. Nächster Marker aktualisiert.` : "Checkpoint passiert.", 1.6);
+                notify(target ? `${target.name} passiert. Nächster Marker aktualisiert.` : "Checkpoint passiert.", { duration: 1.6, key: "mission-step" });
                 if (state.mission.progress >= state.mission.target) complete();
             }
         }
@@ -308,7 +309,7 @@ export function createMissionSystem({
             if (!state.mission.cargo && distanceTo(state.mission.from.x, state.mission.from.z) < CONFIG.map.poiRadius) {
                 state.mission.cargo = true;
                 updateWanted(Math.max(state.wanted.level, 4));
-                setStatus("Beute geladen. Bring sie ins Safehouse.", 2.2);
+                notify("Beute geladen. Bring sie ins Safehouse.", { duration: 2.2, key: "mission-step" });
             }
             if (state.mission.cargo && distanceTo(state.mission.to.x, state.mission.to.z) < CONFIG.map.poiRadius) {
                 state.mission.turnInReady = true;
@@ -359,7 +360,7 @@ export function createMissionSystem({
         if ((state.modifiers.reward ?? 1) > 1) statusParts.push(`${state.modifiers.label} x${state.modifiers.reward.toFixed(2)}`);
         if (bonusCash > 0) statusParts.push(`Bonus +$${bonusCash}`);
         if (chainCash > 0) statusParts.push(`Chain +$${chainCash}`);
-        setStatus(statusParts.join(" "), 3);
+        notify(statusParts.join(" "), { duration: 3, key: "mission" });
         advance();
     }
 
@@ -394,7 +395,7 @@ export function createMissionSystem({
         modifiers.label = "";
         modifiers.reward = 1;
         if (boss) return config;
-        const rolled = keepId !== undefined ? keepId : chainStage === CHAIN_LENGTH - 1 ? MISSION_MODIFIERS[Math.floor(Math.random() * MISSION_MODIFIERS.length)].id : null;
+        const rolled = keepId !== undefined ? keepId : chainStage === CHAIN_LENGTH - 1 ? MISSION_MODIFIERS[Math.floor(random() * MISSION_MODIFIERS.length)].id : null;
         const modifier = MISSION_MODIFIERS.find((entry) => entry.id === rolled);
         modifiers.id = modifier?.id ?? null;
         if (!modifier) return config;
@@ -448,7 +449,7 @@ export function createMissionSystem({
             const type = preferred[index % preferred.length] ?? "cash";
             const pickup = createPickupAt(type, spots[index].x, spots[index].z, district);
             if (!pickup) continue;
-            // Kept while this stage runs, however far away (systems.js updatePickups).
+            // Kept while this stage runs, however far away (game/pickups.js updatePickups).
             pickup.missionStage = stage;
             created.push(pickup);
         }
@@ -460,7 +461,7 @@ export function createMissionSystem({
         const spots = anchorsOfKind(anchors, "eventSpot", district.id).map((spot) => ({ spot, d: distanceTo(spot.x, spot.z) }));
         const band = spots.filter((entry) => entry.d >= near && entry.d <= far);
         for (let i = band.length - 1; i > 0; i -= 1) {
-            const j = Math.floor(Math.random() * (i + 1));
+            const j = Math.floor(random() * (i + 1));
             [band[i], band[j]] = [band[j], band[i]];
         }
         const rest = spots.filter((entry) => !band.includes(entry)).sort((left, right) => left.d - right.d);
@@ -513,7 +514,7 @@ export function createMissionSystem({
         const travel = nextTarget ? gridLength([state.player, nextTarget]) / MISSION_PACE + 4 : 0;
         state.mission.timer += Math.max(10 + nextTier * 2, travel);
         if (nextTarget) state.mission.to = nextTarget;
-        setStatus(`Hot Drop verlängert. Multiplikator x${state.mission.cashoutMultiplier.toFixed(2)}. Heat steigt.`, 2.2);
+        notify(`Hot Drop verlängert. Multiplikator x${state.mission.cashoutMultiplier.toFixed(2)}. Heat steigt.`, { duration: 2.2, key: "mission-step" });
         audio?.upgrade();
     }
 
@@ -523,7 +524,7 @@ export function createMissionSystem({
             return distanceSq(target.x, target.z, previousTarget.x, previousTarget.z) > 18 * 18;
         });
         if (!options.length) return previousTarget;
-        const target = options[Math.floor(Math.random() * options.length)];
+        const target = options[Math.floor(random() * options.length)];
         return { ...target };
     }
 
@@ -532,7 +533,7 @@ export function createMissionSystem({
             // On a straight Foundry road near the player (the old random street could lie 400 m away).
             const site = transporterSite(district);
             const axis = site.axis;
-            const direction = Math.random() < 0.5 ? -1 : 1;
+            const direction = random() < 0.5 ? -1 : 1;
             const x = site.x;
             const z = site.z;
             const model = { ...CAR_MODELS[3], name: "APC Van", color: "#626b76", trim: "#171b21", width: 2.38, length: 5.3 };
@@ -556,7 +557,7 @@ export function createMissionSystem({
             savePose(missionBoss);
             state.mission.from = { name: "APC Van", x, z };
             state.mission.to = { ...getPoi("safehouse") };
-            setStatus("Boss-Dispatch: Gepanzerter Transporter gesichtet.", 2.4);
+            notify("Boss-Dispatch: Gepanzerter Transporter gesichtet.", { priority: "critical", duration: 2.4, key: "boss" });
             return;
         }
 
@@ -568,7 +569,7 @@ export function createMissionSystem({
             };
             state.mission.progress = 0;
             state.mission.target = 18;
-            setStatus("Boss-Dispatch: Helikopter setzt zur Volljagd an.", 2.4);
+            notify("Boss-Dispatch: Helikopter setzt zur Volljagd an.", { priority: "critical", duration: 2.4, key: "boss" });
             return;
         }
 
@@ -592,7 +593,7 @@ export function createMissionSystem({
         state.mission.to = { ...missionBoss.checkpoints[0] };
         state.mission.progress = 0;
         state.mission.target = missionBoss.checkpoints.length;
-        setStatus("Boss-Dispatch: Hafenblockade aktiv. Durchbruch markieren.", 2.4);
+        notify("Boss-Dispatch: Hafenblockade aktiv. Durchbruch markieren.", { priority: "critical", duration: 2.4, key: "boss" });
     }
 
     /** The district's straight road site nearest the player but at least TRANSPORTER_MIN_DISTANCE away. */
@@ -647,7 +648,7 @@ export function createMissionSystem({
                     state.mission.target = 1;
                     state.mission.from = null;
                     state.mission.to = { ...getPoi("safehouse") };
-                    setStatus("Transporter geknackt. Bring die Fracht zum Safehouse.", 2.4);
+                    notify("Transporter geknackt. Bring die Fracht zum Safehouse.", { duration: 2.4, key: "boss" });
                 }
             } else if (distanceTo(state.mission.to.x, state.mission.to.z) < CONFIG.map.poiRadius) {
                 state.mission.turnInReady = true;
@@ -677,7 +678,7 @@ export function createMissionSystem({
                     missionBoss.checkpointIndex += 1;
                     state.mission.progress += 1;
                     spawnParticle(nextCheckpoint.x, nextCheckpoint.z, "#ff9c45", 18);
-                    setStatus(`${nextCheckpoint.name} durchbrochen.`, 1.8);
+                    notify(`${nextCheckpoint.name} durchbrochen.`, { duration: 1.8, key: "boss" });
                     if (missionBoss.checkpointIndex >= missionBoss.checkpoints.length) {
                         state.mission.to = { ...getPoi("safehouse") };
                         state.mission.description = "Blockade offen. Bring den Run jetzt ins Safehouse.";

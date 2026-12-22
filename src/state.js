@@ -4,6 +4,7 @@ import { SAVE_VERSION, emptyUpgrades, loadProfile } from "./save.js";
 import { SETTINGS_VERSION } from "./settings.js";
 import { NIGHT_SECONDS, nightLabel } from "./systems/night.js";
 import { normalizeLook, resolveLook } from "./data/looks.js";
+import { random } from "./core/rng.js";
 
 /** Id of the car the player drives (falls back to the first car for an out-of-range index). */
 export function selectedCarId(state) {
@@ -99,7 +100,6 @@ export function createInitialState() {
     const state = {
         score: 0,
         running: true,
-        paused: true,
         screen: "menu",
         // Cached resolveLook(look, unlocks), see currentLook().
         resolvedLook: null,
@@ -135,7 +135,7 @@ export function createInitialState() {
             lastChanceUsed: false,
             regenCooldown: 0,
         },
-        // The player's drawn pose between the last two physics steps (systems.js syncVisuals):
+        // The player's drawn pose between the last two physics steps (game/presentation.js syncVisuals):
         // camera, audio listener and shadow follow read this, never the raw step pose.
         renderPose: { x: 0, z: 0, rotation: 0 },
         wanted: {
@@ -202,7 +202,7 @@ export function createInitialState() {
             driftScore: 0,
         },
         contract: {
-            id: profile.contract?.id ?? CONTRACTS[Math.floor(Math.random() * CONTRACTS.length)].id,
+            id: profile.contract?.id ?? CONTRACTS[Math.floor(random() * CONTRACTS.length)].id,
             base: 0,
             progress: profile.contract?.progress ?? 0,
             completed: false,

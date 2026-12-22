@@ -12,6 +12,7 @@ import { buildLaneGraph, chooseNextEdge, nearestLane } from "../world/lanes.js";
 import { pushOutBuildings } from "../world/spatial.js";
 import { obstaclesNear } from "../world/collision.js";
 import { clamp, distanceSq, turnToward, wrapAngle } from "../util/math.js";
+import { random } from "../core/rng.js";
 
 // Corner brake look-ahead: this close (m) to a waypoint the bend behind it already counts.
 const BRAKE_DISTANCE = 14;
@@ -170,7 +171,7 @@ export function createPoliceDriver({ police, state, world, roadGraph, getDistric
         let edge = lanes.edges[agent.laneEdge];
         let s = (agent.x - edge.sx) * edge.dx + (agent.z - edge.sz) * edge.dz;
         if (s > edge.drive - 4) {
-            agent.laneEdge = chooseNextEdge(lanes, agent.laneEdge, Math.random);
+            agent.laneEdge = chooseNextEdge(lanes, agent.laneEdge, random);
             edge = lanes.edges[agent.laneEdge];
             s = 0;
         }
