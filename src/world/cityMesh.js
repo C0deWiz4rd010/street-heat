@@ -13,7 +13,7 @@ import * as THREE from "three";
  *
  * Per tier (QUALITY_LEVELS[*].worldMaterial) applyWorldMaterial swaps a chunk between its standard material,
  * a lazily built reduced MeshStandard twin (low: no bump or env map, constant roughness/metalness) and a lazily
- * built MeshLambertMaterial twin (mobile). Collision data never comes from here: world.js keeps
+ * built MeshLambertMaterial twin (mobile). Collision data never comes from here: world/build.js keeps
  * world.buildings and the obstacles from the same source numbers.
  */
 
@@ -380,6 +380,8 @@ function mergePieces(pieces, vertexSurface) {
         const p = geometry.attributes.position;
         const nn = geometry.attributes.normal;
         const t = geometry.attributes.uv;
+        // A piece may carry its own vertex colours (batched windows and neon): they replace the piece colour.
+        const c = geometry.attributes.color;
         for (let i = 0; i < p.count; i += 1) {
             const o = v + i;
             position[o * 3] = p.getX(i);
@@ -396,9 +398,15 @@ function mergePieces(pieces, vertexSurface) {
                 uv[o * 2] = t.getX(i);
                 uv[o * 2 + 1] = t.getY(i);
             }
-            color[o * 3] = piece.color.r;
-            color[o * 3 + 1] = piece.color.g;
-            color[o * 3 + 2] = piece.color.b;
+            if (c) {
+                color[o * 3] = c.getX(i);
+                color[o * 3 + 1] = c.getY(i);
+                color[o * 3 + 2] = c.getZ(i);
+            } else {
+                color[o * 3] = piece.color.r;
+                color[o * 3 + 1] = piece.color.g;
+                color[o * 3 + 2] = piece.color.b;
+            }
             if (vertexSurface) {
                 emissive[o * 3] = piece.emissive.r;
                 emissive[o * 3 + 1] = piece.emissive.g;

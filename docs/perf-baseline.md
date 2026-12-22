@@ -288,3 +288,107 @@ Low liegt jetzt in jeder Pose unter High (im ersten Phase-4a-Stand lag es darüb
 | `index-*.css` | 18,19 kB | 4,55 kB |
 
 Phase 3 (`7a6ed72`, gleicher Build): `index` 327,32 kB (gzip 114,87), `three` 514,27 kB (gzip 131,24), `bench` 3,33 kB. Der Zuwachs von ≈ 16 kB in `index` sind Chunk-Merge, Props, Splat-Tabellen, Höhenleiter und Tag-Batches; `three` wächst um ≈ 1,8 kB (zusätzlich genutzte three-Klassen, nicht im Einzelnen aufgeschlüsselt).
+
+## Phase 4b (neue Stadt 640 × 640 m, Anker, Pfadsuche, Save v5)
+
+- **Gemessen:** 2026-12-21, Browser-Pane (Software-Rendering), Arbeitsstand Phase 4b (noch nicht committet, Basis `3053805`), Seed 1337, je ein frischer Seitenaufruf.
+- **Aufruf:** `/?bench=<menu|core|docks>&mode=poses&tier=<high|low|mobile>&dynres=0&audiotest`.
+- **Was sich geändert hat:** Die Karte ist die generierte Stadt aus `src/world/cityGen.js` (fünf Bezirke, drei Straßenklassen, Diagonale, 100 Chunks à 80 m). Die Bench-Posen liegen jetzt auf Straßen der neuen Stadt (`CORE_POSES` in Neon Core, `DOCKS_POSES` in den Docks); der Menü-Orbit bleibt am Ursprung. Damit spielen alle Szenen ein anderes Szenario als in Phase 4a, die Zahlen sind **die neue Baseline pro Tier** und nur bedingt mit den Tabellen davor vergleichbar. Save v5 ändert nichts am Rendern.
+
+### Abnahme
+
+| Prüfung | Ziel | Gemessen | |
+|---|---|---|---|
+| `core`/`high`, Haupt / Schatten | ≤ 250 / ≤ 100 | Ø 114,6 / 30,5 (max 139 / 41) | erfüllt |
+| `core`/`low`, Haupt / Schatten | ≤ 160 / ≤ 40 | Ø 106,4 / 8,3 (max 123 / 9) | erfüllt, jede Pose |
+| `core`/`mobile`, Haupt / Schatten | ≤ 110 / 0 | Ø 81,3 / 0 (max 86 / 0) | erfüllt |
+| Menü-Orbit, `high`, Haupt-Calls | ≤ 300 | Ø 149,9 (max 167) | erfüllt |
+| Mobile Schatten-Calls | 0 | 0 in allen Szenen | erfüllt |
+| Stadt-Screenshots High und Mobile | Screenshot | High: Old Town (225, 242,5) mit Reihenhäusern, beleuchteten Fenstern und Laternen; Mobil: Docks (−262,5, −225) mit Straße, Laterne und Minimap | erfüllt |
+
+Die Spitze aus Phase 4a (Pose 6 auf Low, 202 Calls) gibt es in der neuen Stadt nicht mehr: Bei Heat 5 hängen in den neuen Posen weniger Cops gleichzeitig dicht am Spieler.
+
+Zellen: Calls Haupt / Calls Schatten / Dreiecke (k). „Mittel / max" aus `totals` (bei 8 Posen ist p95 = Maximum).
+
+### Budgets ab Phase 4b
+
+Nach der Vorgabe des Plans an den Messwerten geprüft: Die Grenzen bleiben unverändert, denn alle Messungen liegen darunter. Die Reserve ist für Phase 5 und folgende gedacht.
+
+| Tier | Haupt-Calls (Budget / gemessen max `core`) | Schatten-Calls (Budget / max) | Dreiecke (Budget / max) |
+|---|---|---|---|
+| high | ≤ 250 / 139 | ≤ 100 / 41 | ≤ 700 k / 33,3 k (Menü 36,9 k) |
+| low | ≤ 160 / 123 | ≤ 40 / 9 | ≤ 300 k / 31,0 k (Menü 33,5 k) |
+| mobile | ≤ 110 / 86 | 0 / 0 | ≤ 150 k / 23,9 k (Menü 33,1 k) |
+
+Der Menü-Orbit hat ein eigenes Budget von ≤ 300 Haupt-Calls (gemessen max 167 auf High).
+
+### Szene `menu`
+
+| Pose | high | low | mobile |
+|---|---|---|---|
+| 0 | 154 / 31 / 36,9 | 145 / 8 / 33,5 | 130 / 0 / 33,1 |
+| 1 | 158 / 31 / 33,5 | 142 / 8 / 30,0 | 127 / 0 / 29,7 |
+| 2 | 167 / 31 / 36,9 | 151 / 8 / 33,5 | 136 / 0 / 33,1 |
+| 3 | 161 / 31 / 35,5 | 145 / 8 / 32,1 | 130 / 0 / 31,7 |
+| 4 | 147 / 31 / 32,3 | 138 / 8 / 28,9 | 123 / 0 / 28,5 |
+| 5 | 137 / 31 / 32,2 | 133 / 8 / 28,8 | 118 / 0 / 28,4 |
+| 6 | 138 / 31 / 33,3 | 134 / 8 / 29,8 | 119 / 0 / 29,5 |
+| 7 | 137 / 31 / 33,6 | 133 / 8 / 30,2 | 118 / 0 / 29,8 |
+| **Mittel / max** | Ø 149,9 / 31 / 34,3<br>max 167 / 31 / 36,9 | Ø 140,1 / 8 / 30,8<br>max 151 / 8 / 33,5 | Ø 125,1 / 0 / 30,5<br>max 136 / 0 / 33,1 |
+
+Phase 4a zum Vergleich: Ø 208,0 / 45 (high), 170,5 / 9 (low), 113,5 / 0 (mobile). Mobil liegt im Menü leicht höher, weil der Orbit über mehr Chunks der größeren Stadt blickt.
+
+### Szene `core` (Heat 5)
+
+| Pose | high | low | mobile |
+|---|---|---|---|
+| 0 | 139 / 34 / 26,6 | 123 / 9 / 24,1 | 81 / 0 / 17,1 |
+| 1 | 123 / 31 / 28,5 | 97 / 8 / 25,8 | 81 / 0 / 19,2 |
+| 2 | 100 / 25 / 25,2 | 96 / 8 / 23,3 | 81 / 0 / 16,7 |
+| 3 | 98 / 41 / 29,0 | 94 / 9 / 24,0 | 85 / 0 / 17,4 |
+| 4 | 117 / 30 / 33,3 | 113 / 8 / 31,0 | 83 / 0 / 23,9 |
+| 5 | 123 / 30 / 26,8 | 119 / 9 / 25,3 | 86 / 0 / 17,9 |
+| 6 | 113 / 28 / 27,0 | 109 / 7 / 24,7 | 86 / 0 / 17,4 |
+| 7 | 104 / 25 / 23,4 | 100 / 8 / 22,4 | 67 / 0 / 14,8 |
+| **Mittel / max** | Ø 114,6 / 30,5 / 27,5<br>max 139 / 41 / 33,3 | Ø 106,4 / 8,3 / 25,1<br>max 123 / 9 / 31,0 | Ø 81,3 / 0 / 18,1<br>max 86 / 0 / 23,9 |
+
+### Szene `docks` (Regen)
+
+| Pose | high | low | mobile |
+|---|---|---|---|
+| 0 | 82 / 25 / 15,6 | 78 / 11 / 13,3 | 69 / 0 / 10,9 |
+| 1 | 78 / 27 / 16,1 | 74 / 8 / 12,5 | 65 / 0 / 10,5 |
+| 2 | 62 / 21 / 11,4 | 58 / 7 / 7,9 | 49 / 0 / 6,3 |
+| 3 | 81 / 22 / 14,3 | 77 / 9 / 12,0 | 68 / 0 / 10,0 |
+| 4 | 84 / 24 / 15,4 | 80 / 8 / 13,3 | 71 / 0 / 11,5 |
+| 5 | 78 / 18 / 14,3 | 74 / 5 / 10,8 | 65 / 0 / 9,0 |
+| 6 | 63 / 20 / 10,5 | 59 / 8 / 7,9 | 50 / 0 / 5,7 |
+| 7 | 79 / 22 / 15,3 | 75 / 9 / 12,9 | 66 / 0 / 10,6 |
+| **Mittel / max** | Ø 75,9 / 22,4 / 14,1<br>max 84 / 27 / 16,1 | Ø 71,9 / 8,1 / 11,3<br>max 80 / 11 / 13,3 | Ø 62,9 / 0 / 9,3<br>max 71 / 0 / 11,5 |
+
+### `countDrawables` (headless, `npm test`)
+
+| Messung | Wert |
+|---|---|
+| Nur Welt, Menü-Posen mit Far-Plane wie im Renderer (Log-Zeile `world-only menu drawables`) | Ø 118,6 (Phase 3: 399,75) |
+| Pane-Bench `menu` (`totals.drawables`) | Ø 132,6 (high), 126,9 (low), 121,9 (mobile) |
+
+### Allokationen (headless, 3600 Schritte, 0 GCs im Fenster)
+
+| Datum | Stand | Fahrt KB / 3600 | Steady KB / 3600 | GCs im Fenster |
+|---|---|---|---|---|
+| 2026-12-21 | Phase 4b (Stadt, Anker, Pfadsuche, Save v5) | ≈ 121 500 | ≈ 146 000–149 300 | 0 |
+
+- Neues Szenario (neue Stadt, neue Routen), mit Phase 4a nur bedingt vergleichbar. Die Pfadsuche allokiert pro Aufruf nichts mehr (eigener Test); der Rest sind geboxte Doubles in Polizei-Update und Interpolation (Phase 5). Das 64-KB-Ziel bleibt TODO.
+- Save v5: `state.upgrades` und `state.look` sind Accessoren auf den Eintrag des gewählten Autos; ein Lesezugriff allokiert nichts (nur beim ersten Zugriff auf ein Auto ohne Eintrag entsteht einmal ein Objekt).
+
+### Build (`npm run build`, Vite 5)
+
+| Datei | Größe | gzip |
+|---|---|---|
+| `index-*.js` | 381,72 kB | 136,39 kB |
+| `three-*.js` | 516,08 kB | 131,36 kB |
+| `bench-*.js` (nur mit `?bench`) | 3,60 kB | 1,69 kB |
+| `index-*.css` | 18,21 kB | 4,55 kB |
+
+Phase 4a: `index` 343,15 kB (gzip 121,08). Der Zuwachs von ≈ 38,6 kB sind Stadtgenerator, Anker-API, Pfadsuche mit Heap und Buckets sowie Save v5; `three` ist unverändert.

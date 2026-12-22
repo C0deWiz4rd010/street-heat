@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { ACHIEVEMENTS, CONFIG, CAR_MODELS, CONTRACTS, DISTRICTS, HEAT_TIERS, PICKUP_TYPES, POIS, REPUTATION_GAINS, UPGRADES, WEATHER_MODES, WORLD_EVENTS } from "./config.js";
+import { ACHIEVEMENTS, CONFIG, CAR_MODELS, CONTRACTS, DISTRICTS, HEAT_TIERS, canonicalDistrictId, districtById, PICKUP_TYPES, REPUTATION_GAINS, UPGRADES, WEATHER_MODES, WORLD_EVENTS } from "./config.js";
 import { clamp, distanceSq, axisYaw, wrapAngle } from "./util/math.js";
 import { maxHealth, nitroCapacity } from "./economy.js";
 import { registerCombo, tickCombo } from "./scoring.js";
@@ -15,12 +15,12 @@ import { createTagSystem } from "./systems/tags.js";
 import { createWeatherSystem } from "./systems/weather.js";
 import { advanceNight, resetNight } from "./systems/night.js";
 import { buildRoadGraph } from "./ai/police.js";
-import { SAVE_VERSION, clearProfile, createDefaultProfile, saveProfile } from "./save.js";
+import { clearProfile, createDefaultProfile, saveProfile } from "./save.js";
 import { hideGameOver, renderHud } from "./ui.js";
 import { domCounter } from "./ui/dom.js";
 import { createEffects, disposeObject, markShared } from "./effects.js";
 import { LOOK_GROUPS, isUnlocked } from "./data/looks.js";
-import { currentLook } from "./state.js";
+import { applyProfile, currentLook, profileFromState } from "./state.js";
 import {
     applyLook, applyTuning, createCar, createMaterial, replaceCarModel, setCarLod, setHeadlightBeamLevel, setNpcHeadlightLevel,
     sirenPulse, sirenRedLit, updateCarVisuals, updateSirenMaterials,
@@ -29,7 +29,10 @@ import { createSplats } from "./render/splats.js";
 import { createPickupMeshes } from "./systems/pickupMeshes.js";
 import { LAMP_POOL } from "./world/props.js";
 import { markSmallCaster, npcLodLevel } from "./render/quality.js";
-import { buildingsNear, insideBuilding, obstaclesNear, snapStreet } from "./world.js";
+import { buildingsNear, obstaclesNear } from "./world/collision.js";
+import { coverAt, insideBuilding, snapStreet, snapToRoad } from "./world/spatial.js";
+import { districtBounds, districtIdAt } from "./world/cityGen.js";
+import { harborWaterAt } from "./world/heights.js";
 import { nudgePlayer, obbsNear } from "./world/collision.js";
 import { profiler } from "./core/profiler.js";
 import { currentSeed, skipRandom, withPrivateRandom } from "./core/rng.js";
@@ -42,12 +45,14 @@ const NEON_UNLOCK = "Kosmetik Unterboden-Neon";
 const POLICE_GLOW_RADIUS = 45;
 // Until Phase 4a every pickup built its own mesh and material: two three.js uuids, 8 Math.random draws. A spawn
 // still skips them, so a seeded run (tests, ?bench) plays the scenario the Phase 3 baseline was measured with
-// (like LEGACY_WORLD_DRAWS in world.js; Phase 4b's new city may drop both).
+// (like LEGACY_WORLD_DRAWS in world/build.js; Phase 4b's new city may drop both).
 const PICKUP_LEGACY_DRAWS = 8;
 const PICKUP_MESH_SEED = 0x91c4;
 const BLOB_SHADOW_RADIUS = 48;
 // Escape cover: within this squared distance (7.2 m) of a crane or a dock container stack.
 const CRANE_COVER_RADIUS_SQ = 7.2 * 7.2;
+// A roadblock snapped onto a crossing keeps at least this distance (m) to the player.
+const ROADBLOCK_MIN_DISTANCE = 20;
 // Lamp pools are drawn for lamps within LAMP_POOL.radius of the drawn player (squared once, not per frame).
 const LAMP_POOL_RADIUS_SQ = LAMP_POOL.radius * LAMP_POOL.radius;
 // NPC skid marks: a cop turning harder than this lateral acceleration (m/s^2) above SKID_MIN_SPEED leaves marks,
@@ -97,7 +102,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     // random stream, so the seeded game stream stays the one Phase 3 was measured with.
     const pickupMeshes = withPrivateRandom(PICKUP_MESH_SEED, () => createPickupMeshes(scene, { types: PICKUP_TYPES, geometry: pickupGeo, quality: post.getQualityConfig() }));
     const lampPools = createLampPoolTable(world.lamps ?? []);
-    const roadGraph = buildRoadGraph();
+    // The police and racer graph: the generated city's crossings, T-junctions and the diagonal (world/cityGen.js).
+    const roadGraph = buildRoadGraph(world.city);
     const crashLog = [];
     const cameraSystem = createCameraSystem({ state, camera, post, police });
     const weatherFx = createWeatherSystem({ state, scene, renderer, lights, post, audio, world, effects });
@@ -125,9 +131,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         state.running = true;
         state.paused = Boolean(options.showMenu);
         state.screen = options.showMenu ? "menu" : "playing";
-        state.player.x = 0;
-        state.player.z = 0;
-        state.player.rotation = 0;
+        // Run start: the central boulevard crossing (world/anchors.js playerSpawn).
+        const spawn = world.anchors.playerSpawn;
+        state.player.x = spawn.x;
+        state.player.z = spawn.z;
+        state.player.rotation = spawn.rotation;
         state.player.speed = 0;
         state.player.vx = 0;
         state.player.vz = 0;
@@ -215,7 +223,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         state.weather.intensity = 0;
         resetNight(state.time);
         currentLook(state);
-        state.district = getDistrictAt(0, 0);
+        state.district = getDistrictAt(spawn.x, spawn.z);
         scannerCharge = 0;
         activeScannerZoneId = null;
         setStatus(options.showMenu ? "Wähle einen Run oder prüfe die Garage." : "Direkt im Spiel. Fahre los.", 2.8);
@@ -223,8 +231,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         missionSystem.clearBoss();
 
         replaceCarModel(playerCar, CAR_MODELS[state.playerModelIndex], sharedMaterials);
-        playerCar.position.set(0, RIDE_HEIGHT.player, 0);
-        playerCar.rotation.y = 0;
+        playerCar.position.set(spawn.x, RIDE_HEIGHT.player, spawn.z);
+        playerCar.rotation.y = spawn.rotation;
         snapPlayerPose();
         loop.reset();
         frameTrace.reset();
@@ -548,8 +556,12 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             pickup.y = pickup.baseY + Math.sin(pickup.t * 2.3) * 0.26;
             pickup.ry += pickup.spin * dt;
             pickup.rx += pickup.spin * 0.35 * dt;
-            if (distanceSq(state.player.x, state.player.z, pickup.x, pickup.z) < CONFIG.pickups.collectRadius * CONFIG.pickups.collectRadius) {
+            const d2 = distanceSq(state.player.x, state.player.z, pickup.x, pickup.z);
+            if (d2 < CONFIG.pickups.collectRadius * CONFIG.pickups.collectRadius) {
                 collectPickup(index);
+            } else if (!state.spawnsFrozen && d2 > CONFIG.pickups.despawnRadius ** 2 && pickup.missionStage !== state.mission.stage) {
+                // Left behind: make room for pickups near the player (the running mission's own ones stay).
+                pickups.splice(index, 1);
             }
         }
 
@@ -882,10 +894,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         }
     }
 
-    const tagSystem = createTagSystem({ state, scene, world, getDistrictAt, addCash, addReputation, addScore, refreshProgress, setStatus, spawnParticle, spawnPopup });
+    const tagSystem = createTagSystem({ state, scene, world, addCash, addReputation, addScore, refreshProgress, setStatus, spawnParticle, spawnPopup });
     const raceSystem = createRaceSystem({
         state, scene, world, audio, sharedMaterials, roadGraph,
-        getDistrictAt, getDistrictWaypointRoute: (...args) => missionSystem.getDistrictWaypointRoute(...args), distanceTo, removeMesh,
+        getDistrictAt, distanceTo, removeMesh,
         addCash, addReputation, addScore, refreshProgress, setStatus, spawnPopup, updateWanted,
     });
 
@@ -904,8 +916,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     const missionSystem = createMissionSystem({
         state, scene, sharedMaterials, pickups, roadblocks,
         audio, updateWanted, spawnPopup, setStatus, spendCash, distanceTo, addScore, addCash, addReputation, refreshProgress,
-        getNitroMax, getPoi, sampleDistrictSpawnPosition, createPickupAt, createRoadblockMesh, spawnParticle, removeMesh,
-        getDistrictTrafficStreets, getDistrictTrafficPosition,
+        getNitroMax, getPoi, anchors: world.anchors, createPickupAt, createRoadblockMesh, spawnParticle, removeMesh,
     });
     const policeSystem = createPoliceSystem({
         police, traffic, state, world, scene, sharedMaterials, roadGraph,
@@ -1020,9 +1031,15 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
 
 
     function spawnPickup() {
-        const district = chooseSpawnDistrict("pickup");
+        let district = chooseSpawnDistrict("pickup");
+        const sample = () => sampleDistrictSpawnPosition(district, district.id === "hillside", district.id !== "core");
+        let { x, z } = sample();
+        if (distanceSq(state.player.x, state.player.z, x, z) > CONFIG.pickups.despawnRadius ** 2) {
+            // Out of reach (it would be removed at once): spawn in the player's district instead.
+            district = getDistrictAt(state.player.x, state.player.z);
+            ({ x, z } = sample());
+        }
         const type = pickWeightedKey(district.pickupWeights);
-        const { x, z } = sampleDistrictSpawnPosition(district, district.id === "park", district.id !== "downtown");
         createPickupAt(type, x, z, district);
     }
 
@@ -1044,7 +1061,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     }
 
     function spawnDistrictPickup(type, districtId, x, z) {
-        const district = DISTRICTS.find((entry) => entry.id === districtId) ?? getDistrictAt(x, z);
+        const district = districtById(districtId) ?? getDistrictAt(x, z);
         const offsetX = (Math.random() - 0.5) * 4.5;
         const offsetZ = (Math.random() - 0.5) * 4.5;
         return createPickupAt(type, clamp(x + offsetX, -CONFIG.map.size / 2, CONFIG.map.size / 2), clamp(z + offsetZ, -CONFIG.map.size / 2, CONFIG.map.size / 2), district);
@@ -1057,7 +1074,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         const event = WORLD_EVENTS.find((entry) => entry.id === eventId) ?? WORLD_EVENTS[0];
         // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; Phase 6b retunes it).
         const nightBonus = state.time.phase === "night" ? 1.22 : 1;
-        const life = district.id === "harbor" ? 34 : 38;
+        const life = district.id === "docks" ? 34 : 38;
         const eventState = createWorldEventState(event, district, life, nightBonus);
         if (!eventState) return;
         scene.add(eventState.mesh);
@@ -1083,13 +1100,20 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         };
 
         if (event.kind === "convoy") {
-            const axis = Math.random() < 0.5 ? "x" : "z";
             const direction = Math.random() < 0.5 ? -1 : 1;
-            const streetOptions = getDistrictTrafficStreets(axis, district);
-            const street = streetOptions[Math.floor(Math.random() * streetOptions.length)];
-            const pos = getDistrictTrafficPosition(axis, district);
-            const x = axis === "x" ? pos : street;
-            const z = axis === "z" ? pos : street;
+            // On a straight road near the player, so it can be caught; anywhere in the district as a fallback.
+            const spot = eventSpotNear(district, (entry) => entry.axis === "x" || entry.axis === "z");
+            let axis = spot?.axis;
+            let x = spot?.x;
+            let z = spot?.z;
+            if (!spot) {
+                axis = Math.random() < 0.5 ? "x" : "z";
+                const streetOptions = getDistrictTrafficStreets(axis, district);
+                const street = streetOptions[Math.floor(Math.random() * streetOptions.length)];
+                const pos = getDistrictTrafficPosition(axis, district);
+                x = axis === "x" ? pos : street;
+                z = axis === "z" ? pos : street;
+            }
             const model = event.id === "hotVan"
                 ? { ...CAR_MODELS[3], name: "Hot Van", color: "#ff6a4f", trim: "#2b1515" }
                 : event.id === "vipConvoy"
@@ -1116,8 +1140,10 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             return mover;
         }
 
-        const allowOffroad = district.id === "park" || event.kind === "stash";
-        const { x, z } = sampleDistrictSpawnPosition(district, district.id === "park" || event.kind === "stash", allowOffroad);
+        // Stashes (and everything in Hillside Park) may lie off the road; the rest sits on a road spot near the player.
+        const offroad = district.id === "hillside" || event.kind === "stash";
+        const spot = offroad ? null : eventSpotNear(district);
+        const { x, z } = spot ?? sampleDistrictSpawnPosition(district, offroad, offroad);
         let mesh = null;
         const eventMaterial = createMaterial(event.color, {
             roughness: 0.18,
@@ -1142,7 +1168,8 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             ring.position.y = 1.5;
             mesh.add(ring);
             mesh.position.set(x, 0, z);
-            const barriers = createClosureEventBlocks(x, z);
+            // The barrier line lies across the spot's road.
+            const barriers = createClosureEventBlocks(x, z, spot ? (spot.axis === "z" ? "x" : "z") : null);
             return { mesh, x, z, baseY: 1.4, barriers, ...common };
         }
 
@@ -1186,8 +1213,35 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         return DISTRICTS[Math.floor(Math.random() * DISTRICTS.length)];
     }
 
+    /**
+     * The part of a district to spawn in: its bounds, narrowed to CONFIG.pickups.spawnRadius around the player
+     * when the player is close enough for the window to overlap it (the 640 m city would otherwise scatter
+     * pickups and events far out of reach).
+     */
+    function districtSpawnWindow(district) {
+        const bounds = districtBounds(district.id);
+        const r = CONFIG.pickups.spawnRadius;
+        const px = state.player.x;
+        const pz = state.player.z;
+        const near = {
+            minX: Math.max(bounds.minX, px - r),
+            maxX: Math.min(bounds.maxX, px + r),
+            minZ: Math.max(bounds.minZ, pz - r),
+            maxZ: Math.min(bounds.maxZ, pz + r),
+        };
+        return near.maxX - near.minX > 20 && near.maxZ - near.minZ > 20 ? near : bounds;
+    }
+
+    /** A random road spot of the district (world/anchors.js eventSpots) inside its spawn window, or null. */
+    function eventSpotNear(district, accept = () => true) {
+        const area = districtSpawnWindow(district);
+        const spots = world.anchors.eventSpots.filter((spot) => spot.district === district.id && accept(spot)
+            && spot.x >= area.minX && spot.x <= area.maxX && spot.z >= area.minZ && spot.z <= area.maxZ);
+        return spots.length ? spots[Math.floor(Math.random() * spots.length)] : null;
+    }
+
     function sampleDistrictSpawnPosition(district, preferShortcut = false, allowOffroad = false) {
-        if (preferShortcut && district.id === "park" && world.shortcutZones?.length) {
+        if (preferShortcut && district.id === "hillside" && world.shortcutZones?.length) {
             const localZones = world.shortcutZones.filter((zone) => getDistrictAt(zone.x, zone.z).id === district.id);
             if (localZones.length > 0 && Math.random() < 0.72) {
                 const zone = localZones[Math.floor(Math.random() * localZones.length)];
@@ -1198,22 +1252,25 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
             }
         }
 
+        const area = districtSpawnWindow(district);
         let x = 0;
         let z = 0;
         for (let tries = 0; tries < 30; tries += 1) {
-            const rawX = randomCoordinateForSign(district.x);
-            const rawZ = randomCoordinateForSign(district.z);
-            x = allowOffroad && Math.random() < 0.55 ? rawX : snapStreet(rawX);
-            z = allowOffroad && Math.random() < 0.55 ? rawZ : snapStreet(rawZ);
-            if (!insideBuilding(world, x, z, 1.5)) break;
+            const rawX = area.minX + Math.random() * (area.maxX - area.minX);
+            const rawZ = area.minZ + Math.random() * (area.maxZ - area.minZ);
+            if (allowOffroad && Math.random() < 0.55) {
+                x = rawX;
+                z = rawZ;
+            } else {
+                const point = snapToRoad(rawX, rawZ);
+                x = point.x;
+                z = point.z;
+            }
+            x = clamp(x, -CONFIG.map.size / 2, CONFIG.map.size / 2);
+            z = clamp(z, -CONFIG.map.size / 2, CONFIG.map.size / 2);
+            if (districtIdAt(x, z) === district.id && !insideBuilding(world, x, z, 1.5) && !harborWaterAt(x, z)) break;
         }
         return { x, z };
-    }
-
-    function randomCoordinateForSign(sign) {
-        const min = sign < 0 ? -CONFIG.map.size / 2 : 0;
-        const max = sign < 0 ? 0 : CONFIG.map.size / 2;
-        return min + Math.random() * (max - min);
     }
 
     function pickWeightedKey(weights) {
@@ -1438,13 +1495,15 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     }
 
     /** Adds district reputation and announces tier-ups (with their unlock) once. */
-    function addReputation(districtId, amount) {
+    function addReputation(rawDistrictId, amount) {
+        // Missions and data may still name an old district (downtown, park, ...): reputation is kept per new id.
+        const districtId = canonicalDistrictId(rawDistrictId);
         if (!districtId || amount <= 0) return;
         const before = reputationTier(state.reputation[districtId] ?? 0).index;
         state.reputation[districtId] = (state.reputation[districtId] ?? 0) + amount;
         const after = reputationTier(state.reputation[districtId]);
         if (after.index > before) {
-            const name = DISTRICTS.find((district) => district.id === districtId)?.name ?? districtId;
+            const name = districtById(districtId)?.name ?? districtId;
             const unlock = after.tier.unlock;
             if (unlock && !state.unlocks.includes(unlock)) {
                 state.unlocks.push(unlock);
@@ -1544,9 +1603,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     }
 
     function getDistrictAt(x, z) {
-        const sx = x < 0 ? -1 : 1;
-        const sz = z < 0 ? -1 : 1;
-        return DISTRICTS.find((district) => district.x === sx && district.z === sz) ?? DISTRICTS[0];
+        return districtById(districtIdAt(x, z)) ?? DISTRICTS[0];
     }
 
     function isInsideShortcutZone(x, z) {
@@ -1685,23 +1742,11 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
 
     function resetProfile() {
         clearProfile();
-        const fresh = createDefaultProfile(CAR_MODELS, UPGRADES);
-        state.cash = fresh.cash;
-        state.bestScore = 0;
-        state.unlockedCars = [...fresh.unlockedCars];
-        state.achievements = [];
-        state.reputation = { ...fresh.reputation };
-        state.tags = [];
-        state.unlocks = [];
-        state.look = { ...fresh.look };
+        applyProfile(state, createDefaultProfile(CAR_MODELS, UPGRADES));
         tagSystem.resetTags();
-        state.lifetime = { ...fresh.lifetime };
-        state.upgrades = { ...fresh.upgrades };
         state.upgradeVersion = (state.upgradeVersion ?? 0) + 1;
         currentLook(state);
-        state.playerModelIndex = 0;
-        state.profile = fresh;
-        replaceCarModel(playerCar, CAR_MODELS[0], sharedMaterials);
+        replaceCarModel(playerCar, CAR_MODELS[state.playerModelIndex], sharedMaterials);
         setStatus("Profil gelöscht. Neustart bereit.", 2);
         openMenu();
     }
@@ -1718,21 +1763,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (!profileDirty) return;
         profileDirty = false;
         lastProfileFlush = performance.now();
-        state.profile = {
-            version: SAVE_VERSION,
-            bestScore: Math.max(state.bestScore, Math.round(state.score)),
-            cash: Math.max(0, Math.round(state.cash)),
-            selectedCarId: CAR_MODELS[state.playerModelIndex].id,
-            unlockedCars: [...state.unlockedCars],
-            upgrades: { ...state.upgrades },
-            achievements: [...state.achievements],
-            reputation: { ...state.reputation },
-            tags: [...state.tags],
-            unlocks: [...state.unlocks],
-            look: { ...state.look },
-            contract: { id: state.contract.id, progress: state.contract.progress, claimed: state.contract.claimed },
-            lifetime: { ...state.lifetime },
-        };
+        state.profile = profileFromState(state);
         state.bestScore = state.profile.bestScore;
         saveProfile(state.profile);
     }
@@ -2033,8 +2064,9 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         array.length = 0;
     }
 
+    /** A point of interest by id: the city anchor (world/anchors.js), with its road access. */
     function getPoi(id) {
-        return POIS.find((poi) => poi.id === id);
+        return world.anchors.pois.find((poi) => poi.id === id);
     }
 
     function distanceTo(x, z) {
@@ -2065,16 +2097,27 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (axis === "x") nextZ = snapStreet(z);
         else nextX = snapStreet(x);
         if (Math.random() < 0.45) {
-            nextX = snapStreet(nextX);
-            nextZ = snapStreet(nextZ);
+            // Also onto a crossing, but only if that stays well ahead: the road spacing (75 m) could else put
+            // the block on or behind the player.
+            const crossX = axis === "x" ? snapStreet(nextX) : nextX;
+            const crossZ = axis === "x" ? nextZ : snapStreet(nextZ);
+            const dx = crossX - state.player.x;
+            const dz = crossZ - state.player.z;
+            const ahead = dx * Math.sin(state.player.rotation) + dz * Math.cos(state.player.rotation);
+            if (ahead > 0 && dx * dx + dz * dz >= ROADBLOCK_MIN_DISTANCE ** 2) {
+                nextX = crossX;
+                nextZ = crossZ;
+            }
         }
         return { x: nextX, z: nextZ, axis };
     }
 
     function isInEscapeCover(x, z) {
         if (isNearCraneCover(x, z)) return true;
+        // Under the roof of a garage bay (cover zone): out of sight.
+        if (coverAt(world, x, z)) return true;
         const district = getDistrictAt(x, z);
-        if (district.id !== "downtown" && district.id !== "industrial") return false;
+        if (district.id !== "core" && district.id !== "foundry" && district.id !== "oldtown") return false;
         for (const building of buildingsNear(world, x, z)) {
             if ((building.h ?? 0) < 12) continue;
             const edgeDx = Math.max(0, Math.abs(x - building.x) - building.hw);
@@ -2103,14 +2146,16 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     }
 
     function getHeliCoverFactor() {
+        // A garage roof hides the car from the helicopter's searchlight best.
+        if (coverAt(world, state.player.x, state.player.z)) return 0.3;
         if (isNearCraneCover(state.player.x, state.player.z)) return 0.42;
         if (isInEscapeCover(state.player.x, state.player.z)) return 0.62;
         if (state.player.inShortcut) return 0.82;
         return 1;
     }
 
-    function createClosureEventBlocks(x, z) {
-        const axis = Math.random() < 0.5 ? "x" : "z";
+    function createClosureEventBlocks(x, z, acrossAxis = null) {
+        const axis = acrossAxis ?? (Math.random() < 0.5 ? "x" : "z");
         const barriers = [];
         for (const offset of [-4.2, 0, 4.2]) {
             const bx = axis === "x" ? x + offset : x;
@@ -2150,19 +2195,14 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         if (event.axis === "x") event.x += move;
         else event.z += move;
 
-        const district = DISTRICTS.find((entry) => entry.id === event.districtId) ?? DISTRICTS[0];
-        const minX = district.x < 0 ? -CONFIG.map.size / 2 + 2 : 2;
-        const maxX = district.x < 0 ? -2 : CONFIG.map.size / 2 - 2;
-        const minZ = district.z < 0 ? -CONFIG.map.size / 2 + 2 : 2;
-        const maxZ = district.z < 0 ? -2 : CONFIG.map.size / 2 - 2;
-
-        if (event.x <= minX || event.x >= maxX) {
-            event.direction *= -1;
-            event.x = clamp(event.x, minX, maxX);
-        }
-        if (event.z <= minZ || event.z >= maxZ) {
-            event.direction *= -1;
-            event.z = clamp(event.z, minZ, maxZ);
+        const bounds = districtBounds(districtById(event.districtId)?.id ?? "core");
+        // Only the driving axis turns around: the road itself may lie on the district border.
+        const along = event.axis === "x" ? "x" : "z";
+        const min = (along === "x" ? bounds.minX : bounds.minZ) + 2;
+        const max = (along === "x" ? bounds.maxX : bounds.maxZ) - 2;
+        if (event[along] <= min || event[along] >= max) {
+            event.direction = event[along] <= min ? 1 : -1;
+            event[along] = clamp(event[along], min, max);
         }
         // The mesh follows in syncVisuals (interpolated).
         event.rotation = axisYaw(event.axis, event.direction);
@@ -2347,10 +2387,12 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         placePlayer,
         setHeat,
         setWeather,
+        spawnRoadblock,
         damagePlayer: playerSystem.damage,
         perfSnapshot,
         entityCounts,
         entities: { traffic, police, pickups, roadblocks, hazards, eventPickups },
+        roadGraph,
         playerCar,
         splats,
         effects,

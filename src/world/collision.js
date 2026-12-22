@@ -1,10 +1,11 @@
 import { CONFIG } from "../config.js";
 
 // Uniform grid: each item is registered in every cell its (margin-expanded) box touches,
-// so a lookup at (x, z) only needs the single cell containing that point.
+// so a lookup at (x, z) only needs the single cell containing that point. Offset and stride cover cell
+// indices -64..63 (+-512 m), so the 640 m city and its +-400 m sea border never alias two cells onto one key.
 const GRID_CELL = 8;
-const GRID_OFFSET = 24;
-const GRID_STRIDE = 64;
+const GRID_OFFSET = 64;
+const GRID_STRIDE = 128;
 const EMPTY_CELL = [];
 
 function gridKey(x, z) {
@@ -75,6 +76,17 @@ export function createObb({ x, z, hw, hd, yaw = 0, h = 0, type = "obb", label = 
         label,
         color,
     };
+}
+
+/** Whether a circle at (x, z) with radius r overlaps an oriented box (no push; sight and spawn checks). */
+export function circleTouchesObb(obb, x, z, r) {
+    const dx = x - obb.x;
+    const dz = z - obb.z;
+    const lx = dx * obb.cos - dz * obb.sin;
+    const lz = dx * obb.sin + dz * obb.cos;
+    const ox = lx - Math.min(obb.hw, Math.max(-obb.hw, lx));
+    const oz = lz - Math.min(obb.hd, Math.max(-obb.hd, lz));
+    return ox * ox + oz * oz < r * r;
 }
 
 const obbPush = { x: 0, z: 0, depth: 0, inside: false };

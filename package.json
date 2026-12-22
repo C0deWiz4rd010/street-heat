@@ -7,7 +7,8 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test": "node --expose-gc --max-semi-space-size=64 --min-semi-space-size=64 scripts/logic-smoke.mjs"
+    "test": "node scripts/test.mjs",
+    "test:serial": "node --expose-gc --max-semi-space-size=64 --min-semi-space-size=64 scripts/logic-smoke.mjs"
   },
   "dependencies": {
     "three": "^0.170.0"

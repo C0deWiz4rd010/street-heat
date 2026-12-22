@@ -1,11 +1,11 @@
 import { CAR_MODELS, CONFIG, POLICE_UNITS } from "../config.js";
-import { hasLineOfSight, nearestNode, nextWaypoint } from "../ai/police.js";
+import { nearestNode, nextWaypoint, seesTarget } from "../ai/police.js";
 import { clamp, distanceSq, turnToward, wrapAngle } from "../util/math.js";
 import { stepHeatDecay } from "../scoring.js";
 import { policeModelFor } from "../data/vehicles.js";
 import { addCollisionSpin, addPitSpin, vehicleRadius } from "../physics/vehicle.js";
 import { createCar } from "../vehicles.js";
-import { obstacleAt, pushOutBuildings, snapStreet } from "../world.js";
+import { coverAt, obstacleAt, pushOutBuildings, snapToRoad } from "../world/spatial.js";
 import { createBodyContact, nudgePlayer, resolveBodies } from "../world/collision.js";
 import { savePose } from "../core/loop.js";
 
@@ -157,6 +157,8 @@ export function createPoliceSystem({
         const playerSideZ = -playerVxNorm;
 
         let near = false;
+        // Under a garage roof (cover zone) only a cop in front of the open side sees the player.
+        const playerCover = coverAt(world, state.player.x, state.player.z);
         for (let iAgent = 0; iAgent < police.length; iAgent += 1) {
             const agent = police[iAgent];
             agent.cooldown = Math.max(0, agent.cooldown - dt);
@@ -168,7 +170,7 @@ export function createPoliceSystem({
             const dist = Math.sqrt(dx * dx + dz * dz);
             agent.losTimer = (agent.losTimer ?? 0) - dt;
             if (agent.losTimer <= 0) {
-                agent.los = hasLineOfSight(world, agent.x, agent.z, state.player.x, state.player.z);
+                agent.los = seesTarget(world, agent.x, agent.z, state.player.x, state.player.z, playerCover);
                 agent.losTimer = 0.2 + Math.random() * 0.1;
             }
             const unit = POLICE_UNITS[agent.unitType] ?? POLICE_UNITS.patrol;
@@ -494,18 +496,34 @@ export function createPoliceSystem({
         state.nearestPoliceId = nearestAgent ? nearestAgent.id : null;
     }
 
+    /**
+     * A road spot about `dist` m from the player. Snapping can pull a ring point back onto the player (75 m
+     * between roads), so a new angle is tried while it is too close.
+     */
+    function spawnPoint(dist) {
+        const half = CONFIG.map.size / 2;
+        const minDistance = CONFIG.police.spawnDistance * 0.7;
+        let x = 0;
+        let z = 0;
+        for (let tries = 0; tries < 8; tries += 1) {
+            const angle = Math.random() * Math.PI * 2;
+            // On the nearest road of the city (lines, alleys, the diagonal), not on a crossing of two snapped lines.
+            const point = snapToRoad(state.player.x + Math.cos(angle) * dist, state.player.z + Math.sin(angle) * dist);
+            x = clamp(point.x, -half, half);
+            z = clamp(point.z, -half, half);
+            if (Math.hypot(x - state.player.x, z - state.player.z) >= minDistance) break;
+        }
+        return { x, z };
+    }
+
     function spawnPolice(near = true, forcedUnitType = null) {
         if (police.length >= CONFIG.police.maxCount) return;
         const unitType = forcedUnitType ?? pickPoliceUnitType();
         const model = createPoliceUnitModel(unitType);
         // Spawned as the 2-draw LOD; the runtime switches near cops to full detail before the next render.
         const mesh = createCar(model, sharedMaterials, { police: true, lightbar: model.lightbar, hidden: model.hidden, lod: "low" });
-        const angle = Math.random() * Math.PI * 2;
-        const dist = near ? CONFIG.police.spawnDistance + Math.random() * 28 : CONFIG.map.size * 0.45;
-        let x = state.player.x + Math.cos(angle) * dist;
-        let z = state.player.z + Math.sin(angle) * dist;
-        x = clamp(snapStreet(x), -CONFIG.map.size / 2, CONFIG.map.size / 2);
-        z = clamp(snapStreet(z), -CONFIG.map.size / 2, CONFIG.map.size / 2);
+        const dist = near ? CONFIG.police.spawnDistance + Math.random() * 28 : CONFIG.police.farSpawnDistance;
+        const { x, z } = spawnPoint(dist);
         mesh.position.set(x, 0.37, z);
         mesh.rotation.y = Math.random() * Math.PI * 2;
         scene.add(mesh);

@@ -48,7 +48,7 @@ export function createAudioDirector() {
 
     // music
     // layerKey: mode and heat the layer gains were last set for; gains: those layer gains (also read by scheduleStep).
-    const music = { mode: "off", heat: 0, district: "downtown", step: 0, nextTime: 0, timer: null, layers: null, delay: null, layerKey: -1, gains: SILENT_LAYERS };
+    const music = { mode: "off", heat: 0, district: "core", step: 0, nextTime: 0, timer: null, layers: null, delay: null, layerKey: -1, gains: SILENT_LAYERS };
 
     function masterLevel() {
         return 1.3 * volumes.master * (muted ? 0 : 1);
@@ -435,7 +435,7 @@ export function createAudioDirector() {
         // Music follows the screen, heat and district.
         setMusicMode(musicModeFor(state.screen));
         music.heat = heat;
-        music.district = state.district?.id ?? "downtown";
+        music.district = state.district?.id ?? "core";
         updateMusicLayers(now);
     }
 
@@ -673,7 +673,7 @@ export function createAudioDirector() {
         if (g.lead > 0 && (menu ? inBar % 4 === 0 : inBar % 2 === 0)) {
             const note = LEAD_ARP[(inBar / 2) % LEAD_ARP.length | 0] ?? 0;
             // Harbor gets a softer triangle lead, the rest a bright square.
-            voice({ freq: semitoneHz(root + note, 3), type: music.district === "harbor" ? "triangle" : "square", dest: L.lead, time, length: stepLength * (menu ? 3 : 1.7), peak: 0.1, cutoff: 3200 });
+            voice({ freq: semitoneHz(root + note, 3), type: music.district === "docks" ? "triangle" : "square", dest: L.lead, time, length: stepLength * (menu ? 3 : 1.7), peak: 0.1, cutoff: 3200 });
         }
     }
 

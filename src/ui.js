@@ -4,7 +4,7 @@ import { clamp } from "./util/math.js";
 import { minimapArrowAngle, worldToMinimap } from "./util/minimap.js";
 import { maxHealth, nitroCapacity } from "./economy.js";
 import { REPUTATION_TIERS } from "./config.js";
-import { ACHIEVEMENTS, COMBO_TIERS, CONFIG, CAR_MODELS, CONTRACTS, POIS, UPGRADES } from "./config.js";
+import { ACHIEVEMENTS, COMBO_TIERS, CONFIG, CAR_MODELS, CONTRACTS, UPGRADES } from "./config.js";
 import { profiler } from "./core/profiler.js";
 import { setAttr, setClass, setClassName, setHTML, setHidden, setNumber, setOpacity, setScaleX, setText } from "./ui/dom.js";
 
@@ -476,7 +476,7 @@ export function renderHud(ui, state, view, dt) {
         hud.timer = force ? 0 : Math.min(hud.timer - HUD_INTERVAL, HUD_INTERVAL);
         hud.ticks += 1;
         const selectedCar = CAR_MODELS[state.playerModelIndex];
-        renderHudText(ui, state, hud, selectedCar);
+        renderHudText(ui, state, hud, selectedCar, view.world.pointsOfInterest);
         renderTacho(ui, state, selectedCar, hud);
         if (state.screen === "menu") renderProfileHud(ui, state, hud);
         if (state.screen === "garage") renderGarageHud(ui, state, hud);
@@ -498,7 +498,7 @@ export function renderHud(ui, state, view, dt) {
     setClass(ui.garagePanel, "show", state.screen === "garage");
 }
 
-function renderHudText(ui, state, hud, selectedCar) {
+function renderHudText(ui, state, hud, selectedCar, pois) {
     const player = state.player;
     const keys = hud.keys;
     setNumber(ui.score, Math.round(state.score), formatInt);
@@ -537,7 +537,7 @@ function renderHudText(ui, state, hud, selectedCar) {
     setNumber(ui.driftValue, Math.round(combo.driftScore));
     setClass(ui.driftChip, "live", player.drift > 0);
 
-    const nearest = nearestPoi(player, hud.nearest);
+    const nearest = nearestPoi(pois, player, hud.nearest);
     const poiDistance = Math.round(nearest.distance);
     if (keyChanged(keys.poi, nearest.poi, poiDistance)) setText(ui.nearestPoi, `${nearest.poi.name} | ${poiDistance} m`);
     renderMissionHud(ui, state, keys);
@@ -903,7 +903,9 @@ function renderGarageHud(ui, state, hud) {
         `;
     }).join(""));
 
-    setHTML(ui.upgradeList, Object.entries(UPGRADES).map(([id, upgrade]) => {
+    // Car Mastery: upgrades belong to the selected car (state.upgrades is that car's entry).
+    const tunedCar = CAR_MODELS[state.playerModelIndex] ?? CAR_MODELS[0];
+    setHTML(ui.upgradeList, `<h3>Tuning: ${tunedCar.name}</h3>` + Object.entries(UPGRADES).map(([id, upgrade]) => {
         const level = state.upgrades[id] ?? 0;
         const capped = level >= upgrade.max;
         const cost = getUpgradeCost(id, level, upgrade);
@@ -988,6 +990,78 @@ function renderDebug(ui, state) {
 const mapFrame = { cx: 0, cy: 0, scale: 1, width: 0, height: 0, px: 0, pz: 0, rotation: 0 };
 // Scratch point for the projection (the HUD must not allocate).
 const mapPoint = { x: 0, y: 0 };
+// Minimap base layer: the generated city drawn once into an offscreen canvas at MAP_BASE_PPM pixels per metre
+// (district tints, water, parks, roads by class, buildings); each tick copies the player's window out of it.
+const MAP_BASE_PPM = 1.5;
+let mapBase = null;
+
+function minimapBase(world) {
+    if (mapBase && mapBase.world === world) return mapBase;
+    const city = world.city;
+    if (!city) return null;
+    const extent = city.half + city.edge;
+    const size = Math.ceil(extent * 2 * MAP_BASE_PPM);
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    const px = (value) => (value + extent) * MAP_BASE_PPM;
+    const fillRect = (r) => ctx.fillRect(px(r.minX), px(r.minZ), (r.maxX - r.minX) * MAP_BASE_PPM, (r.maxZ - r.minZ) * MAP_BASE_PPM);
+    const colors = Object.fromEntries((world.districts ?? []).map((district) => [district.id, district.color]));
+    for (const block of city.blocks) {
+        const green = block.kind === "park" || block.kind === "lake" || block.kind === "forest" || block.kind === "villa";
+        ctx.fillStyle = green ? "rgba(120,200,108,0.2)" : districtTint(colors[block.district] ?? "#6ec3ff");
+        fillRect(block);
+    }
+    ctx.fillStyle = "rgba(60,140,190,0.45)";
+    for (const water of city.water) fillRect(water);
+    for (const lake of city.lakes) {
+        ctx.beginPath();
+        ctx.arc(px(lake.x), px(lake.z), lake.radius * MAP_BASE_PPM, 0, Math.PI * 2);
+        ctx.fill();
+    }
+    ctx.fillStyle = "rgba(255,255,255,0.11)";
+    for (const building of city.buildings) {
+        ctx.fillRect(px(building.x - building.w / 2), px(building.z - building.d / 2), building.w * MAP_BASE_PPM, building.d * MAP_BASE_PPM);
+    }
+    ctx.lineCap = "butt";
+    for (const road of city.roads) {
+        ctx.strokeStyle = road.class === "alley" ? "rgba(255,255,255,0.12)" : road.class === "boulevard" ? "rgba(255,255,255,0.3)" : "rgba(255,255,255,0.22)";
+        ctx.lineWidth = Math.max(1, road.width * MAP_BASE_PPM * 0.7);
+        ctx.beginPath();
+        ctx.moveTo(px(road.ax), px(road.az));
+        ctx.lineTo(px(road.bx), px(road.bz));
+        ctx.stroke();
+    }
+    mapBase = { world, canvas, extent, size };
+    return mapBase;
+}
+
+/** Copies the part of the base layer under the minimap (clipped to the base canvas) in one drawImage. */
+function drawMinimapBase(ctx, world, width, height) {
+    const base = minimapBase(world);
+    if (!base) return;
+    const metresX = width / mapFrame.scale;
+    const metresZ = height / mapFrame.scale;
+    let minX = mapFrame.px - metresX / 2;
+    let minZ = mapFrame.pz - metresZ / 2;
+    let maxX = minX + metresX;
+    let maxZ = minZ + metresZ;
+    const dx0 = Math.max(0, (-base.extent - minX) * mapFrame.scale);
+    const dz0 = Math.max(0, (-base.extent - minZ) * mapFrame.scale);
+    minX = Math.max(minX, -base.extent);
+    minZ = Math.max(minZ, -base.extent);
+    maxX = Math.min(maxX, base.extent);
+    maxZ = Math.min(maxZ, base.extent);
+    if (maxX <= minX || maxZ <= minZ) return;
+    ctx.drawImage(
+        base.canvas,
+        (minX + base.extent) * MAP_BASE_PPM, (minZ + base.extent) * MAP_BASE_PPM, (maxX - minX) * MAP_BASE_PPM, (maxZ - minZ) * MAP_BASE_PPM,
+        dx0, dz0, (maxX - minX) * mapFrame.scale, (maxZ - minZ) * mapFrame.scale,
+    );
+}
+
 // District tint strings ("#rrggbb22"), built once per colour.
 const tintCache = new Map();
 
@@ -1042,30 +1116,8 @@ function renderMinimap(ui, state, view) {
     ctx.fillStyle = tok("map-bg", "#091017");
     ctx.fillRect(0, 0, width, height);
 
-    // District quadrant tints
-    const districts = world.districts ?? [];
-    const quarter = CONFIG.map.size / 4;
-    const half = quarter * mapFrame.scale;
-    for (let i = 0; i < districts.length; i += 1) {
-        const district = districts[i];
-        projectMapPoint(district.x * quarter, district.z * quarter);
-        ctx.fillStyle = districtTint(district.color);
-        ctx.fillRect(mapPoint.x - half, mapPoint.y - half, half * 2, half * 2);
-    }
-
-    // Street grid: one path, one stroke.
-    ctx.strokeStyle = "rgba(255,255,255,0.09)";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    const streets = CONFIG.map.streets;
-    for (let i = 0; i < streets.length; i += 1) {
-        projectMapPoint(streets[i], streets[i]);
-        ctx.moveTo(mapPoint.x, 0);
-        ctx.lineTo(mapPoint.x, height);
-        ctx.moveTo(0, mapPoint.y);
-        ctx.lineTo(width, mapPoint.y);
-    }
-    ctx.stroke();
+    // The city (district tints, water, parks, roads, buildings) from the cached base layer: one drawImage.
+    drawMinimapBase(ctx, world, width, height);
 
     const zones = world.scannerZones ?? [];
     for (let i = 0; i < zones.length; i += 1) drawMapScannerZone(ctx, zones[i]);
@@ -1235,11 +1287,11 @@ function distanceTo(player, target) {
 }
 
 /** Nearest POI into `out` ({ poi, distance }), no allocation. */
-function nearestPoi(player, out) {
-    let best = POIS[0];
+function nearestPoi(pois, player, out) {
+    let best = pois[0];
     let bestD = Infinity;
-    for (let i = 0; i < POIS.length; i += 1) {
-        const poi = POIS[i];
+    for (let i = 0; i < pois.length; i += 1) {
+        const poi = pois[i];
         const dx = player.x - poi.x;
         const dz = player.z - poi.z;
         const distanceSq = dx * dx + dz * dz;

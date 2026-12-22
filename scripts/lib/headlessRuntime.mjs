@@ -156,7 +156,7 @@ export async function createHeadlessRuntime({ seed = HEADLESS_SEED, tier = "high
     const THREE = await import("three");
     const { QUALITY_CHOICES, QUALITY_LEVELS } = await import("../../src/render/quality.js");
     const { createLights, createSceneAndCamera, createSharedMaterials } = await import("../../src/core/sceneSetup.js");
-    const { createWorld } = await import("../../src/world.js");
+    const { createWorld } = await import("../../src/world/build.js");
     const { createInitialState } = await import("../../src/state.js");
     const { createGameRuntime } = await import("../../src/systems.js");
     const { createFakeInput, weaveInput } = await import("../../src/core/fakeInput.js");

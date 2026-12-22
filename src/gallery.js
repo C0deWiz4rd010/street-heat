@@ -48,7 +48,7 @@ export function createGallery({ renderer, sharedMaterials }) {
         seed = (seed * 16807) % 2147483647;
         return seed / 2147483647;
     };
-    const civilians = Object.keys(CIVILIAN_TYPES).map((typeId) => ({ model: buildCivilian(typeId, "downtown", rng), options: {} }));
+    const civilians = Object.keys(CIVILIAN_TYPES).map((typeId) => ({ model: buildCivilian(typeId, "core", rng), options: {} }));
     rows.push({ label: "Zivil", models: civilians.slice(0, 8) });
     rows.push({ label: "Zivil", models: civilians.slice(8) });
 

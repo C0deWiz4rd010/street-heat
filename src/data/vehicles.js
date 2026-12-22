@@ -4,6 +4,8 @@
 // Coordinates: x = across the car, y = up, z = along the car (+z is the front). Fractions are relative to the
 // model's length (L) or width (W); `height` values are metres above the body's top edge.
 
+import { canonicalDistrictId } from "../config.js";
+
 export const BODY_ARCHETYPES = {
     coupe: {
         id: "coupe",
@@ -213,13 +215,15 @@ export const SHOWCASE_OVERRIDES = [
 ];
 
 // ---------------------------------------------------------------------------------------------------
-// Civilian traffic. Streets are 5.4 m wide, so nothing is wider than 2.3 m; buses and trucks are only long.
+// Civilian traffic. Alleys are 5 m wide, so nothing is wider than 2.3 m; buses and trucks are only long.
+// Palettes and fleets are keyed by the Phase 4b district ids (core, foundry, hillside, docks, oldtown).
 
 export const PALETTES = {
-    downtown: ["#16181d", "#c8ccd2", "#8e1f2c", "#1d2f4f", "#e8e6e0", "#3a3f48"],
-    industrial: ["#c9622b", "#d9a42a", "#6b747d", "#8a5a34", "#c4b09a", "#3b4046"],
-    park: ["#4f8a52", "#e8dcc0", "#9ec7d9", "#f0b6c4", "#a8c97a", "#d99a5b"],
-    harbor: ["#1c3a5e", "#2f7f8f", "#e9edf0", "#c8362c", "#6f8ea5", "#d2a24a"],
+    core: ["#16181d", "#c8ccd2", "#8e1f2c", "#1d2f4f", "#e8e6e0", "#3a3f48"],
+    foundry: ["#c9622b", "#d9a42a", "#6b747d", "#8a5a34", "#c4b09a", "#3b4046"],
+    hillside: ["#4f8a52", "#e8dcc0", "#9ec7d9", "#f0b6c4", "#a8c97a", "#d99a5b"],
+    docks: ["#1c3a5e", "#2f7f8f", "#e9edf0", "#c8362c", "#6f8ea5", "#d2a24a"],
+    oldtown: ["#6b2d2a", "#d8c7a4", "#2f4a3a", "#8c6a3f", "#e3d9c6", "#4a3b52"],
     taxi: ["#ffc23e", "#ffb300"],
     limo: ["#0e1014", "#1a1d24", "#f2f2f2"],
     bus: ["#2d6cb0", "#c8362c", "#3c8f5a", "#e7b43a"],
@@ -248,10 +252,11 @@ export const CIVILIAN_TYPES = {
 
 // Weighted fleets per district: who you meet where.
 export const DISTRICT_FLEETS = {
-    downtown: [["taxi", 4], ["sedan", 4], ["hatchback", 3], ["limo", 2], ["bus", 1], ["scooter", 2], ["newsVan", 1]],
-    industrial: [["boxTruck", 3], ["dumpTruck", 2], ["pickup", 4], ["tow", 1], ["serviceVan", 3], ["sedan", 1]],
-    park: [["wagon", 4], ["iceCream", 1], ["hatchback", 3], ["scooter", 1], ["minibus", 1], ["pickup", 1]],
-    harbor: [["pickup", 3], ["wagon", 2], ["minibus", 2], ["boxTruck", 2], ["sedan", 1], ["serviceVan", 1]],
+    core: [["taxi", 4], ["sedan", 4], ["hatchback", 3], ["limo", 2], ["bus", 1], ["scooter", 2], ["newsVan", 1]],
+    foundry: [["boxTruck", 3], ["dumpTruck", 2], ["pickup", 4], ["tow", 1], ["serviceVan", 3], ["sedan", 1]],
+    hillside: [["wagon", 4], ["iceCream", 1], ["hatchback", 3], ["scooter", 1], ["minibus", 1], ["pickup", 1]],
+    docks: [["pickup", 3], ["wagon", 2], ["minibus", 2], ["boxTruck", 2], ["sedan", 1], ["serviceVan", 1]],
+    oldtown: [["hatchback", 4], ["scooter", 3], ["taxi", 2], ["sedan", 2], ["serviceVan", 1], ["wagon", 1]],
 };
 
 function pickFrom(list, rng) {
@@ -271,7 +276,7 @@ export function shadeColor(hex, factor) {
  * `rng` returns [0, 1) and can be seeded for tests.
  */
 export function pickCivilian(districtId, rng = Math.random) {
-    const fleet = DISTRICT_FLEETS[districtId] ?? DISTRICT_FLEETS.downtown;
+    const fleet = DISTRICT_FLEETS[canonicalDistrictId(districtId)] ?? DISTRICT_FLEETS.core;
     let roll = rng() * fleet.reduce((sum, [, weight]) => sum + weight, 0);
     let typeId = fleet[fleet.length - 1][0];
     for (const [id, weight] of fleet) {
@@ -287,7 +292,7 @@ export function pickCivilian(districtId, rng = Math.random) {
 /** Builds one civilian vehicle of a given type: palette colour, roof extras, light and wheel styles. */
 export function buildCivilian(typeId, districtId, rng = Math.random) {
     const type = CIVILIAN_TYPES[typeId];
-    const palette = PALETTES[type.palette ?? districtId] ?? PALETTES.downtown;
+    const palette = PALETTES[type.palette ?? canonicalDistrictId(districtId)] ?? PALETTES.core;
     const base = pickFrom(palette, rng);
     const color = shadeColor(base, 0.92 + rng() * 0.16);
     const features = [...(type.features ?? [])];

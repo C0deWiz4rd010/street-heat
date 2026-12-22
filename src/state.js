@@ -1,7 +1,82 @@
 import { CAR_MODELS, CONTRACTS, DISTRICTS, UPGRADES, WEATHER_MODES } from "./config.js";
-import { createDefaultProfile, loadProfile } from "./save.js";
+import { SAVE_VERSION, emptyUpgrades, loadProfile } from "./save.js";
+import { SETTINGS_VERSION } from "./settings.js";
 import { NIGHT_SECONDS, nightLabel } from "./systems/night.js";
-import { resolveLook } from "./data/looks.js";
+import { normalizeLook, resolveLook } from "./data/looks.js";
+
+/** Id of the car the player drives (falls back to the first car for an out-of-range index). */
+export function selectedCarId(state) {
+    return (CAR_MODELS[state.playerModelIndex] ?? CAR_MODELS[0]).id;
+}
+
+/** The selected car's entry of a per-car map, created on first use. */
+function carEntry(map, id, make) {
+    return map[id] ?? (map[id] = make());
+}
+
+/**
+ * Car Mastery (Save v5): upgrades and looks are kept per car in state.carUpgrades / state.carLooks.
+ * state.upgrades and state.look stay the read and write path for all game code and always mean the selected
+ * car's entry, so deriveSpec, the garage and the tuning parts follow a car switch without extra wiring.
+ */
+function defineCarAccessors(state) {
+    Object.defineProperty(state, "upgrades", {
+        enumerable: true,
+        configurable: true,
+        get() { return carEntry(this.carUpgrades, selectedCarId(this), () => emptyUpgrades(UPGRADES)); },
+        set(value) { this.carUpgrades[selectedCarId(this)] = value; },
+    });
+    Object.defineProperty(state, "look", {
+        enumerable: true,
+        configurable: true,
+        get() { return carEntry(this.carLooks, selectedCarId(this), () => normalizeLook()); },
+        set(value) { this.carLooks[selectedCarId(this)] = value; },
+    });
+    return state;
+}
+
+const copyEach = (map) => Object.fromEntries(Object.entries(map).map(([id, value]) => [id, { ...value }]));
+
+/** Writes a loaded (sanitized) profile into the state: start-up and "Profil löschen" share this. */
+export function applyProfile(state, profile) {
+    state.profile = profile;
+    state.cash = profile.cash;
+    state.bestScore = profile.bestScore;
+    state.playerModelIndex = Math.max(0, CAR_MODELS.findIndex((car) => car.id === profile.selectedCarId));
+    state.unlockedCars = [...profile.unlockedCars];
+    state.carUpgrades = copyEach(profile.upgrades);
+    state.carLooks = copyEach(profile.looks);
+    state.unlocks = [...profile.unlocks];
+    state.reputation = { ...profile.rep };
+    state.districtUnlocks = { jobs: [...profile.districtUnlocks.jobs], hideouts: [...profile.districtUnlocks.hideouts] };
+    state.medals = copyEach(profile.medals);
+    state.tags = [...profile.tags];
+    state.achievements = [...profile.achievements];
+    state.lifetime = { ...profile.lifetime };
+    return state;
+}
+
+/** The v5 profile to store for the current state (persistProfile/flushProfile). */
+export function profileFromState(state) {
+    return {
+        version: SAVE_VERSION,
+        cash: Math.max(0, Math.round(state.cash)),
+        bestScore: Math.max(state.bestScore, Math.round(state.score)),
+        unlockedCars: [...state.unlockedCars],
+        selectedCarId: selectedCarId(state),
+        upgrades: copyEach(state.carUpgrades),
+        looks: copyEach(state.carLooks),
+        unlocks: [...state.unlocks],
+        rep: { ...state.reputation },
+        districtUnlocks: { jobs: [...state.districtUnlocks.jobs], hideouts: [...state.districtUnlocks.hideouts] },
+        medals: copyEach(state.medals),
+        tags: [...state.tags],
+        contract: { id: state.contract.id, progress: state.contract.progress, claimed: state.contract.claimed },
+        achievements: [...state.achievements],
+        lifetime: { ...state.lifetime },
+        settingsVersion: SETTINGS_VERSION,
+    };
+}
 
 /**
  * The resolved look (option objects) of state.look and state.unlocks, cached in state.resolvedLook and only
@@ -20,21 +95,11 @@ export function currentLook(state) {
 
 export function createInitialState() {
     const profile = loadProfile(CAR_MODELS, UPGRADES);
-    const playerModelIndex = Math.max(0, CAR_MODELS.findIndex((car) => car.id === profile.selectedCarId));
-    return {
+    const state = {
         score: 0,
-        bestScore: Math.max(profile.bestScore, loadLegacyBestScore()),
-        cash: profile.cash,
         running: true,
         paused: true,
         screen: "menu",
-        playerModelIndex,
-        unlockedCars: [...profile.unlockedCars],
-        achievements: [...profile.achievements],
-        reputation: { ...profile.reputation },
-        tags: [...profile.tags],
-        unlocks: [...profile.unlocks],
-        look: { ...profile.look },
         // Cached resolveLook(look, unlocks), see currentLook().
         resolvedLook: null,
         lookCache: null,
@@ -43,8 +108,6 @@ export function createInitialState() {
         // Bench/tests: freezes police, pickup, roadblock and event spawns (steady-state allocation scenario).
         spawnsFrozen: false,
         race: null,
-        lifetime: { ...profile.lifetime },
-        profile,
         player: {
             x: 0,
             z: 0,
@@ -139,7 +202,6 @@ export function createInitialState() {
             completed: false,
             claimed: profile.contract?.claimed ?? false,
         },
-        upgrades: { ...createDefaultProfile(CAR_MODELS, UPGRADES).upgrades, ...profile.upgrades },
         stats: {
             pickups: 0,
             missions: 0,
@@ -237,12 +299,5 @@ export function createInitialState() {
         policeAssignments: {},
         policeAssignmentTimer: 0,
     };
-}
-
-function loadLegacyBestScore() {
-    try {
-        return Number(window.localStorage.getItem("neon-pursuit-best") || 0);
-    } catch {
-        return 0;
-    }
+    return defineCarAccessors(applyProfile(state, profile));
 }

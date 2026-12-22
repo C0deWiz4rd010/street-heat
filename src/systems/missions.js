@@ -1,11 +1,15 @@
 import { BOSS_MISSIONS, MISSION_CHAINS, MISSION_MODIFIERS, resolveMission } from "../data/missions.js";
-import { CAR_MODELS, CONFIG, DISTRICTS, POIS } from "../config.js";
+import { CAR_MODELS, CONFIG, DISTRICTS, districtById } from "../config.js";
+import { districtBounds } from "../world/cityGen.js";
+import { anchorsOfKind, legacyPoint, legacyPoints } from "../world/anchors.js";
 import { axisYaw, clamp, distanceSq } from "../util/math.js";
 import { createCar } from "../vehicles.js";
 import { savePose } from "../core/loop.js";
 import { REPUTATION_GAINS } from "../config.js";
 
-const DISTRICT_MISSION_POINTS = {
+// Checkpoint and hot-drop points, still on the old 128 m map until Phase 6c: missionPointsFor() moves them to
+// the nearest mission anchors of the new districts (world/anchors.js legacyPoints), keeping their names.
+export const DISTRICT_MISSION_POINTS = {
     downtown: [
         { name: "Skyline Nord", x: 41, z: 47 },
         { name: "Bankpassage", x: 16, z: 38 },
@@ -33,6 +37,53 @@ const DISTRICT_MISSION_POINTS = {
 };
 
 const MISSION_DISTRICT_ORDER = ["downtown", "industrial", "park", "harbor"];
+
+// The harbour blockade's two barriers (old map; remapped to straight road sites in the Docks).
+export const BLOCKADE_POINTS = [{ name: "Dock Gap", x: -47, z: -26 }, { name: "Gate Split", x: -26, z: -47 }];
+// The armored transporter starts on the Foundry road site nearest the player, at least this far (m) away.
+const TRANSPORTER_MIN_DISTANCE = 40;
+// Mission pickups lie on the district's road spots in this distance band (m) around the player.
+const MISSION_PICKUP_RANGE = [25, 170];
+
+// The 640 m city is five times the old map (Phase 4b): a mission's timer is at least the grid distance of its
+// legs at MISSION_PACE m/s plus MISSION_SLACK s; a time attack keeps TIME_ATTACK_FLOOR of that.
+export const MISSION_PACE = 10;
+const MISSION_SLACK = 10;
+const TIME_ATTACK_FLOOR = 0.8;
+// The armored transporter: hacking (4.5 s) and catching up with it.
+const TRANSPORTER_EXTRA = 20;
+
+/** Length of a polyline in grid metres (|dx| + |dz| per leg: the city's roads run on a grid). */
+export function gridLength(points) {
+    let sum = 0;
+    for (let i = 1; i < points.length; i += 1) sum += Math.abs(points[i].x - points[i - 1].x) + Math.abs(points[i].z - points[i - 1].z);
+    return sum;
+}
+
+/** `points` in nearest-neighbour order from `start` (a short tour for the pickup missions). */
+function tourFrom(start, points) {
+    const left = points.slice();
+    const tour = [];
+    let x = start.x;
+    let z = start.z;
+    while (left.length) {
+        let best = 0;
+        for (let i = 1; i < left.length; i += 1) if (Math.hypot(left[i].x - x, left[i].z - z) < Math.hypot(left[best].x - x, left[best].z - z)) best = i;
+        const next = left.splice(best, 1)[0];
+        tour.push(next);
+        x = next.x;
+        z = next.z;
+    }
+    return tour;
+}
+
+/**
+ * Mission data (chains, points) is still keyed by the old district ids until Phase 6c: a lookup by a new id
+ * (core, foundry, hillside, docks) falls back to the old key of that district.
+ */
+function byDistrict(table, districtId) {
+    return table[districtId] ?? table[districtById(districtId)?.legacyId];
+}
 const CHAIN_LENGTH = 3;
 // A boss comes as an extra stage after every second finished chain (GP-DEAD-MISSIONS): it no longer
 // replaces a chain step, so every chain entry (Foundry Grab, Breakwater Exit) is reachable.
@@ -69,11 +120,9 @@ export function createMissionSystem({
     addReputation,
     refreshProgress,
     getPoi,
+    anchors,
     pickups,
-    sampleDistrictSpawnPosition,
     createPickupAt,
-    getDistrictTrafficStreets,
-    getDistrictTrafficPosition,
     sharedMaterials,
     scene,
     createRoadblockMesh,
@@ -82,6 +131,21 @@ export function createMissionSystem({
     removeMesh,
 }) {
     let missionBoss = null;
+    let missionPickups = [];
+    const missionPointCache = new Map();
+
+    /**
+     * Checkpoint and hot-drop points of a district: the old table remapped onto the mission anchors (distinct
+     * anchors, old names), or the district's own anchors where no old table exists (Old Town).
+     */
+    function missionPointsFor(districtId) {
+        const id = districtById(districtId)?.id ?? districtId;
+        if (!missionPointCache.has(id)) {
+            const legacy = byDistrict(DISTRICT_MISSION_POINTS, id);
+            missionPointCache.set(id, legacy ? legacyPoints(anchors, legacy, "missionPoint") : anchorsOfKind(anchors, "missionPoint", id).slice(0, 4));
+        }
+        return missionPointCache.get(id);
+    }
 
     /** New run: the schedule starts at the first downtown mission. */
     function start() {
@@ -108,7 +172,7 @@ export function createMissionSystem({
         const missionConfig = bossMission
             ? resolveMission(BOSS_MISSIONS[slot.bossIndex], stage, missionHelpers(baseDistrictId))
             : buildMissionConfig(stage, baseDistrictId, chainStage);
-        const missionDistrict = DISTRICTS.find((district) => district.id === (missionConfig.districtId ?? baseDistrictId)) ?? DISTRICTS[0];
+        const missionDistrict = districtById(missionConfig.districtId ?? baseDistrictId) ?? DISTRICTS[0];
         state.mission.stage = stage;
         applyMissionModifier(missionConfig, chainStage, bossMission, options.keepModifier);
         state.mission.progress = 0;
@@ -146,10 +210,36 @@ export function createMissionSystem({
         };
 
         if (missionConfig.route?.length) state.mission.to = missionConfig.route[0];
-        if (missionConfig.pickupSeed) seedMissionDistrictPickups(missionDistrict, missionConfig.pickupSeed);
+        // A pickup mission seeds at least as many pickups as it asks for.
+        missionPickups = missionConfig.pickupSeed ? seedMissionDistrictPickups(missionDistrict, Math.max(missionConfig.pickupSeed, missionConfig.target), stage) : [];
         if (missionConfig.minimumHeat) updateWanted(Math.max(state.wanted.level, missionConfig.minimumHeat));
         if (missionConfig.bossType) spawnMissionBoss(missionConfig, missionDistrict);
+        applyTravelFloor();
         updateMissionBonusProgress();
+    }
+
+    /** Seconds the mission's legs take at MISSION_PACE (0 for a pursuit: it has no place). */
+    function travelSeconds() {
+        const mission = state.mission;
+        const start = state.player;
+        if (mission.type === "delivery" || mission.type === "heist") return gridLength([start, mission.from, mission.to]) / MISSION_PACE;
+        if (mission.type === "checkpoint") return gridLength([start, ...mission.route]) / MISSION_PACE;
+        if (mission.type === "escape") return gridLength([start, mission.to]) / MISSION_PACE;
+        if (mission.type === "pickup") return gridLength([start, ...tourFrom(start, missionPickups)]) / MISSION_PACE;
+        if (mission.type === "bossArmored") return gridLength([start, mission.from, mission.to]) / MISSION_PACE + TRANSPORTER_EXTRA;
+        if (mission.type === "bossHeli") return Math.max(missionBoss.maxSurviveTime, gridLength([start, mission.to]) / MISSION_PACE);
+        if (mission.type === "bossBlockade") return gridLength([start, ...missionBoss.checkpoints, getPoi("safehouse")]) / MISSION_PACE;
+        return 0;
+    }
+
+    /** Raises the timer to the travel floor of the 640 m city (never lowers it). */
+    function applyTravelFloor() {
+        const seconds = travelSeconds();
+        if (seconds <= 0) return;
+        const floor = Math.ceil((seconds + MISSION_SLACK) * (state.modifiers.timeAttack ? TIME_ATTACK_FLOOR : 1));
+        if (floor <= state.mission.timer) return;
+        state.mission.timer = floor;
+        state.mission.startTimer = floor;
     }
 
     function failMission() {
@@ -274,16 +364,23 @@ export function createMissionSystem({
     }
 
     function missionHelpers(districtId) {
-        const district = DISTRICTS.find((entry) => entry.id === districtId) ?? DISTRICTS[0];
+        const district = districtById(districtId) ?? DISTRICTS[0];
+        // Old-map places of one mission land on distinct anchors (a delivery never starts at its drop).
+        const used = new Set();
         return {
             getPoi,
             anchor: () => createDistrictAnchor(district),
             route: (count) => getDistrictWaypointRoute(districtId, count, state.mission.stage),
+            legacy: (spec) => {
+                const anchor = legacyPoint(anchors, spec.x, spec.z, "missionPoint", { exclude: used });
+                used.add(anchor.id);
+                return { ...anchor, name: spec.name ?? anchor.name };
+            },
         };
     }
 
     function buildMissionConfig(stage, districtId, chainStage) {
-        const chain = MISSION_CHAINS[districtId] ?? MISSION_CHAINS.downtown;
+        const chain = byDistrict(MISSION_CHAINS, districtId) ?? MISSION_CHAINS.downtown;
         return resolveMission(chain[chainStage] ?? chain[0], stage, missionHelpers(districtId));
     }
 
@@ -310,16 +407,14 @@ export function createMissionSystem({
         return config;
     }
 
+    /** The district's hub: its mission anchor nearest the district centre. */
     function createDistrictAnchor(district) {
-        return {
-            name: `${district.name} Zone`,
-            x: district.x * CONFIG.map.size * 0.3,
-            z: district.z * CONFIG.map.size * 0.3,
-        };
+        const hub = anchorsOfKind(anchors, "missionPoint", district.id)[0];
+        return { ...hub, name: `${district.name} Zone` };
     }
 
     function getDistrictWaypointRoute(districtId, count, stage) {
-        const points = DISTRICT_MISSION_POINTS[districtId] ?? DISTRICT_MISSION_POINTS.downtown;
+        const points = missionPointsFor(districtId);
         const route = [];
         for (let index = 0; index < count; index += 1) {
             const point = points[(stage + index) % points.length];
@@ -328,17 +423,48 @@ export function createMissionSystem({
         return route;
     }
 
-    function seedMissionDistrictPickups(district, count) {
+    /**
+     * Mission pickups on the district's road spots (world/anchors.js eventSpots) within MISSION_PICKUP_RANGE of
+     * the player, else the nearest spots. Returns the pickups it created.
+     */
+    function seedMissionDistrictPickups(district, count, stage) {
         const preferred = Object.entries(district.pickupWeights ?? {})
             .sort((left, right) => right[1] - left[1])
             .map(([key]) => key)
             .filter((type) => type !== "intel");
-        for (let index = 0; index < count; index += 1) {
-            if (pickups.length >= CONFIG.pickups.maxCount + 4) break;
-            const type = preferred[index % preferred.length] ?? "cash";
-            const { x, z } = sampleDistrictSpawnPosition(district, district.id === "park", district.id !== "downtown");
-            createPickupAt(type, x, z, district);
+        const spots = pickupSpots(district, count);
+        const created = [];
+        // Make room: the pickups farthest from the player give way to the mission's own.
+        const limit = CONFIG.pickups.maxCount + 4;
+        while (pickups.length && pickups.length + spots.length > limit) {
+            let far = 0;
+            for (let i = 1; i < pickups.length; i += 1) {
+                if (distanceTo(pickups[i].x, pickups[i].z) > distanceTo(pickups[far].x, pickups[far].z)) far = i;
+            }
+            pickups.splice(far, 1);
         }
+        for (let index = 0; index < spots.length; index += 1) {
+            if (pickups.length >= limit) break;
+            const type = preferred[index % preferred.length] ?? "cash";
+            const pickup = createPickupAt(type, spots[index].x, spots[index].z, district);
+            if (!pickup) continue;
+            // Kept while this stage runs, however far away (systems.js updatePickups).
+            pickup.missionStage = stage;
+            created.push(pickup);
+        }
+        return created;
+    }
+
+    function pickupSpots(district, count) {
+        const [near, far] = MISSION_PICKUP_RANGE;
+        const spots = anchorsOfKind(anchors, "eventSpot", district.id).map((spot) => ({ spot, d: distanceTo(spot.x, spot.z) }));
+        const band = spots.filter((entry) => entry.d >= near && entry.d <= far);
+        for (let i = band.length - 1; i > 0; i -= 1) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [band[i], band[j]] = [band[j], band[i]];
+        }
+        const rest = spots.filter((entry) => !band.includes(entry)).sort((left, right) => left.d - right.d);
+        return [...band, ...rest].slice(0, count).map((entry) => entry.spot);
     }
 
     function updateMissionBonusProgress() {
@@ -381,17 +507,18 @@ export function createMissionSystem({
         state.mission.riskLevel = nextTier;
         state.mission.turnInReady = false;
         state.mission.cashoutMultiplier = 1 + nextTier * 0.35;
-        state.mission.timer += 10 + nextTier * 2;
         updateWanted(Math.min(5, state.wanted.level + 1));
         const nextTarget = chooseHotDropTarget(state.mission.districtId, state.mission.to);
+        // Enough time to reach the next drop in the 640 m city.
+        const travel = nextTarget ? gridLength([state.player, nextTarget]) / MISSION_PACE + 4 : 0;
+        state.mission.timer += Math.max(10 + nextTier * 2, travel);
         if (nextTarget) state.mission.to = nextTarget;
         setStatus(`Hot Drop verlängert. Multiplikator x${state.mission.cashoutMultiplier.toFixed(2)}. Heat steigt.`, 2.2);
         audio?.upgrade();
     }
 
     function chooseHotDropTarget(districtId, previousTarget) {
-        const districtPoints = DISTRICT_MISSION_POINTS[districtId] ?? [];
-        const options = [...districtPoints, ...POIS].filter((target) => {
+        const options = [...missionPointsFor(districtId), ...anchors.pois].filter((target) => {
             if (!previousTarget) return true;
             return distanceSq(target.x, target.z, previousTarget.x, previousTarget.z) > 18 * 18;
         });
@@ -402,13 +529,12 @@ export function createMissionSystem({
 
     function spawnMissionBoss(config, district) {
         if (config.bossType === "armoredTransporter") {
-            const axis = Math.random() < 0.5 ? "x" : "z";
-            const streetOptions = getDistrictTrafficStreets(axis, district);
-            const street = streetOptions[Math.floor(Math.random() * streetOptions.length)];
-            const pos = getDistrictTrafficPosition(axis, district);
+            // On a straight Foundry road near the player (the old random street could lie 400 m away).
+            const site = transporterSite(district);
+            const axis = site.axis;
             const direction = Math.random() < 0.5 ? -1 : 1;
-            const x = axis === "x" ? pos : street;
-            const z = axis === "z" ? pos : street;
+            const x = site.x;
+            const z = site.z;
             const model = { ...CAR_MODELS[3], name: "APC Van", color: "#626b76", trim: "#171b21", width: 2.38, length: 5.3 };
             // Amber escort headlights through the shared NPC headlight material; LOD chosen per frame.
             const mesh = createCar(model, sharedMaterials, { bodyColor: model.color, trimColor: model.trim, headlightColor: "#ffc64d", lod: "low" });
@@ -447,10 +573,8 @@ export function createMissionSystem({
         }
 
         const blockers = [];
-        const barrierPoints = [
-            { x: -47, z: -26, axis: "x" },
-            { x: -26, z: -47, axis: "z" },
-        ];
+        // The old barrier spots, remapped to straight road sites in the Docks; a barrier lies across its road.
+        const barrierPoints = legacyPoints(anchors, BLOCKADE_POINTS, "bossSite");
         for (const point of barrierPoints) {
             const mesh = createRoadblockMesh(point.axis);
             mesh.position.set(point.x, 0.14, point.z);
@@ -462,13 +586,28 @@ export function createMissionSystem({
         missionBoss = {
             type: "harborBlockade",
             blockers,
-            checkpoints: [{ name: "Dock Gap", x: -47, z: -26 }, { name: "Gate Split", x: -26, z: -47 }],
+            checkpoints: barrierPoints.map((point) => ({ id: point.id, name: point.name, x: point.x, z: point.z })),
             checkpointIndex: 0,
         };
         state.mission.to = { ...missionBoss.checkpoints[0] };
         state.mission.progress = 0;
         state.mission.target = missionBoss.checkpoints.length;
         setStatus("Boss-Dispatch: Hafenblockade aktiv. Durchbruch markieren.", 2.4);
+    }
+
+    /** The district's straight road site nearest the player but at least TRANSPORTER_MIN_DISTANCE away. */
+    function transporterSite(district) {
+        const sites = anchorsOfKind(anchors, "bossSite", district.id);
+        let best = sites[0];
+        let bestD = Infinity;
+        for (const site of sites) {
+            const d = distanceTo(site.x, site.z);
+            if (d >= TRANSPORTER_MIN_DISTANCE && d < bestD) {
+                bestD = d;
+                best = site;
+            }
+        }
+        return best;
     }
 
     function updateMissionBoss(dt) {
@@ -478,11 +617,11 @@ export function createMissionSystem({
             const move = missionBoss.speed * missionBoss.direction * dt;
             if (missionBoss.axis === "x") missionBoss.x += move;
             else missionBoss.z += move;
-            const district = DISTRICTS.find((entry) => entry.id === "industrial") ?? DISTRICTS[0];
-            const minX = district.x < 0 ? -CONFIG.map.size / 2 + 4 : 4;
-            const maxX = district.x < 0 ? -4 : CONFIG.map.size / 2 - 4;
-            const minZ = district.z < 0 ? -CONFIG.map.size / 2 + 4 : 4;
-            const maxZ = district.z < 0 ? -4 : CONFIG.map.size / 2 - 4;
+            const bounds = districtBounds("foundry");
+            const minX = bounds.minX + 4;
+            const maxX = bounds.maxX - 4;
+            const minZ = bounds.minZ + 4;
+            const maxZ = bounds.maxZ - 4;
             if (missionBoss.x <= minX || missionBoss.x >= maxX) {
                 missionBoss.direction *= -1;
                 missionBoss.x = clamp(missionBoss.x, minX, maxX);

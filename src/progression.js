@@ -1,4 +1,4 @@
-import { DISTRICTS, REPUTATION_TIERS } from "./config.js";
+import { DISTRICTS, REPUTATION_TIERS, canonicalDistrictId, districtById } from "./config.js";
 import { mulberry32 } from "./core/rng.js";
 
 /** Reputation points -> tier info for one district. */
@@ -24,9 +24,10 @@ function inAnyBuilding(buildings, x, z, margin) {
 
 /**
  * Deterministic graffiti tags: half sit on low rooftops (picked up by driving past the wall),
- * the rest in alleys beside buildings. Returns { id, districtId, x, y, z, roof }.
+ * the rest in alleys beside buildings. `isOpen(x, z)` rejects ground spots (water), `reachable(x, z)` any tag a car
+ * cannot get close to. Returns { id, districtId, x, y, z, roof }.
  */
-export function generateTags({ buildings, districtIds, districtIdOf, perDistrict = 10, seed = 0x7a65, maxRoofHeight = 24, blockCenters = [-39, -13, 13, 39] }) {
+export function generateTags({ buildings, districtIds, districtIdOf, perDistrict = 10, seed = 0x7a65, maxRoofHeight = 24, blockCenters = [-39, -13, 13, 39], isOpen = () => true, reachable = () => true }) {
     const rng = mulberry32(seed);
     const tags = [];
     for (const districtId of districtIds) {
@@ -50,7 +51,10 @@ export function generateTags({ buildings, districtIds, districtIdOf, perDistrict
             if (!b) break;
             // Near the wall so the player can reach it from the street side.
             const side = rng() < 0.5 ? -1 : 1;
-            entries.push({ x: b.x + side * (b.hw - 0.6), z: b.z + (rng() - 0.5) * b.hd, y: b.h + 0.55, roof: true });
+            const x = b.x + side * (b.hw - 0.6);
+            const z = b.z + (rng() - 0.5) * b.hd;
+            if (!reachable(x, z)) continue;
+            entries.push({ x, z, y: b.h + 0.55, roof: true });
         }
         let guard = 0;
         while (own.length && entries.length < perDistrict && guard < 400) {
@@ -61,7 +65,7 @@ export function generateTags({ buildings, districtIds, districtIdOf, perDistrict
             const x = alongX ? b.x + (rng() - 0.5) * b.hw : b.x + side * (b.hw + 1.6);
             const z = alongX ? b.z + side * (b.hd + 1.6) : b.z + (rng() - 0.5) * b.hd;
             if (districtIdOf(x, z) !== districtId) continue;
-            if (inAnyBuilding(buildings, x, z, 0.4)) continue;
+            if (inAnyBuilding(buildings, x, z, 0.4) || !isOpen(x, z) || !reachable(x, z)) continue;
             if (entries.some((e) => Math.hypot(e.x - x, e.z - z) < 6)) continue;
             entries.push({ x, z, y: 0.18, roof: false });
         }
@@ -74,7 +78,7 @@ export function generateTags({ buildings, districtIds, districtIdOf, perDistrict
             if (districtIdOf(bx, bz) !== districtId) continue;
             const x = bx + (rng() - 0.5) * 15;
             const z = bz + (rng() - 0.5) * 15;
-            if (inAnyBuilding(buildings, x, z, 0.4)) continue;
+            if (inAnyBuilding(buildings, x, z, 0.4) || !isOpen(x, z) || !reachable(x, z)) continue;
             if (entries.some((e) => Math.hypot(e.x - x, e.z - z) < 6)) continue;
             entries.push({ x, z, y: 0.18, roof: false });
         }
@@ -92,8 +96,9 @@ export function carRequirement(car, reputation = {}) {
     if (!need) return { met: true, text: "" };
     const tierName = REPUTATION_TIERS[need.tier]?.name ?? `Stufe ${need.tier}`;
     if (need.district) {
-        const have = reputationTier(reputation[need.district] ?? 0).index;
-        const name = DISTRICTS.find((district) => district.id === need.district)?.name ?? need.district;
+        const id = canonicalDistrictId(need.district);
+        const have = reputationTier(reputation[id] ?? 0).index;
+        const name = districtById(id)?.name ?? need.district;
         return { met: have >= need.tier, text: `Ruf ${name}: ${tierName}` };
     }
     const best = Math.max(0, ...DISTRICTS.map((district) => reputationTier(reputation[district.id] ?? 0).index));

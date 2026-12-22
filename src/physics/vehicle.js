@@ -1,4 +1,5 @@
 import { CONFIG, SURFACES, VEHICLE_PHYSICS as P } from "../config.js";
+import { roadSurfaceAt } from "../world/heights.js";
 
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -348,12 +349,11 @@ export function damageLevel(health, maxHealth) {
 
 /** Surface under a point: streets and plazas grip, soft ground drags. */
 export function surfaceAt(x, z, districtId, inShortcut) {
-    const half = CONFIG.map.streetWidth / 2 + 0.8;
-    const onStreet = CONFIG.map.streets.some((s) => Math.abs(x - s) < half) || CONFIG.map.streets.some((s) => Math.abs(z - s) < half);
-    if (onStreet || inShortcut) return SURFACE_ROAD;
-    if (districtId === "park") return SURFACE_GRASS;
-    if (districtId === "harbor") return SURFACE_DOCK;
-    if (districtId === "industrial") return SURFACE_GRAVEL;
+    // Roads of the generated city (lines, alleys, the diagonal) from its surface raster (world/heights.js).
+    if (inShortcut || roadSurfaceAt(x, z)) return SURFACE_ROAD;
+    if (districtId === "hillside" || districtId === "park") return SURFACE_GRASS;
+    if (districtId === "docks" || districtId === "harbor") return SURFACE_DOCK;
+    if (districtId === "foundry" || districtId === "industrial") return SURFACE_GRAVEL;
     return SURFACE_PAVING;
 }
 

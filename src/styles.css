@@ -683,6 +683,7 @@ canvas.game-canvas {
     opacity: 0.58;
 }
 
+.garage-upgrades h3,
 .achievement-list h3 {
     font-size: 14px;
     margin-top: 8px;

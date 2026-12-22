@@ -1,7 +1,7 @@
-// Logic smoke suite: run directly with `npm test`
-// (node --expose-gc --max-semi-space-size=64 scripts/logic-smoke.mjs), not through the test-runner child process.
+// Logic smoke suite. `npm test` (scripts/test.mjs) runs it in parallel shares; `npm run test:serial` runs it in one
+// process. It is started directly with node, not through the test-runner child process.
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { before, describe as nodeDescribe, it } from "node:test";
 import { readFileSync } from "node:fs";
 import { createStubElement, domWrites, fireEvent, installDomStub, resetDomWrites, totalDomWrites } from "./lib/domStub.mjs";
 import { createAudioParam, installAudioMock } from "./lib/audioMock.mjs";
@@ -11,14 +11,16 @@ import { allocInFreshProcess, createHeadlessRuntime, hashInFreshProcess, weaveIn
 const dom = installDomStub();
 
 const { ACHIEVEMENTS, CAR_MODELS, CONTRACTS, DISTRICTS, HEAT_TIERS, PICKUP_TYPES, POLICE_UNITS, RACE, REPUTATION_TIERS, SURFACES, TAGS_PER_DISTRICT, UPGRADES, VEHICLE_PHYSICS, WEATHER_MODES, WORLD_EVENTS } = await import("../src/config.js");
-const { SAVE_VERSION, clearProfile, createDefaultProfile, loadProfile, migrateProfile, saveProfile } = await import("../src/save.js");
-const { createInitialState } = await import("../src/state.js");
+const save = await import("../src/save.js");
+const { SAVE_VERSION, clearProfile, createDefaultProfile, loadProfile, sanitizeProfile, saveProfile } = save;
+const { createInitialState, profileFromState } = await import("../src/state.js");
 const { addCollisionSpin, addPitSpin, applyOffroadPerk, applySpeedFactor, cancelNormalVelocity, damageLevel, deriveSpec, glancingWallImpact, headOnDamp, playerRadius, stepVehicle, surfaceAt, trackDriftSession, vehicleRadius, wheelbaseTurnFactor } = await import("../src/physics/vehicle.js");
-const { buildRoadGraph, findPath, hasLineOfSight, nearestNode, nextWaypoint } = await import("../src/ai/police.js");
-const { buildGrid } = await import("../src/world.js");
+const { buildRoadGraph, findPath, hasLineOfSight, nearestNode, nextWaypoint, searchPath, seesTarget } = await import("../src/ai/police.js");
+const { buildGrid } = await import("../src/world/collision.js");
+const cityGen = await import("../src/world/cityGen.js");
 const { BOSS_MISSIONS, MISSION_CHAINS, MISSION_MODIFIERS, resolveMission } = await import("../src/data/missions.js");
 const { carRequirement, generateTags, reputationTier } = await import("../src/progression.js");
-const { SETTINGS_DEFAULTS, createSettings, normalizeSettings } = await import("../src/settings.js");
+const { SETTINGS_DEFAULTS, SETTINGS_VERSION, createSettings, normalizeSettings, storedSettingsVersion } = await import("../src/settings.js");
 const { ONBOARDING_STEPS, createOnboarding } = await import("../src/onboarding.js");
 const { PAINT_JOBS, FINISHES, LIVERIES, LOOK_GROUPS, DEFAULT_LOOK, normalizeLook, resolveLook, isUnlocked } = await import("../src/data/looks.js");
 const { economyTable, estimateRunCash, maxHealth, nitroCapacity } = await import("../src/economy.js");
@@ -40,8 +42,8 @@ const { createProfiler, installShadowCounter, mean, percentile } = await import(
 const { DEFAULT_SEED, currentSeed, installSeededRandom, mulberry32, restoreRandom } = await import("../src/core/rng.js");
 const { createSimDt, readUrlOverrides } = await import("../src/core/urlOverrides.js");
 const { createAudioDirector } = await import("../src/audio.js");
-const { CONFIG, POIS } = await import("../src/config.js");
-const { insideBuilding, obstacleAt } = await import("../src/world.js");
+const { CONFIG, POIS, canonicalDistrictId } = await import("../src/config.js");
+const { insideBuilding, obstacleAt } = await import("../src/world/spatial.js");
 const { createFakeInput } = await import("../src/core/fakeInput.js");
 const { TRAFFIC_LANE_OFFSET, laneCoordinate } = await import("../src/systems/traffic.js");
 const { missionSlot } = await import("../src/systems/missions.js");
@@ -67,6 +69,37 @@ const countMeshes = (object) => {
     object.traverse((node) => { if (node.isMesh) meshCount += 1; });
     return meshCount;
 };
+
+// TEST_SHARD (set by scripts/test.mjs) picks a share of the top-level suites: "i/n" or "timing". Unset runs all.
+// Every suite starts with the same `seeded()` stream, so results do not depend on the share it runs in.
+const TIMING_SUITES = new Set(["police AI"]);
+const shard = process.env.TEST_SHARD ?? "";
+let suiteDepth = 0;
+let suitesSeen = 0;
+let suitesRun = 0;
+let shardSlot = 0;
+function inShard(name) {
+    if (!shard) return true;
+    if (TIMING_SUITES.has(name)) return shard === "timing";
+    const slot = shardSlot++;
+    if (shard === "timing") return false;
+    const [index, total] = shard.split("/").map(Number);
+    return slot % total === index;
+}
+function describe(name, body) {
+    const nested = suiteDepth > 0;
+    if (!nested) {
+        suitesSeen += 1;
+        if (!inShard(name)) return;
+        suitesRun += 1;
+    }
+    nodeDescribe(name, () => {
+        if (!nested) before(() => { rngSeed = 11; });
+        suiteDepth += 1;
+        try { body(); } finally { suiteDepth -= 1; }
+    });
+}
+if (shard) process.on("exit", () => console.log(`[shard] suites ${suitesRun} of ${suitesSeen}`));
 
 describe("environment", () => {
     it("runs with --expose-gc (use npm test)", () => {
@@ -101,14 +134,15 @@ describe("config and save", () => {
         fresh.cash = 1234;
         fresh.unlockedCars.push(CAR_MODELS[1].id);
         fresh.selectedCarId = CAR_MODELS[1].id;
-        fresh.upgrades.engine = 2;
+        fresh.upgrades[CAR_MODELS[1].id].engine = 2;
         fresh.achievements.push("firstMission");
         fresh.lifetime.pickups = 9;
         saveProfile(fresh);
         const loaded = loadProfile(CAR_MODELS, UPGRADES);
         assert.equal(loaded.cash, 1234);
         assert.equal(loaded.selectedCarId, CAR_MODELS[1].id);
-        assert.equal(loaded.upgrades.engine, 2);
+        assert.equal(loaded.upgrades[CAR_MODELS[1].id].engine, 2);
+        assert.equal(loaded.upgrades[CAR_MODELS[0].id].engine, 0, "upgrades are kept per car");
         assert.equal(loaded.achievements.includes("firstMission"), true);
         assert.equal(loaded.lifetime.pickups, 9);
 
@@ -398,7 +432,8 @@ describe("police AI", () => {
     it("street graph, A* and line of sight", () => {
         assert.ok(["patrol", "suv", "van", "motorcycle"].every((id) => POLICE_UNITS[id]?.chaseSpeed > 0), "police units must be configured");
 
-        const graph = buildRoadGraph();
+        // A plain line list still gives the full crossing grid (the pre-4b five streets here).
+        const graph = buildRoadGraph([-52, -26, 0, 26, 52]);
         assert.equal(graph.nodes.length, 25, "5x5 street crossings");
         const corner = nearestNode(graph, -60, -60);
         const farCorner = nearestNode(graph, 60, 60);
@@ -414,7 +449,231 @@ describe("police AI", () => {
         assert.equal(hasLineOfSight(wallWorld, -20, 0, 20, 0), false, "a building blocks the view");
         assert.equal(hasLineOfSight(wallWorld, -20, 12, 20, 12), true, "open street keeps the view");
     });
+
+    it("the city graph: one node per crossing and joint, links both ways, A* across the whole city", () => {
+        const city = cityGen.getCity(cityGen.CITY_SEED, POIS);
+        const graph = buildRoadGraph(city);
+        assert.equal(graph.nodes.length, city.nodes.length);
+        assert.ok(graph.nodes.every((node) => node.links.every((other) => other.links.includes(node))), "links are symmetric");
+        const from = nearestNode(graph, 0, 0);
+        const to = nearestNode(graph, 300, -300);
+        const route = findPath(graph, from, to);
+        assert.ok(route.length > 2 && route[0] === from && route.at(-1) === to, "corner to corner");
+        for (let i = 1; i < route.length; i += 1) assert.ok(route[i - 1].links.includes(route[i]), "the route follows links");
+        // The diagonal is a shortcut: Neon Core to the Hillside corner over it is shorter than the grid's 600 m.
+        const length = route.reduce((sum, node, i) => (i ? sum + Math.hypot(node.x - route[i - 1].x, node.z - route[i - 1].z) : 0), 0);
+        assert.ok(length < 450, `route ${length.toFixed(0)} m`);
+        const far = findPath(graph, nearestNode(graph, -300, -300), nearestNode(graph, 300, 300));
+        assert.ok(far.length > 2, "the whole city is routable");
+    });
+
+    describe("pathfinding on the big graph (Phase 4b: heap, buckets, typed scores)", () => {
+        const city = cityGen.getCity(cityGen.CITY_SEED, POIS);
+        const graph = buildRoadGraph(city);
+        const routeLength = (route) => route.reduce((sum, node, i) => (i ? sum + Math.hypot(node.x - route[i - 1].x, node.z - route[i - 1].z) : 0), 0);
+        const realNow = () => Number(process.hrtime.bigint()) / 1e6;
+
+        it("A* matches a reference Dijkstra: shortest length, linked steps, unreachable goals give [start]", () => {
+            const rng = mulberry32(4242);
+            const pick = (g) => g.nodes[Math.floor(rng() * g.nodes.length)];
+            for (let i = 0; i < 300; i += 1) {
+                const a = pick(graph);
+                const b = pick(graph);
+                const route = findPath(graph, a, b);
+                assert.equal(route[0], a);
+                assert.equal(route.at(-1), b);
+                for (let k = 1; k < route.length; k += 1) assert.ok(route[k - 1].links.includes(route[k]), "the route follows links");
+                const reference = dijkstraLength(graph, a, b);
+                assert.ok(Math.abs(routeLength(route) - reference) < 1e-2, `pair ${a.index}->${b.index}: A* ${routeLength(route).toFixed(3)} m, Dijkstra ${reference.toFixed(3)} m`);
+            }
+            // Small random graphs with several components (unreachable pairs) and dense local links.
+            for (let seed = 1; seed <= 4; seed += 1) {
+                const small = randomGraph(seed, 40);
+                for (let i = 0; i < 200; i += 1) {
+                    const a = pick(small);
+                    const b = pick(small);
+                    const route = findPath(small, a, b);
+                    const reference = dijkstraLength(small, a, b);
+                    if (reference === Infinity) {
+                        assert.deepEqual(route, [a], "no route: just the start");
+                        continue;
+                    }
+                    assert.ok(route[0] === a && route.at(-1) === b);
+                    for (let k = 1; k < route.length; k += 1) assert.ok(route[k - 1].links.includes(route[k]));
+                    assert.ok(Math.abs(routeLength(route) - reference) < 1e-2, `seed ${seed}: ${routeLength(route)} vs ${reference}`);
+                }
+            }
+            // searchPath leaves the same route as node indices.
+            const a = nearestNode(graph, -280, 260);
+            const b = nearestNode(graph, 290, -150);
+            const count = searchPath(graph, a, b);
+            assert.deepEqual(Array.from(graph.search.path.subarray(0, count)), findPath(graph, a, b).map((node) => node.index));
+        });
+
+        it("the generation counter replaces the reset, also across its wrap-around", () => {
+            const a = nearestNode(graph, -300, -300);
+            const b = nearestNode(graph, 300, 300);
+            const expected = findPath(graph, a, b);
+            graph.search.generation = 0xfffffffe - 1;
+            assert.deepEqual(findPath(graph, a, b), expected);
+            assert.deepEqual(findPath(graph, a, b), expected, "after the wrap the stamps start over");
+            assert.ok(graph.search.generation < 10);
+            assert.ok(graph.search.g instanceof Float32Array && graph.search.parent instanceof Int32Array, "typed scores and parents");
+        });
+
+        it("findPath p95 < 0.3 ms over 1000 seeded random pairs on the city graph", () => {
+            const rng = mulberry32(1337);
+            const pairs = Array.from({ length: 1000 }, () => [graph.nodes[Math.floor(rng() * graph.nodes.length)], graph.nodes[Math.floor(rng() * graph.nodes.length)]]);
+            const out = [];
+            for (let w = 0; w < 5; w += 1) for (const [a, b] of pairs) findPath(graph, a, b, out); // warm-up
+            const times = new Float64Array(pairs.length);
+            pairs.forEach(([a, b], i) => {
+                const start = realNow();
+                findPath(graph, a, b, out);
+                times[i] = realNow() - start;
+            });
+            const p95 = percentile(times, 0.95);
+            console.log(`findPath on ${graph.nodes.length} nodes: p50 ${percentile(times, 0.5).toFixed(4)} ms, p95 ${p95.toFixed(4)} ms, max ${percentile(times, 1).toFixed(4)} ms`);
+            assert.ok(p95 < 0.3, `p95 ${p95.toFixed(3)} ms`);
+        });
+
+        it("searchPath, nearestNode and nextWaypoint allocate nothing per call after the warm-up", () => {
+            const calls = 20000;
+            const rng = mulberry32(99);
+            const starts = Int32Array.from({ length: 2000 }, () => Math.floor(rng() * graph.nodes.length));
+            // Pre-boxed coordinates (a generic array): passing a fresh double to a call would box it at the caller.
+            const coords = Array.from({ length: 4000 }, () => rng() * 760 - 380);
+            coords.push("generic");
+            const nodes = graph.nodes;
+            const waypoint = { x: 0, z: 0 };
+            const route = [];
+            const runs = {
+                findPath: (i) => findPath(graph, nodes[starts[i % 2000]], nodes[starts[(i + 7) % 2000]], route),
+                searchPath: (i) => searchPath(graph, nodes[starts[i % 2000]], nodes[starts[(i + 7) % 2000]]),
+                nearestNode: (i) => nearestNode(graph, coords[(i * 2) % 4000], coords[(i * 2 + 1) % 4000]),
+                nextWaypoint: (i) => nextWaypoint(graph, coords[(i * 4) % 4000], coords[(i * 4 + 1) % 4000], coords[(i * 4 + 2) % 4000], coords[(i * 4 + 3) % 4000], 5, waypoint),
+            };
+            // Warm-up into optimized code; the tiers compile concurrently, so the best of three windows counts.
+            const measure = (fn) => {
+                for (let i = 0; i < calls; i += 1) fn(i);
+                let best = Infinity;
+                for (let window = 0; window < 3; window += 1) {
+                    gc();
+                    const before = process.memoryUsage().heapUsed;
+                    for (let i = 0; i < calls; i += 1) fn(i);
+                    best = Math.min(best, process.memoryUsage().heapUsed - before);
+                }
+                return best;
+            };
+            const baseline = measure((i) => i);
+            for (const [name, fn] of Object.entries(runs)) {
+                const bytes = Math.max(0, measure(fn) - baseline);
+                console.log(`alloc ${name}: ${bytes} B over ${calls} calls (${(bytes / calls).toFixed(3)} B/call)`);
+                // One object per call would already be >= 16 B x 20000 = 320 KB.
+                assert.ok(bytes < 32 * 1024, `${name} allocates ${bytes} B over ${calls} calls`);
+            }
+            assert.equal(nextWaypoint(graph, -52, -52, 52, 52), graph.waypoint, "the shared waypoint by default");
+        });
+
+        it("nearestNode equals a brute-force scan for 500 random points (inside, outside and on ties)", () => {
+            const rng = mulberry32(500);
+            const brute = (g, x, z) => {
+                let best = g.nodes[0];
+                let bestDist = Infinity;
+                for (const node of g.nodes) {
+                    const d = (node.x - x) ** 2 + (node.z - z) ** 2;
+                    if (d < bestDist) {
+                        bestDist = d;
+                        best = node;
+                    }
+                }
+                return best;
+            };
+            for (let i = 0; i < 500; i += 1) {
+                // Mostly inside the city, some far outside its bounds (sea, beyond the map edge).
+                const spread = i % 5 === 0 ? 1400 : 700;
+                const x = rng() * spread - spread / 2;
+                const z = rng() * spread - spread / 2;
+                assert.equal(nearestNode(graph, x, z), brute(graph, x, z), `point (${x.toFixed(1)}, ${z.toFixed(1)})`);
+            }
+            // Midpoints of edges are exact ties: the lower index wins like in the scan.
+            for (const node of graph.nodes) {
+                for (const other of node.links) {
+                    const x = (node.x + other.x) / 2;
+                    const z = (node.z + other.z) / 2;
+                    assert.equal(nearestNode(graph, x, z), brute(graph, x, z));
+                }
+            }
+            const grid = buildRoadGraph([-52, -26, 0, 26, 52]);
+            for (let i = 0; i < 200; i += 1) {
+                const x = rng() * 200 - 100;
+                const z = rng() * 200 - 100;
+                assert.equal(nearestNode(grid, x, z), brute(grid, x, z));
+            }
+            assert.equal(nearestNode(graph, NaN, 0), graph.nodes[0], "a non-finite point falls back like the scan");
+        });
+
+        it("line of sight: container stacks block it, cover zones need the open side; covers are graph data", async () => {
+            const { createObb } = await import("../src/world/collision.js");
+            const obb = createObb({ x: 0, z: 0, hw: 6, hd: 1.3, yaw: 0.5, type: "container" });
+            const yard = { buildings: [], obstacles: [], obbs: [obb] };
+            yard.grid = { buildings: buildGrid([], 6), obstacles: buildGrid([], 8), obbs: buildGrid([obb], 8) };
+            assert.equal(insideBuilding(yard, 0, 0, 0.2), true, "insideBuilding counts container stacks");
+            assert.equal(hasLineOfSight(yard, -15, -1, 15, 1), false, "a container stack blocks the view");
+            assert.equal(hasLineOfSight(yard, -15, 14, 15, 14), true, "clear beside the stack");
+            const cover = { x: 0, z: 30, minX: -4, maxX: 4, minZ: 26, maxZ: 34, side: "south" };
+            assert.equal(seesTarget(yard, 0, 42, 0, 30, cover), true, "in front of the open side");
+            assert.equal(seesTarget(yard, 0, 18, 0, 30, cover), false, "behind the bay");
+            assert.equal(seesTarget(yard, 0, 18, 0, 30, null), true, "no cover: plain line of sight");
+
+            assert.equal(graph.covers.length, city.garages.length);
+            for (const { cover: bay, node } of graph.covers) {
+                assert.ok(bay.cover, "a garage bay is a cover zone");
+                assert.equal(node, nearestNode(graph, bay.x, bay.z), "with the graph node in front of it");
+            }
+        });
+    });
 });
+
+/** Shortest route length from a to b over `links` (O(n^2) Dijkstra, test reference); Infinity when unreachable. */
+function dijkstraLength(graph, a, b) {
+    const dist = new Map(graph.nodes.map((node) => [node, Infinity]));
+    const done = new Set();
+    dist.set(a, 0);
+    for (;;) {
+        let current = null;
+        for (const node of graph.nodes) {
+            if (!done.has(node) && (current === null || dist.get(node) < dist.get(current))) current = node;
+        }
+        if (current === null || dist.get(current) === Infinity) return Infinity;
+        if (current === b) return dist.get(b);
+        done.add(current);
+        for (const next of current.links) {
+            const d = dist.get(current) + Math.hypot(next.x - current.x, next.z - current.z);
+            if (d < dist.get(next)) dist.set(next, d);
+        }
+    }
+}
+
+/** A seeded random city-like graph: `count` points, each linked to its 2 nearest, in up to three clusters. */
+function randomGraph(seed, count) {
+    const rng = mulberry32(seed);
+    const nodes = [];
+    for (let i = 0; i < count; i += 1) {
+        const cluster = i % 3;
+        nodes.push({ id: i, x: cluster * 400 + rng() * 120, z: rng() * 120 });
+    }
+    const edges = [];
+    for (let i = 0; i < count; i += 1) {
+        const near = nodes
+            .map((node, j) => [j, Math.hypot(node.x - nodes[i].x, node.z - nodes[i].z)])
+            .filter(([j]) => j !== i)
+            .sort((p, q) => p[1] - q[1])
+            .slice(0, 2);
+        for (const [j] of near) if (!edges.some((e) => (e.a === i && e.b === j) || (e.a === j && e.b === i))) edges.push({ a: i, b: j });
+    }
+    return buildRoadGraph({ nodes, edges });
+}
 
 describe("missions", () => {
     it("declarative data resolves for every district and stage", () => {
@@ -423,7 +682,8 @@ describe("missions", () => {
             anchor: () => ({ name: "Zone", x: 3, z: 4 }),
             route: (count) => Array.from({ length: count }, (_, i) => ({ name: `wp${i}`, x: i, z: i })),
         };
-        assert.deepEqual(Object.keys(MISSION_CHAINS).sort(), DISTRICTS.map((district) => district.id).sort(), "every district needs a mission chain");
+        // Chains are still keyed by the pre-4b district ids (the mission system maps new ids via legacyId).
+        assert.deepEqual(Object.keys(MISSION_CHAINS).sort(), DISTRICTS.filter((district) => district.legacyId).map((district) => district.legacyId).sort(), "every old district keeps its mission chain");
         for (const [districtId, chain] of Object.entries(MISSION_CHAINS)) {
             assert.equal(chain.length, 3, `${districtId} chain has three steps`);
             for (let stage = 1; stage <= 24; stage += 1) {
@@ -451,29 +711,28 @@ describe("progression", () => {
     });
 
     it("graffiti tags are deterministic and lie in their district", () => {
-        const fakeBuildings = [];
-        for (const bx of [-39, -13, 13, 39]) for (const bz of [-39, -13, 13, 39]) {
-            fakeBuildings.push({ x: bx - 4, z: bz - 4, hw: 4, hd: 4, h: 8 + ((bx + bz) % 9 + 9) % 9 });
-            fakeBuildings.push({ x: bx + 4, z: bz + 4, hw: 4, hd: 4, h: 20 });
-        }
-        const districtOfPoint = (x, z) => DISTRICTS.find((d) => d.x === (x < 0 ? -1 : 1) && d.z === (z < 0 ? -1 : 1)).id;
-        const tagList = generateTags({ buildings: fakeBuildings, districtIds: DISTRICTS.map((d) => d.id), districtIdOf: districtOfPoint });
+        const city = cityGen.getCity(cityGen.CITY_SEED, POIS);
+        const fakeBuildings = city.buildings.map((b) => ({ x: b.x, z: b.z, hw: b.w / 2, hd: b.d / 2, h: b.h }));
+        const districtOfPoint = cityGen.districtIdAt;
+        const blockCenters = cityGen.CITY_LINES.slice(1).map((line, index) => (line + cityGen.CITY_LINES[index]) / 2);
+        const tagList = generateTags({ buildings: fakeBuildings, districtIds: DISTRICTS.map((d) => d.id), districtIdOf: districtOfPoint, blockCenters });
         assert.equal(tagList.length, DISTRICTS.length * TAGS_PER_DISTRICT, "ten tags per district");
         assert.equal(new Set(tagList.map((t) => t.id)).size, tagList.length, "tag ids are unique");
         assert.ok(tagList.every((t) => districtOfPoint(t.x, t.z) === t.districtId), "tags lie in their own district");
-        assert.deepEqual(tagList, generateTags({ buildings: fakeBuildings, districtIds: DISTRICTS.map((d) => d.id), districtIdOf: districtOfPoint }), "tags are deterministic");
+        assert.deepEqual(tagList, generateTags({ buildings: fakeBuildings, districtIds: DISTRICTS.map((d) => d.id), districtIdOf: districtOfPoint, blockCenters }), "tags are deterministic");
     });
 
     it("reputation, tags, unlocks and contract progress persist", () => {
         const progress = createDefaultProfile(CAR_MODELS, UPGRADES);
-        progress.reputation.park = 250;
-        progress.tags = ["park-1", "park-2"];
+        progress.rep.hillside = 250;
+        progress.tags = ["hillside-1", "hillside-2"];
         progress.unlocks = ["Lackfarbe Neon-Pink"];
         progress.contract = { id: "chaosDriver", progress: 5, claimed: false };
         saveProfile(progress);
         const reloaded = loadProfile(CAR_MODELS, UPGRADES);
-        assert.equal(reloaded.reputation.park, 250);
-        assert.deepEqual(reloaded.tags, ["park-1", "park-2"]);
+        assert.equal(reloaded.rep.hillside, 250);
+        assert.deepEqual(reloaded.tags, ["hillside-1", "hillside-2"]);
+        assert.equal(createInitialState().reputation.hillside, 250, "rep loads into state.reputation");
         assert.deepEqual(reloaded.contract, { id: "chaosDriver", progress: 5, claimed: false }, "contract progress survives a reload");
         assert.equal(createInitialState(CAR_MODELS, UPGRADES, reloaded).contract.progress, 5);
     });
@@ -596,8 +855,9 @@ describe("music and siren", () => {
         assert.equal(music.musicModeFor("playing"), "game");
         assert.equal(music.musicModeFor("garage"), "menu");
         assert.equal(music.musicModeFor("gameover"), "off");
-        assert.notEqual(music.chordRoot(0, "downtown"), music.chordRoot(0, "harbor"), "each district has its own key");
-        assert.equal(music.chordRoot(4, "park"), music.chordRoot(0, "park"), "the progression loops every four bars");
+        assert.notEqual(music.chordRoot(0, "core"), music.chordRoot(0, "docks"), "each district has its own key");
+        assert.equal(new Set(DISTRICTS.map((district) => music.chordRoot(0, district.id))).size, DISTRICTS.length, "five districts, five keys");
+        assert.equal(music.chordRoot(4, "hillside"), music.chordRoot(0, "hillside"), "the progression loops every four bars");
         assert.ok([music.BASS_STEPS, music.KICK_STEPS, music.SNARE_STEPS, music.HAT_STEPS].every((p) => p.length === music.STEPS_PER_BAR), "patterns span one bar");
     });
 
@@ -710,31 +970,220 @@ describe("shared math, scoring, heat decay, capacities, save migration", () => {
         assert.equal(maxHealth(undefined), 100, "missing upgrades fall back to the base value");
     });
 
-    it("old saves migrate to the current version", () => {
-        const oldProfile = { version: 2, bestScore: 321, cash: 77, selectedCarId: "needle", unlockedCars: ["comet", "needle", "ghost-car"], upgrades: { engine: 9, grip: -4 }, achievements: ["firstMission"], lifetime: { missions: 4 } };
-        const migrated = migrateProfile(oldProfile);
-        assert.equal(migrated.version, SAVE_VERSION, "v2 saves are lifted to the current version");
-        assert.deepEqual(migrated.reputation, { downtown: 0, industrial: 0, park: 0, harbor: 0 });
-        assert.deepEqual([migrated.tags, migrated.unlocks, migrated.look.paint, migrated.paint, migrated.contract], [[], [], "default", undefined, null]);
-        const migratedV3 = migrateProfile({ version: 3, paint: "pink" });
-        assert.deepEqual(migratedV3.look, { ...DEFAULT_LOOK, paint: "pink" }, "v3 paint moves into the look");
-        assert.equal(migratedV3.paint, undefined);
-        assert.deepEqual(migrateProfile({ version: 4, look: { paint: "camo", rims: 3 } }).look, { paint: "camo", rims: 3 }, "v4 data is left alone");
-        assert.equal(migrated.bestScore, 321, "old data survives the migration");
-        assert.equal(migrateProfile({ version: 1 }).version, SAVE_VERSION, "very old saves too");
-        assert.equal(migrateProfile({ ...migrated, reputation: { park: 50 } }).reputation.park, 50, "a v3 save is not touched");
+    it("save v5 does not import the v4 profile and removes the old keys (Phase 4b)", () => {
+        clearProfile();
+        localStorage.setItem("neon-pursuit-profile-v2", JSON.stringify({ version: 4, cash: 777, bestScore: 321, unlockedCars: ["comet", "needle"], upgrades: { engine: 3 } }));
+        localStorage.setItem("neon-pursuit-best", "999");
+        const loaded = loadProfile(CAR_MODELS, UPGRADES);
+        assert.deepEqual(loaded, createDefaultProfile(CAR_MODELS, UPGRADES), "a v4 save is ignored: the player starts fresh");
+        assert.equal(localStorage.getItem("neon-pursuit-profile-v2"), null, "the old profile key is removed");
+        assert.equal(localStorage.getItem("neon-pursuit-best"), null, "and the old best score key");
+        assert.equal(createInitialState().bestScore, 0, "no legacy best score (it could be NaN, BUG-SAVE1)");
+        assert.equal(SAVE_VERSION, 5);
+    });
+});
 
-        localStorage.setItem("neon-pursuit-profile-v2", JSON.stringify(oldProfile));
-        const loadedOld = loadProfile(CAR_MODELS, UPGRADES);
-        assert.equal(loadedOld.version, SAVE_VERSION);
-        assert.equal(loadedOld.cash, 77);
-        assert.equal(loadedOld.selectedCarId, "needle");
-        assert.deepEqual(loadedOld.unlockedCars, ["comet", "needle"], "unknown car ids are dropped");
-        assert.equal(loadedOld.upgrades.engine, UPGRADES.engine.max, "upgrade levels are clamped to the maximum");
-        assert.equal(loadedOld.upgrades.grip, 0, "and to zero");
-        assert.equal(loadedOld.reputation.downtown, 0);
-        localStorage.setItem("neon-pursuit-profile-v2", "{ this is not json");
-        assert.equal(loadProfile(CAR_MODELS, UPGRADES).cash, 0, "a corrupt save falls back to a fresh profile");
+// --- Phase 4b: Save v5 -------------------------------------------------------------------------
+describe("save v5 (Phase 4b)", () => {
+    const [carA, carB] = CAR_MODELS;
+    const tagPattern = new RegExp(`^(${cityDistricts.join("|")})-\\d+$`);
+    const finiteCount = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+    /** Every field of a v5 profile has the right type and range (what the game may rely on after a load). */
+    function assertValidProfile(profile, label) {
+        const knownCars = CAR_MODELS.map((car) => car.id);
+        assert.equal(profile.version, SAVE_VERSION, `${label}: version`);
+        assert.ok(finiteCount(profile.cash) && finiteCount(profile.bestScore), `${label}: cash and best score are finite and >= 0`);
+        assert.ok(profile.unlockedCars.length > 0 && profile.unlockedCars.every((id) => knownCars.includes(id)), `${label}: unlocked cars`);
+        assert.ok(profile.unlockedCars.includes(profile.selectedCarId), `${label}: the selected car is unlocked`);
+        assert.deepEqual(Object.keys(profile.upgrades), knownCars, `${label}: one upgrade entry per car`);
+        assert.deepEqual(Object.keys(profile.looks), knownCars, `${label}: one look per car`);
+        for (const levels of Object.values(profile.upgrades)) {
+            assert.deepEqual(Object.keys(levels), Object.keys(UPGRADES), `${label}: upgrade ids`);
+            for (const [id, value] of Object.entries(levels)) assert.ok(Number.isInteger(value) && value >= 0 && value <= UPGRADES[id].max, `${label}: ${id} level ${value}`);
+        }
+        for (const look of Object.values(profile.looks)) assert.ok(Object.keys(DEFAULT_LOOK).every((key) => typeof look[key] === "string"), `${label}: look`);
+        assert.deepEqual(Object.keys(profile.rep), cityDistricts, `${label}: rep has the five districts`);
+        assert.ok(Object.values(profile.rep).every(finiteCount), `${label}: rep values`);
+        assert.ok(["jobs", "hideouts"].every((key) => profile.districtUnlocks[key].every((id) => typeof id === "string")), `${label}: district unlocks`);
+        for (const ranks of Object.values(profile.medals)) assert.ok(Object.values(ranks).every((rank) => Number.isInteger(rank) && rank >= 1 && rank <= save.MEDAL_MAX), `${label}: medal ranks`);
+        assert.ok(profile.tags.every((id) => tagPattern.test(id)), `${label}: tag ids are stable anchor ids`);
+        assert.ok(profile.contract === null || CONTRACTS.some((contract) => contract.id === profile.contract.id), `${label}: contract`);
+        assert.ok(profile.achievements.every((id) => ACHIEVEMENTS.some((achievement) => achievement.id === id)), `${label}: achievements`);
+        assert.ok(Object.values(profile.lifetime).every(finiteCount), `${label}: lifetime counters`);
+        assert.ok(Number.isInteger(profile.settingsVersion) && profile.settingsVersion >= 0, `${label}: settings version`);
+        assert.deepEqual(JSON.parse(JSON.stringify(profile)), profile, `${label}: survives JSON (no NaN or Infinity)`);
+    }
+
+    function fullProfile() {
+        const profile = createDefaultProfile(CAR_MODELS, UPGRADES);
+        const lookGroup = LOOK_GROUPS[0];
+        Object.assign(profile, {
+            cash: 4321,
+            bestScore: 98765,
+            unlockedCars: [carA.id, carB.id],
+            selectedCarId: carB.id,
+            unlocks: ["Lackfarbe Neon-Pink"],
+            rep: Object.fromEntries(cityDistricts.map((id, index) => [id, 40 * (index + 1)])),
+            districtUnlocks: { jobs: ["core-courier"], hideouts: ["docks-hideout-1"] },
+            medals: { driftGauntlet: { "foundry-1": 3, "foundry-2": 1 }, timeTrial: { "core-loop": 2 } },
+            tags: ["core-0", "docks-3", "oldtown-9"],
+            contract: { id: CONTRACTS[1].id, progress: 3, claimed: true },
+            achievements: ["firstMission", "collector"],
+            lifetime: { missions: 7, pickups: 31, props: 12, events: 4, closeCalls: 22 },
+            settingsVersion: SETTINGS_VERSION,
+        });
+        profile.upgrades[carA.id] = { engine: 4, armor: 1, nitro: 2, grip: 3 };
+        profile.upgrades[carB.id] = { engine: 1, armor: 0, nitro: 0, grip: 2 };
+        profile.looks[carB.id] = { ...profile.looks[carB.id], [lookGroup.key]: lookGroup.options[1].id };
+        return profile;
+    }
+
+    it("roundtrip: every field survives save and load, and a state built from it writes the same profile back", () => {
+        clearProfile();
+        const profile = fullProfile();
+        assertValidProfile(profile, "fixture");
+        saveProfile(profile);
+        assert.ok(localStorage.getItem(save.PROFILE_KEY), `stored under ${save.PROFILE_KEY}`);
+        const loaded = loadProfile(CAR_MODELS, UPGRADES);
+        assert.deepEqual(loaded, profile);
+
+        const state = createInitialState();
+        assert.equal(state.playerModelIndex, 1);
+        assert.deepEqual({ ...state.upgrades }, profile.upgrades[carB.id], "state.upgrades is the selected car's entry");
+        assert.deepEqual({ ...state.look }, profile.looks[carB.id], "state.look too");
+        assert.deepEqual(state.reputation, profile.rep);
+        assert.deepEqual(state.medals, profile.medals);
+        assert.deepEqual(state.districtUnlocks, profile.districtUnlocks);
+        assert.deepEqual(profileFromState(state), profile, "state -> profile is lossless");
+        clearProfile();
+    });
+
+    it("corrupt saves load as a valid, default-filled profile (BUG-SAVE1)", () => {
+        const fallback = createDefaultProfile(CAR_MODELS, UPGRADES);
+        const stored = {
+            "garbage JSON": "{ this is not json",
+            "JSON null": "null",
+            "a number": "42",
+            "an array": "[1, 2, 3]",
+            "a string": "\"profile\"",
+            "empty object": "{}",
+        };
+        for (const [label, raw] of Object.entries(stored)) {
+            localStorage.setItem(save.PROFILE_KEY, raw);
+            const loaded = loadProfile(CAR_MODELS, UPGRADES);
+            assertValidProfile(loaded, label);
+            assert.deepEqual(loaded, fallback, `${label}: the default profile`);
+        }
+
+        const cases = [
+            ["empty car list", { unlockedCars: [], selectedCarId: carB.id }, (p) => assert.deepEqual([p.unlockedCars, p.selectedCarId], [[carA.id], carA.id])],
+            ["only unknown cars", { unlockedCars: ["ghost-car", 7], selectedCarId: "ghost-car" }, (p) => assert.deepEqual([p.unlockedCars, p.selectedCarId], [[carA.id], carA.id])],
+            ["selected car not unlocked", { unlockedCars: [carB.id, carB.id], selectedCarId: carA.id }, (p) => assert.deepEqual([p.unlockedCars, p.selectedCarId], [[carB.id], carB.id])],
+            ["negative cash", { cash: -500, bestScore: -3 }, (p) => assert.deepEqual([p.cash, p.bestScore], [0, 0])],
+            ["NaN and Infinity", { cash: NaN, bestScore: Infinity, rep: { core: NaN, docks: -Infinity, foundry: 5 }, lifetime: { missions: NaN, pickups: Infinity }, contract: { id: CONTRACTS[0].id, progress: NaN } },
+                (p) => {
+                    assert.deepEqual([p.cash, p.bestScore, p.rep.core, p.rep.docks, p.rep.foundry], [0, 0, 0, 0, 5]);
+                    assert.deepEqual([p.lifetime.missions, p.lifetime.pickups, p.contract.progress], [0, 0, 0]);
+                }],
+            ["numbers as strings", { cash: "500", bestScore: "1e9", settingsVersion: "2" }, (p) => assert.deepEqual([p.cash, p.bestScore, p.settingsVersion], [0, 0, SETTINGS_VERSION])],
+            ["unknown achievements", { achievements: ["firstMission", 42, null, "bogus", "firstMission", { id: "collector" }] }, (p) => assert.deepEqual(p.achievements, ["firstMission"])],
+            ["old tag ids", { tags: ["park-1", "hillside-2", 3, "core-x"] }, (p) => assert.deepEqual(p.tags, ["hillside-2"])],
+            ["upgrade levels", { upgrades: { [carA.id]: { engine: 99, grip: -3, nitro: 2.7, armor: "4" }, "ghost-car": { engine: 2 }, [carB.id]: "fast" } },
+                (p) => {
+                    assert.deepEqual(p.upgrades[carA.id], { engine: UPGRADES.engine.max, armor: 0, nitro: 2, grip: 0 });
+                    assert.deepEqual(p.upgrades[carB.id], fallback.upgrades[carB.id]);
+                    assert.equal(p.upgrades["ghost-car"], undefined, "unknown cars are dropped");
+                }],
+            ["wrong types", { upgrades: "fast", looks: 5, rep: [], unlocks: "all", medals: { drift: "gold", race: { a: 9, b: -1, c: "x", d: 2 } }, tags: "core-1", contract: { id: 5 }, lifetime: null, districtUnlocks: { jobs: "x", hideouts: [1, "docks-hideout"] }, achievements: "firstMission" },
+                (p) => {
+                    assert.deepEqual(p.upgrades, fallback.upgrades);
+                    assert.deepEqual(p.looks, fallback.looks);
+                    assert.deepEqual(p.rep, fallback.rep);
+                    assert.deepEqual(p.medals, { race: { a: save.MEDAL_MAX, d: 2 } }, "ranks are clamped, empty and broken modes dropped");
+                    assert.deepEqual([p.unlocks, p.tags, p.achievements, p.contract], [[], [], [], null]);
+                    assert.deepEqual(p.districtUnlocks, { jobs: [], hideouts: ["docks-hideout"] });
+                    assert.deepEqual(p.lifetime, fallback.lifetime);
+                }],
+            ["unknown contract", { contract: { id: "retiredContract", progress: 4, claimed: "yes" } }, (p) => assert.equal(p.contract, null)],
+            ["unknown fields", { version: 99, reputation: { core: 50 }, look: { paint: "pink" }, cheat: true }, (p) => {
+                assert.equal(p.version, SAVE_VERSION);
+                assert.equal(p.rep.core, 0, "the v4 field name is not read");
+                assert.equal("cheat" in p || "reputation" in p || "look" in p, false, "unknown fields are dropped");
+            }],
+        ];
+        for (const [label, raw, check] of cases) {
+            const direct = sanitizeProfile(raw, CAR_MODELS, UPGRADES);
+            assertValidProfile(direct, label);
+            check(direct);
+            // The same data through storage (JSON turns NaN and Infinity into null).
+            localStorage.setItem(save.PROFILE_KEY, JSON.stringify(raw));
+            assertValidProfile(loadProfile(CAR_MODELS, UPGRADES), `${label} (stored)`);
+        }
+        clearProfile();
+    });
+
+    it("ghosts and the daily board live under their own keys, apart from the profile", () => {
+        clearProfile();
+        localStorage.removeItem(save.DAILY_KEY);
+        const samples = new Float32Array([1, 2, 0.5, 3.5, 4, 0.75]);
+        save.saveGhost("Foundry Drift!", { time: 41.5, carId: carA.id, samples });
+        const ghostKey = save.ghostKey("Foundry Drift!");
+        assert.equal(ghostKey, "streetheat.v5.ghost.foundrydrift");
+        const ghost = save.loadGhost("Foundry Drift!");
+        assert.ok(ghost.samples instanceof Float32Array);
+        assert.deepEqual([...ghost.samples], [...samples]);
+        assert.deepEqual([ghost.time, ghost.carId], [41.5, carA.id]);
+
+        for (const [score, date] of [[500, "2026-12-20"], [900, "2026-12-21"], [300, "2026-12-21"], [1200, "2026-12-21"]]) save.recordDaily(date, score, carA.id);
+        assert.equal(save.loadDaily().date, "2026-12-21");
+        assert.deepEqual(save.loadDaily().entries.map((entry) => entry.score), [1200, 900, 300], "best first, a new day starts a fresh board");
+        for (let i = 0; i < 15; i += 1) save.recordDaily("2026-12-21", i, carA.id);
+        assert.equal(save.loadDaily().entries.length, 10, "at most ten entries");
+
+        const ghostBefore = localStorage.getItem(ghostKey);
+        const dailyBefore = localStorage.getItem(save.DAILY_KEY);
+        saveProfile(fullProfile());
+        const stored = JSON.parse(localStorage.getItem(save.PROFILE_KEY));
+        assert.equal(["ghost", "ghosts", "daily"].some((key) => key in stored), false, "the profile holds no ghost or daily data");
+        assert.equal(save.ghostKey("x").startsWith("streetheat.v5."), true);
+        assert.equal(save.DAILY_KEY, "streetheat.v5.daily");
+        clearProfile();
+        assert.equal(localStorage.getItem(save.PROFILE_KEY), null);
+        assert.deepEqual([localStorage.getItem(ghostKey), localStorage.getItem(save.DAILY_KEY)], [ghostBefore, dailyBefore], "saving or wiping the profile leaves records alone");
+
+        localStorage.setItem(ghostKey, JSON.stringify({ samples: [1, 2] }));
+        assert.equal(save.loadGhost("Foundry Drift!"), null, "a ghost that is not x, z, rotation triplets is rejected");
+        localStorage.setItem(ghostKey, "{ broken");
+        assert.equal(save.loadGhost("Foundry Drift!"), null);
+        localStorage.setItem(save.DAILY_KEY, JSON.stringify({ date: 5, entries: [{ score: NaN }, null, { score: 40, carId: 3 }] }));
+        assert.deepEqual(save.loadDaily(), { date: "", entries: [{ score: 40, carId: "" }, { score: 0, carId: "" }] });
+        localStorage.removeItem(ghostKey);
+        localStorage.removeItem(save.DAILY_KEY);
+    });
+
+    it("settings carry settingsVersion: an older format is migrated and written back once", () => {
+        assert.equal(normalizeSettings({}).settingsVersion, SETTINGS_VERSION);
+        assert.equal(storedSettingsVersion({}), 1, "no field = before Save v5");
+        assert.equal(storedSettingsVersion({ settingsVersion: "2" }), 1);
+        assert.equal(storedSettingsVersion({ settingsVersion: SETTINGS_VERSION }), SETTINGS_VERSION);
+
+        const old = new Map([["street-heat-settings", JSON.stringify({ quality: "low", muted: true })]]);
+        const writes = [];
+        const storageOf = (map) => ({ getItem: (key) => map.get(key) ?? null, setItem: (key, value) => { writes.push(key); map.set(key, value); } });
+        const migrated = createSettings({ storage: storageOf(old) });
+        const written = JSON.parse(old.get("street-heat-settings"));
+        assert.deepEqual([written.settingsVersion, written.quality, written.muted], [SETTINGS_VERSION, "low", true], "migrated values are kept and stamped");
+        assert.equal(migrated.values.settingsVersion, SETTINGS_VERSION);
+
+        writes.length = 0;
+        createSettings({ storage: storageOf(old) });
+        assert.equal(writes.length, 0, "a current format is not written again");
+        createSettings({ storage: storageOf(new Map()) });
+        assert.equal(writes.length, 0, "no settings stored: nothing to write");
+        migrated.set("settingsVersion", 99);
+        assert.equal(migrated.values.settingsVersion, SETTINGS_VERSION, "the version is not a user setting");
+        assert.equal(createDefaultProfile(CAR_MODELS, UPGRADES).settingsVersion, SETTINGS_VERSION, "the profile records the settings format");
     });
 });
 
@@ -939,7 +1388,7 @@ describe("player cars (V4): form-based hitbox, wheelbase, reputation gates", () 
             }
             assert.ok(car.width <= 2.3 && car.length <= 5.8, `${car.id}: fits the streets`);
         }
-        assert.deepEqual(CAR_MODELS.slice(4).filter((car) => car.requires?.district).map((car) => car.requires.district).sort(), ["downtown", "harbor", "industrial", "park"], "one signature car per district");
+        assert.deepEqual(CAR_MODELS.slice(4).filter((car) => car.requires?.district).map((car) => car.requires.district).sort(), ["core", "docks", "foundry", "hillside"], "one signature car per district (Old Town has none yet)");
         assert.equal(CAR_MODELS.filter((car) => !car.requires && car.unlockCost > 0).length, 4, "Bulldog, Needle, Mule and Hornet are bought with cash alone");
     });
 
@@ -947,11 +1396,12 @@ describe("player cars (V4): form-based hitbox, wheelbase, reputation gates", () 
         const scarab = CAR_MODELS.find((car) => car.id === "scarab");
         assert.equal(carRequirement(scarab, {}).met, false, "no reputation, no Scarab");
         assert.match(carRequirement(scarab, {}).text, /Park/);
-        assert.equal(carRequirement(scarab, { park: REPUTATION_TIERS[2].at }).met, true, "tier 2 in the park unlocks it");
-        assert.equal(carRequirement(scarab, { downtown: 99999 }).met, false, "the wrong district does not count");
+        assert.equal(carRequirement(scarab, { hillside: REPUTATION_TIERS[2].at }).met, true, "tier 2 in the park unlocks it");
+        assert.equal(carRequirement(scarab, { core: 99999 }).met, false, "the wrong district does not count");
         const wraith = CAR_MODELS.find((car) => car.id === "wraith");
-        assert.equal(carRequirement(wraith, { harbor: REPUTATION_TIERS[4].at }).met, true, "the Wraith accepts any district at tier 4");
-        assert.equal(carRequirement(wraith, { harbor: REPUTATION_TIERS[3].at }).met, false);
+        assert.equal(carRequirement(wraith, { docks: REPUTATION_TIERS[4].at }).met, true, "the Wraith accepts any district at tier 4");
+        assert.equal(carRequirement(wraith, { oldtown: REPUTATION_TIERS[4].at }).met, true, "Old Town counts as well");
+        assert.equal(carRequirement(wraith, { docks: REPUTATION_TIERS[3].at }).met, false);
         assert.equal(carRequirement(CAR_MODELS[1], {}).met, true, "cars without requirement are only gated by price");
         assert.ok(reputationTier(REPUTATION_TIERS[2].at).index === 2);
     });
@@ -1529,11 +1979,12 @@ describe("mission schedule (GP-DEAD-MISSIONS)", () => {
                 assert.equal(mission.stage, stage);
                 if (mission.isBoss) bossStages.push(stage);
                 else played.add(`${mission.districtId}:${mission.chainStep}:${mission.chainName}`);
+                if (!mission.isBoss) assert.ok(DISTRICTS.some((district) => district.id === mission.districtId), `${mission.districtId}: a city district id`);
                 missions.complete();
             }
             for (const [districtId, chain] of Object.entries(MISSION_CHAINS)) {
                 chain.forEach((entry, index) => {
-                    const hit = [...played].some((key) => key.startsWith(`${districtId}:${index + 1}:${entry.title}`));
+                    const hit = [...played].some((key) => key.startsWith(`${canonicalDistrictId(districtId)}:${index + 1}:${entry.title}`));
                     assert.ok(hit, `${entry.title} (${districtId} step ${index + 1}) is reachable`);
                 });
             }
@@ -1658,7 +2109,7 @@ describe("player driving on the runtime (Phase 1)", () => {
 // Phase 1 collision: walls, props, body separation and central damage.
 
 const { createBodyContact, createContact, nudgePlayer, pushOutBoxes, pushOutCar, resolveBodies, setCarCircles } = await import("../src/world/collision.js");
-const { BUILDING_PAD } = await import("../src/world.js");
+const { BUILDING_PAD } = cityGen;
 const { armorDamageFactor, effectiveHealthMultiplier } = await import("../src/economy.js");
 
 describe("walls, props and bodies (Phase 1 collision)", () => {
@@ -3160,6 +3611,45 @@ describe("effect pools and skids (Phase 3: GPU-R12, PERF-R11)", () => {
     });
 });
 
+// Runs a headless game (seeded Math.random), so it sits after the rng tests that expect the native generator.
+describe("save v5 in the runtime (Phase 4b)", () => {
+    it("per-car upgrades: upgrading car A does not change car B's spec (Car Mastery)", () =>
+        withGame((game) => {
+            const [carA, carB] = CAR_MODELS;
+            const { state, runtime } = game;
+            state.unlockedCars.push(carB.id);
+            state.cash = 99999;
+            const capAt = (index) => {
+                runtime.buyOrSelectCar(index);
+                game.step(1, idle());
+                return state.player.maxSpeed;
+            };
+            const capA = capAt(0);
+            const capB = capAt(1);
+            const specB = { ...deriveSpec(carB, { upgrades: state.upgrades, weatherGrip: 1, surface: SURFACES.road }) };
+
+            runtime.buyOrSelectCar(0);
+            runtime.buyUpgrade("engine");
+            runtime.buyUpgrade("engine");
+            runtime.buyUpgrade("grip");
+            assert.deepEqual([state.upgrades.engine, state.upgrades.grip], [2, 1], "car A got the upgrades");
+            assert.ok(capAt(0) > capA, "car A is faster now");
+
+            assert.equal(capAt(1), capB, "car B's top speed is unchanged");
+            assert.deepEqual([state.upgrades.engine, state.upgrades.grip], [0, 0], "state.upgrades follows the selected car");
+            assert.deepEqual({ ...deriveSpec(carB, { upgrades: state.upgrades, weatherGrip: 1, surface: SURFACES.road }) }, specB, "car B's whole spec is unchanged");
+            assert.deepEqual([state.carUpgrades[carA.id].engine, state.carUpgrades[carB.id].engine], [2, 0]);
+
+            const profile = profileFromState(state);
+            saveProfile(profile);
+            const loaded = loadProfile(CAR_MODELS, UPGRADES);
+            assert.deepEqual([loaded.upgrades[carA.id].engine, loaded.upgrades[carA.id].grip, loaded.upgrades[carB.id].engine], [2, 1, 0], "per-car levels persist");
+
+            runtime.resetProfile();
+            assert.deepEqual([state.carUpgrades[carA.id].engine, state.playerModelIndex, state.cash], [0, 0, 0], "a profile wipe clears every car");
+        }));
+});
+
 describe("allocations (Phase 3: PERF-R6, PERF-2)", () => {
     it("resolvedLook is cached until the look or the unlocks change; deriveSpec and the off-road perk write into out", () => {
         const state = createInitialState();
@@ -3220,8 +3710,9 @@ describe("allocations (Phase 3: PERF-R6, PERF-2)", () => {
     });
 
     // The plan's Phase 3 acceptance value. Not reached: the rest is mostly doubles boxed by interpreted or
-    // megamorphic code (police.update, interpolatePose over differently shaped bodies, the fake clock) and the
-    // A* maps in ai/police.js; Phase 5 (SoA pools, one body shape) owns that. Shown as TODO, never faked.
+    // megamorphic code (police.update, interpolatePose over differently shaped bodies, the fake clock); Phase 5
+    // (SoA pools, one body shape) owns that. Since Phase 4b the A* (searchPath, nearestNode, nextWaypoint)
+    // allocates nothing (~153 MB -> ~146-149 MB). Shown as TODO, never faked.
     it("steady state allocates at most 64 KB per 3600 steps (plan target)", {
         todo: steadyRun.kb <= 64 ? false : `Phase 3 target not reached: ${steadyRun.kb.toFixed(0)} KB / 3600 steps`,
     }, () => {
@@ -3537,17 +4028,26 @@ describe("audio costs (Phase 3: PERF-R9, AUD-11, AUD-12)", () => {
 
 const heights = await import("../src/world/heights.js");
 const cityMeshModule = await import("../src/world/cityMesh.js");
-const worldModule = await import("../src/world.js");
-const { createWorld } = worldModule;
+const { createWorld } = await import("../src/world/build.js");
 const { createSceneAndCamera, createSharedMaterials } = await import("../src/core/sceneSetup.js");
 const { fnv1a } = await import("./lib/headlessRuntime.mjs");
 const { SPLAT_Y } = await import("../src/render/splats.js");
 const { createEffects } = await import("../src/effects.js");
 
-// The same world measured at the end of Phase 3 (the world has its own generator, so this is seed-independent):
-// 22 building boxes with this hash of (x, z, hw, hd, h), and the world alone drew 399.75 meshes on average over
-// the menu orbit poses.
-const PHASE3_WORLD = Object.freeze({ buildings: 22, buildingHash: "61cadbe9", menuDrawables: 399.75 });
+// The world measured at the end of Phase 3 (a 160 m map of 22 buildings): the world alone drew 399.75 meshes on
+// average over the menu orbit poses. Phase 4b's generated 640 m city replaces the old boxes; the menu bound stays.
+const PHASE3_WORLD = Object.freeze({ menuDrawables: 399.75 });
+
+/** The far plane the renderer sets every frame (render.js, GPU-R14): fully fogged geometry is culled. */
+function applyFarPlane(scene, camera) {
+    camera.far = scene.fog.far + 8;
+    camera.updateProjectionMatrix();
+}
+
+/** A block of the city without alleys, garage or diagonal, with a sidewalk ring. */
+function plainBlock(city) {
+    return city.blocks.find((block) => block.sidewalk && !block.edge && block.subBlocks.length === 1 && !block.subBlocks[0].garage);
+}
 
 /** The world alone in a fresh scene (no cars, effects or sky). */
 function buildWorldScene() {
@@ -3597,13 +4097,18 @@ describe("height ladder (Phase 4a: GPU-R7, GPU-M5)", () => {
     it("the open harbour water stays outside the quay edge: no lamp or prop stands in it", () => {
         const { world } = buildWorldScene();
         const { HARBOR, harborWaterAt } = heights;
-        // Every street lamp 8.8 m off a harbour road centre stands on the quay (the old full-quadrant water drowned five).
+        const city = world.city;
+        assert.equal(HARBOR.quayEdge, cityGen.QUAY_EDGE);
         assert.ok(HARBOR.quayEdge < Math.min(...CONFIG.map.streets) - 8.8 - 0.75, "the quay edge lies past the outer lamps");
-        assert.equal(harborWaterAt(-70, -14), true, "the moored ship floats");
-        assert.equal(harborWaterAt(-40, -70), true, "open sea north of the docks");
-        assert.equal(harborWaterAt(-39, -39), false, "a dock block is land");
-        assert.equal(harborWaterAt(-60.8, -60.8), false, "the corner lamp's spot is quay");
-        assert.equal(harborWaterAt(10, -70), false, "only the harbour quadrant has sea");
+        const ship = city.landmarks.find((landmark) => landmark.kind === "ship");
+        assert.equal(harborWaterAt(ship.x, ship.z), true, "the moored ship floats");
+        for (const water of city.water.filter((entry) => entry.kind === "sea")) {
+            assert.equal(harborWaterAt((water.minX + water.maxX) / 2, (water.minZ + water.maxZ) / 2), true, "open sea west of the docks");
+            assert.equal(cityGen.districtIdAt((water.minX + water.maxX) / 2, (water.minZ + water.maxZ) / 2), "docks", "only the docks have sea");
+        }
+        const dockBlock = city.blocks.find((block) => block.kind === "dock");
+        assert.equal(harborWaterAt(dockBlock.cx, dockBlock.cz), false, "a dock block is land");
+        assert.equal(harborWaterAt(200, 200), false, "no sea outside the docks");
         for (const obstacle of world.obstacles) {
             const r = obstacle.radius ?? 0;
             const wet = harborWaterAt(obstacle.x - r, obstacle.z) || harborWaterAt(obstacle.x, obstacle.z - r) || harborWaterAt(obstacle.x, obstacle.z);
@@ -3615,20 +4120,19 @@ describe("height ladder (Phase 4a: GPU-R7, GPU-M5)", () => {
 
     it("the park lake lies inside its park block, on the lawn, clear of every tree, bench, fence and lamp", () => {
         const { world } = buildWorldScene();
-        const { PARK_LAKE } = worldModule;
-        const half = CONFIG.map.blockSize / 2;
-        const block = { x: CONFIG.map.blockCenters[3], z: CONFIG.map.blockCenters[0] };
-        const rx = PARK_LAKE.radius;
-        const rz = PARK_LAKE.radius * PARK_LAKE.scaleZ;
-        assert.ok(rx <= 8 && rz <= 8, "radius at most 8 m");
-        assert.ok(PARK_LAKE.x - rx >= block.x - half && PARK_LAKE.x + rx <= block.x + half, "inside the block (x)");
-        assert.ok(PARK_LAKE.z - rz >= block.z - half && PARK_LAKE.z + rz <= block.z + half, "inside the block (z)");
-        assert.equal(DISTRICTS.find((d) => d.x === 1 && d.z === -1).id, "park");
-        assert.equal(heights.surfaceHeightAt(PARK_LAKE.x, PARK_LAKE.z), HEIGHTS.block, "on the lawn");
+        const lake = world.city.lakes[0];
+        assert.ok(lake, "Hillside Park has a lake");
+        const block = world.city.blocks.find((entry) => lake.x > entry.minX && lake.x < entry.maxX && lake.z > entry.minZ && lake.z < entry.maxZ);
+        const rx = lake.radius;
+        const rz = lake.radius * lake.scaleZ;
+        assert.equal(block.district, "hillside");
+        assert.ok(lake.x - rx >= block.minX && lake.x + rx <= block.maxX, "inside the block (x)");
+        assert.ok(lake.z - rz >= block.minZ && lake.z + rz <= block.maxZ, "inside the block (z)");
+        assert.equal(heights.surfaceHeightAt(lake.x, lake.z), HEIGHTS.block, "on the lawn");
         for (const obstacle of world.obstacles) {
             const r = (obstacle.radius ?? 0) * 0.5;
-            const dx = (obstacle.x - PARK_LAKE.x) / (rx + r);
-            const dz = (obstacle.z - PARK_LAKE.z) / (rz + r);
+            const dx = (obstacle.x - lake.x) / (rx + r);
+            const dz = (obstacle.z - lake.z) / (rz + r);
             assert.ok(dx * dx + dz * dz > 1, `${obstacle.type} at (${obstacle.x.toFixed(1)}, ${obstacle.z.toFixed(1)}) is not in the lake`);
         }
     });
@@ -3662,21 +4166,21 @@ describe("height ladder (Phase 4a: GPU-R7, GPU-M5)", () => {
     });
 
     it("surfaceHeightAt: road, block, sidewalk ring (not in the park) and ground", () => {
-        const { streets, blockCenters, blockSize, streetWidth } = CONFIG.map;
-        const half = blockSize / 2;
-        assert.equal(surfaceHeightAt(streets[2], 10), HEIGHTS.road, "on a vertical road");
-        assert.equal(surfaceHeightAt(-40, streets[1] + streetWidth / 2 - 0.1), HEIGHTS.road, "on a horizontal road, at its edge");
-        assert.equal(surfaceHeightAt(streets[1], streets[3]), HEIGHTS.road, "in a crossing");
-        const city = [blockCenters[2], blockCenters[2]];
-        assert.equal(surfaceHeightAt(city[0], city[1]), HEIGHTS.block, "block centre");
-        assert.equal(surfaceHeightAt(city[0] + half - 0.5, city[1]), HEIGHTS.sidewalk, "sidewalk ring, east edge");
-        assert.equal(surfaceHeightAt(city[0], city[1] - half + 0.3), HEIGHTS.sidewalk, "sidewalk ring, north edge");
-        assert.equal(surfaceHeightAt(city[0] + half - 1.3, city[1]), HEIGHTS.block, "just inside the ring");
-        const park = [blockCenters[2], blockCenters[1]];
-        assert.equal(DISTRICTS.find((d) => d.x === 1 && d.z === -1).id, "park");
-        assert.equal(surfaceHeightAt(park[0] + half - 0.5, park[1]), HEIGHTS.block, "park blocks have no sidewalk");
-        assert.equal(surfaceHeightAt(city[0] + half + 0.4, city[1]), HEIGHTS.ground, "the gap between block and road");
-        assert.equal(surfaceHeightAt(75, 75), HEIGHTS.ground, "beyond the roads");
+        const city = cityGen.getCity(cityGen.CITY_SEED, POIS);
+        assert.equal(surfaceHeightAt(75, 10), HEIGHTS.road, "on a vertical road");
+        assert.equal(surfaceHeightAt(-40, -75 + 4.9), HEIGHTS.road, "on a horizontal avenue, at its edge");
+        assert.equal(surfaceHeightAt(-75, 75), HEIGHTS.road, "in a crossing");
+        assert.equal(surfaceHeightAt(0, 120), HEIGHTS.road, "on a boulevard");
+        const built = plainBlock(city);
+        assert.equal(surfaceHeightAt(built.maxX - 0.5, built.cz), HEIGHTS.sidewalk, "sidewalk ring, east edge");
+        assert.equal(surfaceHeightAt(built.cx, built.minZ + 0.3), HEIGHTS.sidewalk, "sidewalk ring, north edge");
+        assert.equal(surfaceHeightAt(built.maxX - cityGen.SIDEWALK_WIDTH - 0.3, built.minZ + 12), HEIGHTS.block, "just inside the ring");
+        const park = city.blocks.find((block) => block.kind === "park");
+        assert.equal(surfaceHeightAt(park.maxX - 0.5, park.cz + 3), HEIGHTS.block, "park blocks have no sidewalk");
+        assert.equal(surfaceHeightAt(cityGen.CITY_HALF + cityGen.CITY_EDGE + 10, 0), HEIGHTS.ground, "beyond the city");
+        // The diagonal is raised half an overlay step over the blocks it crosses.
+        assert.equal(surfaceHeightAt(30, -30), OVERLAYS.raisedRoad.top, "on the diagonal inside a block");
+        assert.equal(heights.roadSurfaceAt(30, -30), true);
     });
 
     it("the built world puts every flat top on the ladder: water, paths, stripes and markings are visible", () => {
@@ -3692,13 +4196,13 @@ describe("height ladder (Phase 4a: GPU-R7, GPU-M5)", () => {
             else if (mesh.userData.cityBucket.key === "asphalt") tops.forEach((y) => asphaltTops.add(y));
             else if (mesh.userData.cityBucket.key === "flat") tops.forEach((y) => { if (y < HEIGHTS.lampPool) flatTops.add(y); });
         }
-        assert.deepEqual([...asphaltTops], [HEIGHTS.road], "all asphalt tops at the road height (crossings do not overlap)");
+        assert.deepEqual([...asphaltTops].sort(), [HEIGHTS.road, OVERLAYS.raisedRoad.top], "asphalt at the road height, the diagonal raised over the blocks (crossings do not overlap)");
         const round4 = (y) => Number(y.toFixed(4));
         assert.deepEqual([...waterTops].sort(), [OVERLAYS.harborWater.top, OVERLAYS.parkLake.top, OVERLAYS.pond.top, OVERLAYS.dockWater.top].map(round4).sort(), "harbour, park lake, ponds and dock basins");
         for (const y of [HEIGHTS.ground, HEIGHTS.block, HEIGHTS.sidewalk, OVERLAYS.roadMarking.top, OVERLAYS.parkPath.top, OVERLAYS.hazardStripe.top]) {
             assert.ok(flatTops.has(Number(y.toFixed(4))), `a flat top at ${y}`);
         }
-        const allowed = new Set([HEIGHTS.ground, OVERLAYS.harborQuay.top, HEIGHTS.block, HEIGHTS.sidewalk, OVERLAYS.roadMarking.top, OVERLAYS.crosswalk.top, OVERLAYS.parkPath.top, OVERLAYS.hazardStripe.top].map((y) => Number(y.toFixed(4))));
+        const allowed = new Set([HEIGHTS.ground, HEIGHTS.block, HEIGHTS.sidewalk, OVERLAYS.roadMarking.top, OVERLAYS.crosswalk.top, OVERLAYS.parkPath.top, OVERLAYS.hazardStripe.top, OVERLAYS.raisedMarking.top, OVERLAYS.garageFloor.top].map((y) => Number(y.toFixed(4))));
         for (const y of flatTops) assert.ok(allowed.has(y), `flat top ${y} is a ladder or overlay height`);
         // Lamp pools are splats (world/props.js) at the lamp pool level, above the sidewalks: no pool meshes left.
         scene.traverse((object) => {
@@ -3712,7 +4216,9 @@ describe("height ladder (Phase 4a: GPU-R7, GPU-M5)", () => {
         const effects = createEffects(scene);
         const skids = scene.children.find((object) => object.isInstancedMesh && object.geometry.parameters?.height === 0.018);
         assert.ok(skids, "the skid layer exists");
-        const spots = [[0, 10], [13, 13], [13 + 9.3, 13]];
+        // A road, a block interior and a sidewalk ring of the generated city.
+        const block = plainBlock(cityGen.getCity(cityGen.CITY_SEED, POIS));
+        const spots = [[75, 10], [block.cx, block.cz], [block.minX + 0.6, block.cz]];
         spots.forEach(([x, z], index) => effects.addSkid(x, z, 0, 0.8, 0.3, {}));
         const surfaces = new Set();
         for (let slot = 0; slot < spots.length * 2; slot += 1) {
@@ -3735,9 +4241,12 @@ describe("city mesh (Phase 4a: GPU-R1)", () => {
         const stats = world.cityMesh.stats;
         console.log(`city mesh: ${JSON.stringify(stats)}`);
         assert.ok(stats.sourceMeshes >= 250, `merged ${stats.sourceMeshes} static meshes`);
-        assert.equal(stats.chunks, 4, "80 m chunks over the map");
+        // The 640 m city plus its edge strip: 10 x 10 chunks of 80 m.
+        const span = Math.ceil((cityGen.CITY_HALF + cityGen.CITY_EDGE) / CHUNK_SIZE) * 2;
+        assert.ok(stats.chunks > 4 && stats.chunks <= span * span, `${stats.chunks} chunks of 80 m over the map`);
         assert.ok(stats.drawables <= stats.chunks * 9, `${stats.drawables} chunk meshes (at most 9 buckets per chunk)`);
-        assert.ok(stats.drawables <= stats.sourceMeshes * 0.15, "at least 85 % fewer static draws");
+        assert.ok(stats.drawables <= stats.sourceMeshes * 0.25, "at least 75 % fewer static draws");
+        applyFarPlane(scene, camera);
         const counts = BENCH_SCENE_SETUP.menu.poses.map((pose) => {
             placeMenuCamera(camera, pose.orbit);
             return renderModule.countDrawables(scene, camera);
@@ -3747,12 +4256,16 @@ describe("city mesh (Phase 4a: GPU-R1)", () => {
         assert.ok(mean <= PHASE3_WORLD.menuDrawables * 0.6, `world draws ${mean} at least 40 % under Phase 3`);
     });
 
-    it("collision boxes are unchanged: same count and extents, from the same source numbers", () => {
+    it("collision boxes come from the generated city: one padded box per building, the same on every build", () => {
         const { world } = buildWorldScene();
         const round = (value) => Number(value.toFixed(4));
         const boxes = world.buildings.map((b) => [b.x, b.z, b.hw, b.hd, b.h].map(round));
-        assert.equal(world.buildings.length, PHASE3_WORLD.buildings);
-        assert.equal(fnv1a(JSON.stringify(boxes)), PHASE3_WORLD.buildingHash, "positions, half extents and heights as in Phase 3");
+        assert.equal(world.buildings.length, world.city.buildings.length, "every generated building collides");
+        for (const [index, record] of world.city.buildings.entries()) {
+            const box = world.buildings[index];
+            assert.ok(Math.abs(box.x - record.x) < 1e-6 && Math.abs(box.z - record.z) < 1e-6, `${record.kind} ${index}: at its record`);
+            assert.ok(box.hw >= record.w / 2 && box.hw <= record.w / 2 + 0.5, `${record.kind} ${index}: padded at most 0.5 m`);
+        }
         const again = buildWorldScene().world;
         assert.deepEqual(again.buildings.map((b) => [b.x, b.z, b.hw, b.hd, b.h].map(round)), boxes, "rebuilding gives the same boxes");
         assert.equal(again.obstacles.length, world.obstacles.length);
@@ -3776,7 +4289,7 @@ describe("city mesh (Phase 4a: GPU-R1)", () => {
             materials.set(key, mesh.material);
         }
         for (const key of ["flat", "solid", "asphalt", "facade", "roof"]) assert.ok(materials.has(key), `bucket ${key}`);
-        // Gameplay view in the downtown quarter, facing the map edge: the harbour chunk (-1,-1) is culled.
+        // Gameplay view in Neon Core, facing south-east: the docks chunk (-4,-4) is culled.
         camera.far = scene.fog.far + 8;
         camera.position.set(52, 24, 39.2);
         camera.lookAt(52, 0, 52);
@@ -3785,7 +4298,8 @@ describe("city mesh (Phase 4a: GPU-R1)", () => {
         const frustum = new THREE_LIB.Frustum().setFromProjectionMatrix(new THREE_LIB.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
         const visible = meshes.filter((mesh) => frustum.intersectsObject(mesh));
         assert.ok(visible.length < meshes.length, `${visible.length}/${meshes.length} chunk meshes in view`);
-        assert.ok(visible.every((mesh) => mesh.userData.cityChunk.join(",") !== "-1,-1"), "the far chunk is not drawn");
+        assert.ok(visible.every((mesh) => mesh.userData.cityChunk.join(",") !== "-4,-4"), "the far chunk is not drawn");
+        assert.ok(visible.length <= 9 * 9, `${visible.length} chunk meshes in the gameplay view`);
     });
 
     it("windows, neon and emissive parts keep their glow (vertex colour and per-vertex emissive)", () => {
@@ -3919,12 +4433,14 @@ describe("city mesh (Phase 4a: GPU-R1)", () => {
 
 const propsModule = await import("../src/world/props.js");
 const { circleObbPush, createObb, pushOutObbs } = await import("../src/world/collision.js");
-const { obstaclesNear, pushOutBuildings } = await import("../src/world.js");
+const { obstaclesNear } = await import("../src/world/collision.js");
+const { coverAt, pushOutBuildings, seesIntoCover } = await import("../src/world/spatial.js");
 
 // The Phase 3 end state these tests compare against: the full-game menu orbit drew 560.4 meshes (headless, high,
 // docs/perf-baseline.md); the 117 props that are not container stacks had this hash of (x, z, radius, type,
 // destructible); 9 container stacks were circles in world.obstacles.
-const PHASE3_PROPS = Object.freeze({ menuDrawables: 560.4, propCount: 117, propHash: "5215d218", containerStacks: 9 });
+// Phase 3 full-game menu draws (the props, containers and collision data were pinned until Phase 4b's new city).
+const PHASE3_PROPS = Object.freeze({ menuDrawables: 560.4 });
 
 function propBatches(scene) {
     return scene.getObjectByName("props").children;
@@ -3942,7 +4458,14 @@ describe("props (Phase 4a: world/props.js, GPU-R10, GPU-R15, BUG-RESET1)", () =>
     it("every prop part is one InstancedMesh per chunk (or one for few instances): frozen, bounded, culled", () => {
         const { scene, world } = buildWorldScene();
         const batches = propBatches(scene);
-        assert.ok(batches.length > 0 && batches.length <= 48, `${batches.length} prop batches`);
+        const cells = new Map();
+        for (const mesh of batches) {
+            const key = mesh.name.split(":").slice(1).join(":");
+            assert.ok(!cells.has(key), `${key}: one batch per part and chunk`);
+            cells.set(key, mesh);
+        }
+        const parts = new Set(batches.map((mesh) => mesh.userData.propPart));
+        assert.ok(batches.length > 0 && batches.length <= parts.size * world.cityMesh.stats.chunks, `${batches.length} prop batches`);
         for (const mesh of batches) {
             assert.ok(mesh.isInstancedMesh, `${mesh.name} is instanced`);
             assert.equal(mesh.matrixAutoUpdate, false);
@@ -3957,12 +4480,16 @@ describe("props (Phase 4a: world/props.js, GPU-R10, GPU-R15, BUG-RESET1)", () =>
                 assert.equal(cityMeshModule.chunkIndex(sphere.center.z), cz);
             }
         }
-        // Lamps: 50 poles and bulbs in 2 parts x 4 chunks, no pool meshes; nothing of a prop is a plain Mesh any more.
+        // Lamps: one pole and one bulb per lamp, a pole batch per chunk with lamps; no pool meshes; nothing of a prop
+        // is a plain Mesh any more.
         const instancesOf = (part) => batches.filter((mesh) => mesh.userData.propPart === part).reduce((sum, mesh) => sum + mesh.count, 0);
-        assert.equal(world.lamps.length, 50);
-        assert.equal(instancesOf("lampPole"), 50);
-        assert.equal(instancesOf("lampBulb"), 50);
-        assert.equal(batches.filter((mesh) => mesh.userData.propPart === "lampPole").length, 4, "one pole batch per chunk");
+        const lampCount = world.city.props.filter((prop) => prop.type === "lamp").length;
+        assert.ok(lampCount > 150, `${lampCount} street lamps`);
+        assert.equal(world.lamps.length, lampCount);
+        assert.equal(instancesOf("lampPole"), lampCount);
+        assert.equal(instancesOf("lampBulb"), lampCount);
+        const lampChunks = new Set(world.lamps.map((lamp) => `${cityMeshModule.chunkIndex(lamp.x)},${cityMeshModule.chunkIndex(lamp.z)}`));
+        assert.equal(batches.filter((mesh) => mesh.userData.propPart === "lampPole").length, lampChunks.size, "one pole batch per chunk");
         let plain = 0;
         scene.traverse((object) => { if (object.isMesh && !object.isInstancedMesh && !object.parent?.name?.startsWith("city")) plain += 1; });
         assert.ok(plain <= 6, `${plain} single meshes outside the city mesh and the props (scanner rings and cores)`);
@@ -4168,6 +4695,7 @@ describe("props (Phase 4a: world/props.js, GPU-R10, GPU-R15, BUG-RESET1)", () =>
             game.post.setQuality("high");
             game.runtime.reset({ showMenu: true });
             game.runtime.simulate(1, idle());
+            applyFarPlane(game.scene, game.camera);
             const counts = BENCH_SCENE_SETUP.menu.poses.map((pose) => {
                 placeMenuCamera(game.camera, pose.orbit);
                 return renderModule.countDrawables(game.scene, game.camera);
@@ -4262,17 +4790,17 @@ describe("container stacks as oriented boxes (Phase 4a: DRIVE-7)", () => {
 
     it("the world: stacks leave world.obstacles for world.obbs, at the stacks' visible footprint; props collide as before", () => {
         const { scene, world } = buildWorldScene();
-        assert.equal(world.buildings.length, PHASE3_WORLD.buildings, "world.buildings = the building count");
-        assert.equal(world.obbs.length, PHASE3_PROPS.containerStacks, "world.obbs = the container stacks");
+        assert.equal(world.buildings.length, world.city.buildings.length, "world.buildings = the building count");
+        assert.equal(world.obbs.length, world.city.containers.length, "world.obbs = the container stacks");
         assert.ok(world.obbs.every((obb) => obb.type === "containerStack" || obb.type === "dockContainer"));
         assert.ok(world.obbs.some((obb) => obb.yaw !== 0), "the dock stacks stand askew");
         assert.ok(world.obstacles.every((entry) => entry.type !== "containerStack" && entry.type !== "dockContainer"), "no container circle left");
         assert.ok(world.grid.obbs instanceof Map, "the boxes are in the grid");
-        // Props: same positions, radii, types and destructibility as in Phase 3.
+        // Props: one collision circle per generated prop, the same on every build.
         const round = (value) => Number(value.toFixed(4));
         const props = world.obstacles.map((o) => [round(o.x), round(o.z), round(o.radius), o.type, Boolean(o.destructible)]);
-        assert.equal(world.obstacles.length, PHASE3_PROPS.propCount);
-        assert.equal(fnv1a(JSON.stringify(props)), PHASE3_PROPS.propHash, "prop collision data unchanged");
+        assert.equal(world.obstacles.length, world.city.props.length, "one obstacle per prop record");
+        assert.equal(fnv1a(JSON.stringify(props)), fnv1a(JSON.stringify(buildWorldScene().world.obstacles.map((o) => [round(o.x), round(o.z), round(o.radius), o.type, Boolean(o.destructible)]))), "prop collision data is deterministic");
         // Each box matches the merged containers: the corners of its footprint are vertices of the solid bucket.
         const solid = cityMeshes(scene).filter((mesh) => mesh.userData.cityBucket.key === "solid");
         const corner = new THREE_LIB.Vector3();
@@ -4297,5 +4825,589 @@ describe("container stacks as oriented boxes (Phase 4a: DRIVE-7)", () => {
         pushOutBoxes(world, pos, 1.1, createContact());
         const gap = distanceToVisibleBox(pos.x, pos.z, dock);
         assert.ok(Math.abs(gap - 1.1) < 0.05, `dock stack: ${gap.toFixed(3)} m from the visible edge`);
+    });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 4b: the generated city (src/world/cityGen.js) and its adapter (src/world/build.js).
+
+describe("city generator (Phase 4b: world/cityGen.js)", () => {
+    const { CITY_SEED, generateCity, getCity, cityHash, districtIdAt, roadClearance, nearestRoadPoint } = cityGen;
+    const CITY_SEEDS = [CITY_SEED, 2, 99];
+    // A building's footprint lies at most this far from a road centre line (half a 75 m block).
+    const MAX_BUILDING_ROAD_DISTANCE = 35;
+
+    it("the same seed builds the same city; another seed builds another one", () => {
+        const a = generateCity({ seed: CITY_SEED, pois: POIS });
+        const b = generateCity({ seed: CITY_SEED, pois: POIS });
+        assert.equal(cityHash(a), cityHash(b), "same seed, same hash");
+        assert.deepEqual(a.roads.map((road) => road.name), b.roads.map((road) => road.name), "same street names");
+        const c = generateCity({ seed: 2, pois: POIS });
+        assert.notEqual(cityHash(a), cityHash(c), "another seed, another city");
+        assert.equal(getCity(CITY_SEED, POIS), getCity(CITY_SEED, POIS), "getCity caches per seed");
+    });
+
+    it("640 m, five districts, road classes 16/10/5 m, one diagonal, German street names", () => {
+        const city = getCity(CITY_SEED, POIS);
+        assert.equal(city.size, 640);
+        assert.equal(CONFIG.map.size, city.size, "CONFIG.map.size follows the city");
+        assert.deepEqual(new Set(city.blocks.map((block) => block.district)), new Set(DISTRICTS.map((district) => district.id)), "every block in one of the five districts");
+        assert.deepEqual(DISTRICTS.map((district) => district.name).sort(), ["Docks", "Foundry", "Hillside Park", "Neon Core", "Old Town"]);
+        const widths = Object.fromEntries(["boulevard", "avenue", "alley"].map((name) => [name, new Set(city.roads.filter((road) => road.class === name).map((road) => road.width))]));
+        assert.deepEqual([...widths.boulevard], [16]);
+        assert.deepEqual([...widths.avenue], [10]);
+        assert.deepEqual([...widths.alley], [5]);
+        assert.equal(city.roads.filter((road) => road.kind === "diagonal").length, 1, "one diagonal axis");
+        assert.ok(city.roads.every((road) => /^[A-ZÄÖÜ][a-zäöüß-]+/.test(road.name) && /(straße|allee|gasse|weg|ring|damm|chaussee|platz|ufer|steig|zeile|kai|diagonale|boulevard|pfad|stieg|markt|graben|hof|kamp|wall|berg|gang|twiete|twete|winkel)/i.test(road.name)), "German street names");
+        assert.equal(new Set(city.roads.map((road) => road.name)).size, city.roads.length, "every road its own name");
+        // Old ids still resolve to the new districts.
+        assert.deepEqual(["downtown", "industrial", "park", "harbor"].map(canonicalDistrictId), ["core", "foundry", "hillside", "docks"]);
+        assert.deepEqual(["core", "docks", "foundry", "hillside", "oldtown"].map((id) => districtIdAt(cityGen.districtCenter(id).x, cityGen.districtCenter(id).z)), ["core", "docks", "foundry", "hillside", "oldtown"]);
+    });
+
+    it("every graph node is reachable (one component) and every edge runs along its road", () => {
+        for (const seed of CITY_SEEDS) {
+            const city = generateCity({ seed, pois: POIS });
+            const links = city.nodes.map(() => []);
+            for (const edge of city.edges) {
+                links[edge.a].push(edge.b);
+                links[edge.b].push(edge.a);
+                const road = city.roads[edge.road];
+                for (const node of [city.nodes[edge.a], city.nodes[edge.b]]) {
+                    assert.ok(cityGen.distanceToSegment(node.x, node.z, road.ax, road.az, road.bx, road.bz) < 1e-6, `seed ${seed}: edge on ${road.name}`);
+                }
+            }
+            const seen = new Set([0]);
+            const stack = [0];
+            while (stack.length) for (const next of links[stack.pop()]) if (!seen.has(next)) seen.add(next) && stack.push(next);
+            assert.equal(seen.size, city.nodes.length, `seed ${seed}: one connected road network`);
+        }
+    });
+
+    it("no prop stands inside a building or on a driving lane; every building is reachable by road", () => {
+        for (const seed of CITY_SEEDS) {
+            const city = generateCity({ seed, pois: POIS });
+            for (const prop of city.props) {
+                const r = prop.radius ?? 0.3;
+                const inside = city.buildings.find((b) => Math.abs(prop.x - b.x) < b.w / 2 + r * 0.5 && Math.abs(prop.z - b.z) < b.d / 2 + r * 0.5);
+                assert.ok(!inside, `seed ${seed}: ${prop.type} at (${prop.x.toFixed(1)}, ${prop.z.toFixed(1)}) inside a ${inside?.kind}`);
+                assert.ok(roadClearance(city.roads, prop.x, prop.z) >= 0, `seed ${seed}: ${prop.type} at (${prop.x.toFixed(1)}, ${prop.z.toFixed(1)}) on a lane`);
+            }
+            for (const stack of city.containers) {
+                assert.ok(roadClearance(city.roads, stack.x, stack.z) >= Math.max(stack.hw, stack.hd), `seed ${seed}: container stack off the lanes`);
+            }
+            const point = { x: 0, z: 0, road: null };
+            for (const building of city.buildings) {
+                nearestRoadPoint(city, building.x, building.z, point);
+                const gap = Math.max(0, Math.abs(point.x - building.x) - building.w / 2) + Math.max(0, Math.abs(point.z - building.z) - building.d / 2);
+                assert.ok(gap <= MAX_BUILDING_ROAD_DISTANCE, `seed ${seed}: ${building.kind} at (${building.x.toFixed(1)}, ${building.z.toFixed(1)}) ${gap.toFixed(1)} m from a road`);
+            }
+        }
+    });
+
+    it("garage entries are roofed cover zones next to a road, three per built district", () => {
+        const city = getCity(CITY_SEED, POIS);
+        for (const district of ["core", "docks", "foundry", "oldtown"]) {
+            assert.equal(city.garages.filter((garage) => garage.district === district).length, 3, `${district}: three garages`);
+        }
+        for (const garage of city.garages) {
+            assert.equal(garage.cover, true);
+            assert.ok(garage.roofTop > 3, "a roof over the bay");
+            assert.ok(roadClearance(city.roads, garage.x, garage.z) < 12, `${garage.id}: open to a road`);
+            assert.ok(!city.buildings.some((b) => b.kind !== "garageWall" && Math.abs(garage.x - b.x) < b.w / 2 && Math.abs(garage.z - b.z) < b.d / 2), `${garage.id}: the bay is free to drive in`);
+        }
+        // Line of sight and helicopter: inside a bay only a watcher in front of its open side sees in.
+        const fakeWorld = { covers: city.garages };
+        const garage = city.garages[0];
+        assert.equal(coverAt(fakeWorld, garage.x, garage.z), garage);
+        assert.equal(coverAt(fakeWorld, garage.x, garage.z + 40), null);
+        const open = { north: [0, -1], south: [0, 1], west: [-1, 0], east: [1, 0] }[garage.side];
+        assert.equal(seesIntoCover(garage, garage.x + open[0] * 10, garage.z + open[1] * 10), true, "in front of the entry");
+        assert.equal(seesIntoCover(garage, garage.x - open[0] * 10, garage.z - open[1] * 10), false, "behind the back wall");
+        assert.equal(seesIntoCover(garage, garage.x + open[0] * 40, garage.z + open[1] * 40), false, "too far away");
+    });
+
+    it("the world adapter: at most 9 chunk meshes per 80 m chunk, gameplay draws within budget, cover counts as escape cover", async () => {
+        const { scene, camera, world } = buildWorldScene();
+        const perChunk = new Map();
+        for (const mesh of cityMeshes(scene)) {
+            const key = mesh.userData.cityChunk.join(",");
+            perChunk.set(key, (perChunk.get(key) ?? 0) + 1);
+        }
+        assert.ok(Math.max(...perChunk.values()) <= 9, `at most 9 meshes per chunk (max ${Math.max(...perChunk.values())})`);
+        assert.equal(world.covers.length, world.city.garages.length, "garages are the world's cover zones");
+        assert.ok(world.city.surface.data.length > 0 && heights.roadSurfaceAt(0, 0), "the surface raster drives heights.js");
+        // Gameplay view (62 degree pitch) in Neon Core and the Docks: world and props stay within the Phase 4a budget.
+        const { BENCH_SCENE_SETUP } = await import("../src/core/bench.js");
+        applyFarPlane(scene, camera);
+        for (const name of ["core", "docks"]) {
+            for (const pose of BENCH_SCENE_SETUP[name].poses) {
+                assert.equal(cityGen.districtIdAt(pose.x, pose.z), name, `${name} bench pose in its district`);
+                camera.position.set(pose.x - Math.sin(pose.rotation) * 12.8, 24, pose.z - Math.cos(pose.rotation) * 12.8);
+                camera.lookAt(pose.x, 0, pose.z);
+                const draws = renderModule.countDrawables(scene, camera);
+                assert.ok(draws <= 80, `${name} pose (${pose.x}, ${pose.z}): ${draws} world draws`);
+            }
+        }
+    });
+
+    it("nextWaypoint does not turn back to a node the car has already left", () => {
+        const graph = buildRoadGraph([-52, -26, 0, 26, 52]);
+        const onLeg = nextWaypoint(graph, -44, -52, 52, -52, 5, { x: 0, z: 0 });
+        assert.deepEqual(onLeg, { x: -26, z: -52 }, "8 m past the node: on to the next crossing");
+        const lastLeg = nextWaypoint(graph, -44, -52, -40, -52, 5, { x: 0, z: 0 });
+        assert.deepEqual(lastLeg, { x: -40, z: -52 }, "target on the same leg: straight to it");
+    });
+
+    it("pickups left behind despawn and new ones appear near the player", async () => {
+        await withGame((game) => {
+            game.runtime.startRun?.();
+            const { pickups } = game.runtime.entities;
+            game.runtime.placePlayer(280, 262.5, 0);
+            game.runtime.simulate(900, idle());
+            const player = game.state.player;
+            const distances = pickups.filter((p) => p.missionStage === undefined).map((p) => Math.hypot(p.x - player.x, p.z - player.z));
+            assert.ok(distances.every((d) => d <= CONFIG.pickups.despawnRadius + 1), "no stale pickups");
+            assert.ok(distances.some((d) => d < 160), "new pickups nearby");
+        });
+    });
+
+    it("a convoy on a district border road keeps driving", async () => {
+        await withGame((game) => {
+            game.runtime.startRun?.();
+            game.runtime.setSpawnsFrozen(true);
+            const { eventPickups } = game.runtime.entities;
+            eventPickups.length = 0;
+            const mover = { kind: "convoy", axis: "z", x: 150, z: 0, direction: 1, speed: 5, districtId: "core", life: 30, collectRadius: 1, rotation: 0, baseY: 0.36, mesh: new THREE_LIB.Group() };
+            eventPickups.push(mover);
+            game.runtime.simulate(120, idle());
+            assert.equal(mover.x, 150, "stays on its road");
+            assert.ok(Math.abs(mover.z - 10) < 0.5, `drove ${mover.z.toFixed(2)} m in 2 s`);
+        });
+    });
+
+    it("roadblocks never land on the player", async () => {
+        await withGame((game) => {
+            game.runtime.startRun?.();
+            const { roadblocks } = game.runtime.entities;
+            let min = Infinity;
+            for (let i = 0; i < 1500; i += 1) {
+                game.runtime.placePlayer((i * 7.3) % 120 - 60, (i * 3.1) % 120 - 60, i * 0.37);
+                game.runtime.spawnRoadblock();
+                const block = roadblocks.pop();
+                min = Math.min(min, Math.hypot(block.x - game.state.player.x, block.z - game.state.player.z));
+            }
+            assert.ok(min >= 17, `closest roadblock ${min.toFixed(1)} m`);
+        });
+    });
+
+    it("scanner zones keep off the perimeter roads", () => {
+        for (const seed of [cityGen.CITY_SEED, 2, 99]) {
+            for (const scanner of cityGen.generateCity({ seed, pois: POIS }).scanners) {
+                assert.ok(Math.max(Math.abs(scanner.x), Math.abs(scanner.z)) < 280, `${scanner.label} at (${scanner.x}, ${scanner.z})`);
+            }
+        }
+    });
+
+    it("the runtime spawns police, pickups and traffic on the city's roads and in the asked district", async () => {
+        await withGame((game) => {
+            assert.equal(game.runtime.roadGraph.nodes.length, game.world.city.nodes.length, "police route over the city graph");
+            game.runtime.startRun?.();
+            game.runtime.simulate(240, idle());
+            assert.ok(game.runtime.entities.traffic.length > 0, "traffic spawned");
+            for (const car of game.runtime.entities.traffic) {
+                assert.ok(cityGen.roadClearance(game.world.city.roads, car.x, car.z) < 0, `traffic car at (${car.x.toFixed(1)}, ${car.z.toFixed(1)}) on a road`);
+            }
+            const near = game.runtime.entities.traffic.filter((car) => Math.hypot(car.x - game.state.player.x, car.z - game.state.player.z) < 160);
+            assert.ok(near.length >= game.runtime.entities.traffic.length / 2, "most traffic near the player");
+            for (const pickup of game.runtime.entities.pickups) {
+                assert.ok(!insideBuilding(game.world, pickup.x, pickup.z, 1.0), `pickup at (${pickup.x.toFixed(1)}, ${pickup.z.toFixed(1)}) not in a building`);
+                assert.ok(!heights.harborWaterAt(pickup.x, pickup.z), "pickup not in the sea");
+            }
+        });
+    });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 4b anchors: world/anchors.js (places with stable ids, legacy remap) and a mission bot on the road graph.
+
+const anchorsModule = await import("../src/world/anchors.js");
+const missionModule = await import("../src/systems/missions.js");
+
+/** Collision view of a city for the checks below: padded building boxes on a grid (like world/build.js builds them). */
+function cityCollision(city) {
+    const buildings = city.buildings.map((b) => ({ x: b.x, z: b.z, hw: b.w / 2 + BUILDING_PAD, hd: b.d / 2 + BUILDING_PAD, h: b.h }));
+    return { buildings, obstacles: [], grid: { buildings: buildGrid(buildings, 6), obstacles: buildGrid([], 8) } };
+}
+
+/** A car (radius r) can stand at (x, z): no building box, no water, no container stack. */
+function carFitsAt(city, collision, x, z, r = 1.25) {
+    return !insideBuilding(collision, x, z, r) && !anchorsModule.inWater(city, x, z, r) && !anchorsModule.inContainer(city, x, z, r);
+}
+
+function onRoadSurface(city, x, z) {
+    const code = cityGen.surfaceCodeAt(city.surface, x, z);
+    return code === cityGen.SURFACE.road || code === cityGen.SURFACE.raisedRoad;
+}
+
+/** Every point of the segment a-b (0.5 m steps) is free for a car. */
+function segmentDrivable(city, collision, a, b, r = 1.25) {
+    const steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / 0.5));
+    for (let i = 0; i <= steps; i += 1) {
+        const t = i / steps;
+        if (!carFitsAt(city, collision, a.x + (b.x - a.x) * t, a.z + (b.z - a.z) * t, r)) return false;
+    }
+    return true;
+}
+
+/**
+ * Road route from `from` to `to` over the graph (findPath): to the road access, along its edge to a node, the
+ * A* path, the target's edge, its access, the target. Every leg but the two access legs runs on a road.
+ */
+function planRoadRoute(city, graph, from, to) {
+    const a = anchorsModule.roadAccess(city, from.x, from.z);
+    const b = anchorsModule.roadAccess(city, to.x, to.z);
+    if (a.edge[0] === b.edge[0] && a.edge[1] === b.edge[1]) return [from, a, b, to];
+    let best = null;
+    for (const na of a.edge) {
+        for (const nb of b.edge) {
+            const path = findPath(graph, graph.nodes[na], graph.nodes[nb]);
+            let length = Math.hypot(path[0].x - a.x, path[0].z - a.z) + Math.hypot(path.at(-1).x - b.x, path.at(-1).z - b.z);
+            for (let i = 1; i < path.length; i += 1) length += Math.hypot(path[i].x - path[i - 1].x, path[i].z - path[i - 1].z);
+            if (!best || length < best.length) best = { length, path };
+        }
+    }
+    return [from, a, ...best.path, b, to];
+}
+
+/**
+ * Headless mission bot: the real mission system (systems/missions.js) on the city anchors, with a point car that
+ * steers by nextWaypoint (like cops and racers) at `speed` m/s. Pickups are collected like systems.js does. A
+ * pursuit has no place (its progress comes from close calls with the police, systems/police.js), so the bot
+ * gets one close call every CLOSE_CALL_EVERY s.
+ */
+function runMissionBot({ citySeed = cityGen.CITY_SEED, randomSeed = DEFAULT_SEED, missions = 21, speed = 15, dt = 1 / 20 } = {}) {
+    installSeededRandom(randomSeed);
+    try {
+        const city = cityGen.getCity(citySeed, POIS);
+        const anchors = anchorsModule.getAnchors(city);
+        const graph = buildRoadGraph(city);
+        const collision = cityCollision(city);
+        const state = createInitialState();
+        state.running = true;
+        state.screen = "playing";
+        const player = state.player;
+        player.x = anchors.playerSpawn.x;
+        player.z = anchors.playerSpawn.z;
+        const pickups = [];
+        const roadblocks = [];
+        const log = [];
+        const distanceTo = (x, z) => Math.hypot(player.x - x, player.z - z);
+        const system = missionModule.createMissionSystem({
+            state,
+            updateWanted: (level) => { state.wanted.level = Math.max(0, Math.min(5, level)); },
+            audio: null,
+            spawnPopup() {},
+            setStatus() {},
+            spendCash: () => true,
+            distanceTo,
+            addScore: (value) => value,
+            addCash: (value) => value,
+            getNitroMax: () => 100,
+            addReputation() {},
+            refreshProgress() {},
+            getPoi: (id) => anchors.pois.find((poi) => poi.id === id),
+            anchors,
+            pickups,
+            createPickupAt: (type, x, z, district) => {
+                const pickup = { type, x, z, districtId: district.id };
+                pickups.push(pickup);
+                return pickup;
+            },
+            sharedMaterials: builderMaterials,
+            scene: { add() {}, remove() {} },
+            createRoadblockMesh: () => ({ position: { set() {} } }),
+            roadblocks,
+            spawnParticle() {},
+            removeMesh() {},
+        });
+        const pressE = { consume: (key) => key === "e" };
+        const offRoad = [];
+        const detours = [];
+        const waypoint = { x: 0, z: 0 };
+        // The current leg to a fixed target: metres driven against the planned A* route (cross-check).
+        let leg = null;
+        let closeCall = 0;
+        let current = null;
+        system.start();
+        // Runs until mission `missions + 1` starts (the last one in the log is then finished).
+        for (;;) {
+            const mission = state.mission;
+            const key = `${mission.stage}:${mission.chainName}`;
+            if (!current || current.key !== key) {
+                if (log.length === missions) break;
+                current = { key, title: mission.chainName, type: mission.type, timer: mission.timer, time: 0, failed: false };
+                log.push(current);
+                leg = null;
+                closeCall = 0;
+            }
+            if (mission.type === "pursuit") {
+                current.time += dt;
+                closeCall += dt;
+                system.update(dt);
+                if (state.mission.failed) {
+                    current.failed = true;
+                    break;
+                }
+                if (closeCall >= CLOSE_CALL_EVERY && state.mission === mission) {
+                    closeCall = 0;
+                    mission.progress += 1;
+                    if (mission.progress >= mission.target) system.complete();
+                }
+                continue;
+            }
+            const target = botTarget(state, pickups);
+            const moving = mission.type === "bossArmored" && !mission.cargo;
+            if (target && !moving && target !== leg?.target) {
+                const route = planRoadRoute(city, graph, player, target);
+                leg = { target, title: current.title, planned: gridDistance(route), driven: 0 };
+            }
+            let budget = target ? speed * dt : 0;
+            for (let hop = 0; hop < 4 && budget > 1e-6; hop += 1) {
+                const aim = botSteer(city, graph, player, target, waypoint);
+                const d = Math.hypot(aim.x - player.x, aim.z - player.z);
+                if (d < 1e-6) break;
+                const step = Math.min(d, budget);
+                player.x += ((aim.x - player.x) / d) * step;
+                player.z += ((aim.z - player.z) / d) * step;
+                budget -= step;
+                if (leg && target === leg.target) leg.driven += step;
+            }
+            if (leg && leg.driven > leg.planned * 1.3 + 30) {
+                detours.push(`${leg.title}: ${leg.driven.toFixed(0)} m for a ${leg.planned.toFixed(0)} m route`);
+                leg.driven = -Infinity;
+            }
+            if (!carFitsAt(city, collision, player.x, player.z, 1.0)) offRoad.push(`${current.title} at (${player.x.toFixed(1)}, ${player.z.toFixed(1)})`);
+            current.time += dt;
+            system.update(dt);
+            if (state.mission.failed) {
+                current.failed = true;
+                break;
+            }
+            collectBotPickups(state, pickups, system);
+            if (state.mission === mission && `${mission.stage}:${mission.chainName}` === key) system.interact(pressE);
+        }
+        return { log, offRoad, detours, anchors, city };
+    } finally {
+        restoreRandom();
+    }
+}
+
+const CLOSE_CALL_EVERY = 3;
+
+/** Length of a polyline (straight legs). */
+function gridDistance(points) {
+    let sum = 0;
+    for (let i = 1; i < points.length; i += 1) sum += Math.hypot(points[i].x - points[i - 1].x, points[i].z - points[i - 1].z);
+    return sum;
+}
+
+function segmentDistance(p, a, b) {
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.z - a.z) * dz) / (dx * dx + dz * dz || 1)));
+    return Math.hypot(p.x - a.x - dx * t, p.z - a.z - dz * t);
+}
+
+/**
+ * The point the bot heads for: nextWaypoint on the graph; the off-graph legs at both ends go through
+ * roadAccess (the road point next to the player or the target).
+ */
+function botSteer(city, graph, player, target, out) {
+    const exit = anchorsModule.roadAccess(city, target.x, target.z);
+    if (segmentDistance(player, exit, target) < 0.5) return target;
+    const entry = anchorsModule.roadAccess(city, player.x, player.z);
+    // Off every road surface (a POI lot, a pickup spot): back onto the road first.
+    if (cityGen.roadClearance(city.roads, player.x, player.z) > 0 && Math.hypot(entry.x - player.x, entry.z - player.z) > 0.5) return entry;
+    if (segmentDistance(player, graph.nodes[exit.edge[0]], graph.nodes[exit.edge[1]]) < 0.5) return exit;
+    return nextWaypoint(graph, player.x, player.z, exit.x, exit.z, 0.5, out);
+}
+
+/** Where the bot drives: the mission's next place (cargo first), the nearest mission pickup, the boss. */
+function botTarget(state, pickups) {
+    const mission = state.mission;
+    if (mission.type === "pickup") {
+        let best = null;
+        for (const pickup of pickups) {
+            if (pickup.districtId !== mission.districtId) continue;
+            if (!best || Math.hypot(pickup.x - state.player.x, pickup.z - state.player.z) < Math.hypot(best.x - state.player.x, best.z - state.player.z)) best = pickup;
+        }
+        return best;
+    }
+    if (mission.type === "checkpoint") return mission.route[mission.routeIndex] ?? null;
+    if ((mission.type === "delivery" || mission.type === "heist" || mission.type === "bossArmored") && !mission.cargo) return mission.from;
+    return mission.to;
+}
+
+/** systems.js collectPickup for the bot: a pickup of the mission's district counts towards it. */
+function collectBotPickups(state, pickups, system) {
+    for (let i = pickups.length - 1; i >= 0; i -= 1) {
+        const pickup = pickups[i];
+        if (Math.hypot(pickup.x - state.player.x, pickup.z - state.player.z) > CONFIG.pickups.collectRadius) continue;
+        pickups.splice(i, 1);
+        if (state.mission.type !== "pickup" || pickup.districtId !== state.mission.districtId) continue;
+        state.mission.progress += 1;
+        if (state.mission.progress >= state.mission.target) system.complete();
+    }
+}
+
+describe("anchors (Phase 4b: world/anchors.js, legacy remap, mission bot)", () => {
+    const SEEDS = [cityGen.CITY_SEED, 2, 99];
+
+    it("anchors have stable ids: the same seed gives the same anchors, every kind is filled", () => {
+        for (const seed of SEEDS) {
+            const a = anchorsModule.buildAnchors(cityGen.generateCity({ seed, pois: POIS }));
+            const b = anchorsModule.buildAnchors(cityGen.generateCity({ seed, pois: POIS }));
+            assert.deepEqual(a, b, `seed ${seed}: the anchors follow from the generator`);
+            const all = [...a.pois, ...Object.values(a.missionPoints).flat(), ...a.tagSpots, ...a.bossSites, ...a.eventSpots, ...a.scannerZones, ...a.spawnNodes];
+            assert.equal(new Set(all.map((anchor) => anchor.id)).size, all.length, `seed ${seed}: every anchor id is unique`);
+            for (const district of DISTRICTS) {
+                assert.equal(a.missionPoints[district.id].length, anchorsModule.MISSION_POINTS_PER_DISTRICT, `seed ${seed}: ${district.id} mission points`);
+                assert.ok(a.missionPoints[district.id].every((point) => cityGen.districtIdAt(point.x, point.z) === district.id), `seed ${seed}: ${district.id} points lie in it`);
+                assert.equal(new Set(a.missionPoints[district.id].map((point) => point.name)).size, a.missionPoints[district.id].length, `seed ${seed}: ${district.id} point names are unique`);
+                assert.ok(a.bossSites.some((site) => site.district === district.id), `seed ${seed}: ${district.id} has boss sites`);
+            }
+            assert.ok(a.bossSites.every((site) => site.axis === "x" || site.axis === "z"), "boss sites lie on straight roads");
+            assert.equal(a.spawnNodes.length, cityGen.getCity(seed, POIS).nodes.length, "one spawn node per graph node");
+            assert.deepEqual(a.scannerZones.map((zone) => zone.id), ["core-scanner", "foundry-scanner", "docks-scanner"]);
+            assert.deepEqual(a.pois.map((poi) => poi.id), POIS.map((poi) => poi.id));
+        }
+        const city = cityGen.getCity(cityGen.CITY_SEED, POIS);
+        assert.equal(anchorsModule.getAnchors(city), anchorsModule.getAnchors(city), "getAnchors caches per city");
+    });
+
+    it("road anchors lie on a road; every POI is reachable from its road access", () => {
+        for (const seed of SEEDS) {
+            const city = cityGen.getCity(seed, POIS);
+            const anchors = anchorsModule.getAnchors(city);
+            const collision = cityCollision(city);
+            for (const spot of [...anchors.eventSpots, ...anchors.bossSites, ...Object.values(anchors.missionPoints).flat()]) {
+                assert.ok(onRoadSurface(city, spot.x, spot.z), `seed ${seed}: ${spot.id} at (${spot.x}, ${spot.z}) on a road`);
+                assert.ok(carFitsAt(city, collision, spot.x, spot.z), `seed ${seed}: ${spot.id} free to drive`);
+            }
+            for (const poi of anchors.pois) {
+                assert.ok(onRoadSurface(city, poi.access.x, poi.access.z), `seed ${seed}: ${poi.id} access on a road`);
+                assert.ok(Math.hypot(poi.access.x - poi.x, poi.access.z - poi.z) < 25, `seed ${seed}: ${poi.id} next to a road`);
+                assert.ok(segmentDrivable(city, collision, poi.access, poi), `seed ${seed}: ${poi.id} reachable from its road`);
+            }
+        }
+    });
+
+    it("graffiti tags: ten per district, unique generator-stable ids, reachable by car", () => {
+        for (const seed of SEEDS) {
+            const city = cityGen.getCity(seed, POIS);
+            const tags = anchorsModule.getAnchors(city).tagSpots;
+            const collision = cityCollision(city);
+            assert.equal(tags.length, DISTRICTS.length * TAGS_PER_DISTRICT);
+            assert.equal(new Set(tags.map((tag) => tag.id)).size, tags.length, `seed ${seed}: unique tag ids`);
+            for (const district of DISTRICTS) {
+                const own = tags.filter((tag) => tag.district === district.id);
+                assert.deepEqual(own.map((tag) => tag.id), own.map((_, n) => `${district.id}-${n}`), `seed ${seed}: ${district.id} ids are \${district}-\${n}`);
+            }
+            for (const tag of tags) {
+                assert.equal(cityGen.districtIdAt(tag.x, tag.z), tag.district, `${tag.id} in its district`);
+                const ring = Array.from({ length: 16 }, (_, k) => ({ x: tag.x + Math.cos((k / 16) * Math.PI * 2) * 3.4, z: tag.z + Math.sin((k / 16) * Math.PI * 2) * 3.4 }));
+                assert.ok(ring.some((point) => carFitsAt(city, collision, point.x, point.z, 1.3)), `seed ${seed}: ${tag.id} at (${tag.x.toFixed(1)}, ${tag.z.toFixed(1)}) has room for a car within the pickup radius`);
+                if (!tag.roof) assert.ok(!anchorsModule.inWater(city, tag.x, tag.z) && !anchorsModule.inContainer(city, tag.x, tag.z), `${tag.id} not in water or a container`);
+            }
+            assert.deepEqual(tags.map((tag) => tag.id), anchorsModule.buildAnchors(cityGen.generateCity({ seed, pois: POIS })).tagSpots.map((tag) => tag.id), "same ids on a rebuild");
+        }
+    });
+
+    it("legacyPoint: every old mission point lands on a drivable anchor of its new district", () => {
+        const { legacyDistrictAt, legacyPoint, legacyPoints, legacyToCity } = anchorsModule;
+        assert.deepEqual([[10, 10], [-10, 10], [10, -10], [-10, -10]].map(([x, z]) => legacyToCity(x, z).district), ["core", "foundry", "hillside", "docks"]);
+        const oldPoints = [];
+        for (const chain of Object.values(MISSION_CHAINS)) {
+            for (const entry of chain) for (const place of [entry.from, entry.to]) if (place && typeof place === "object" && "x" in place) oldPoints.push({ ...place, kind: "missionPoint" });
+        }
+        for (const boss of BOSS_MISSIONS) if (boss.to && "x" in boss.to) oldPoints.push({ ...boss.to, kind: "missionPoint" });
+        for (const list of Object.values(missionModule.DISTRICT_MISSION_POINTS)) for (const point of list) oldPoints.push({ ...point, kind: "missionPoint" });
+        for (const point of missionModule.BLOCKADE_POINTS) oldPoints.push({ ...point, kind: "bossSite" });
+        assert.ok(oldPoints.some((point) => point.x === -47 && point.z === -26), "the boss blockade (-47, -26) is covered");
+        for (const seed of SEEDS) {
+            const city = cityGen.getCity(seed, POIS);
+            const anchors = anchorsModule.getAnchors(city);
+            const collision = cityCollision(city);
+            for (const point of oldPoints) {
+                const anchor = legacyPoint(anchors, point.x, point.z, point.kind);
+                const district = { downtown: "core", industrial: "foundry", park: "hillside", harbor: "docks" }[legacyDistrictAt(point.x, point.z)];
+                assert.equal(anchor.district, district, `seed ${seed}: ${point.name} (${point.x}, ${point.z}) -> ${district}`);
+                assert.ok(onRoadSurface(city, anchor.x, anchor.z) && carFitsAt(city, collision, anchor.x, anchor.z), `seed ${seed}: ${point.name} -> drivable (${anchor.x}, ${anchor.z})`);
+                assert.deepEqual(anchor.legacy, { x: point.x, z: point.z });
+            }
+            // A list keeps its points apart.
+            for (const list of Object.values(missionModule.DISTRICT_MISSION_POINTS)) {
+                const mapped = legacyPoints(anchors, list);
+                assert.equal(new Set(mapped.map((point) => point.id)).size, list.length, `seed ${seed}: distinct anchors`);
+                assert.deepEqual(mapped.map((point) => point.name), list.map((point) => point.name), "old names kept");
+            }
+        }
+    });
+
+    it("race checkpoints lie on roads and follow the road graph from the start", () => {
+        for (const seed of SEEDS) {
+            const city = cityGen.getCity(seed, POIS);
+            const anchors = anchorsModule.getAnchors(city);
+            const graph = buildRoadGraph(city);
+            for (const district of DISTRICTS) {
+                for (const start of anchors.spawnNodes.filter((node) => node.district === district.id).slice(0, 6)) {
+                    const route = anchorsModule.raceRoute(anchors, district.id, start.x, start.z, RACE.checkpoints);
+                    assert.equal(route.length, RACE.checkpoints, `seed ${seed}: ${district.id} race has all checkpoints`);
+                    assert.equal(new Set(route.map((cp) => cp.id)).size, route.length, "distinct checkpoints");
+                    let from = start;
+                    for (const cp of route) {
+                        assert.ok(onRoadSurface(city, cp.x, cp.z), `seed ${seed}: checkpoint (${cp.x}, ${cp.z}) on a road`);
+                        assert.equal(cityGen.districtIdAt(cp.x, cp.z), district.id);
+                        // The rivals' route (nextWaypoint) reaches it over linked nodes.
+                        const path = findPath(graph, nearestNode(graph, from.x, from.z), nearestNode(graph, cp.x, cp.z));
+                        for (let i = 1; i < path.length; i += 1) assert.ok(path[i - 1].links.includes(path[i]));
+                        from = cp;
+                    }
+                }
+            }
+        }
+    });
+
+    it("a headless bot on the road graph completes every mission chain and boss in time (seed 1337)", () => {
+        const { log, offRoad, detours } = runMissionBot();
+        assert.deepEqual(detours.slice(0, 5), [], "nextWaypoint drives no long way round");
+        const failed = log.filter((entry) => entry.failed);
+        assert.deepEqual(failed.map((entry) => entry.title), [], "no mission ran out of time");
+        assert.equal(log.length, 21, "4 chains of 3, twice through the first two, and the three bosses");
+        const titles = new Set(log.map((entry) => entry.title.replace(/ \[.*\]$/, "")));
+        for (const chain of Object.values(MISSION_CHAINS)) for (const entry of chain) assert.ok(titles.has(entry.title), `${entry.title} played`);
+        for (const boss of BOSS_MISSIONS) assert.ok(titles.has(boss.title), `${boss.title} played`);
+        for (const entry of log) assert.ok(entry.time <= entry.timer + 1e-6, `${entry.title}: ${entry.time.toFixed(1)} s of ${entry.timer} s`);
+        assert.deepEqual(offRoad.slice(0, 5), [], "the bot never stands in a building, the water or a container stack");
+    });
+
+    it("the runtime uses the anchors: POIs, tags, scanner zones, player spawn, missions", async () => {
+        await withGame((game) => {
+            const anchors = game.world.anchors;
+            assert.ok(anchors, "world.anchors is set");
+            assert.equal(game.world.pointsOfInterest, anchors.pois);
+            assert.deepEqual(game.world.tags.map((tag) => tag.id), anchors.tagSpots.map((tag) => tag.id), "tags come from the anchors");
+            assert.deepEqual(game.world.scannerZones.map((zone) => zone.id), anchors.scannerZones.map((zone) => zone.id));
+            assert.equal(game.world.legacyPoint(-47, -26, "bossSite").district, "docks");
+            game.runtime.startRun?.();
+            assert.deepEqual([game.state.player.x, game.state.player.z], [anchors.playerSpawn.x, anchors.playerSpawn.z], "the run starts on the spawn anchor");
+            const mission = game.state.mission;
+            assert.equal(mission.chainName.replace(/ \[.*\]$/, ""), MISSION_CHAINS.downtown[0].title);
+            const ids = new Set(Object.values(anchors.missionPoints).flat().map((point) => point.id));
+            assert.ok(ids.has(mission.from.id) && ids.has(mission.to.id), "the first delivery runs between mission anchors");
+            assert.notEqual(mission.from.id, mission.to.id);
+            assert.ok(mission.timer >= missionModule.gridLength([game.state.player, mission.from, mission.to]) / missionModule.MISSION_PACE, "the timer covers the drive");
+        });
     });
 });

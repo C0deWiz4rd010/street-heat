@@ -1,5 +1,7 @@
 // Declarative mission data. Numbers can be scaled by stage: { base, perStage, cap } = base + min(cap, stageScale * perStage).
-// Places: { poi: "id" } resolves to a point of interest, "anchor" to the district centre, otherwise { name, x, z }.
+// Places: { poi: "id" } resolves to a point of interest, "anchor" to the district hub, otherwise { name, x, z }.
+// Until Phase 6c the { name, x, z } places are points of the old 128 m map: helpers.legacy moves them to the
+// nearest mission anchor of the district that replaced the old one (world/anchors.js legacyPoint).
 
 export const MISSION_CHAINS = {
     downtown: [
@@ -195,7 +197,7 @@ export function scaleValue(value, stageScale) {
 
 /**
  * Turns a declarative entry into the config setMission() consumes.
- * `helpers`: { getPoi(id), anchor(), route(count) }.
+ * `helpers`: { getPoi(id), anchor(), route(count), legacy?(place) } (legacy remaps an old-map { name, x, z }).
  */
 export function resolveMission(entry, stage, helpers) {
     const stageScale = Math.floor((stage - 1) / 3);
@@ -203,7 +205,7 @@ export function resolveMission(entry, stage, helpers) {
         if (!spec) return undefined;
         if (spec === "anchor") return helpers.anchor();
         if (spec.poi) return helpers.getPoi(spec.poi);
-        return { ...spec };
+        return helpers.legacy ? helpers.legacy(spec) : { ...spec };
     };
     const { route, from, to, target, timer, minimumHeat, ...rest } = entry;
     const resolvedTarget = scaleValue(target, stageScale);

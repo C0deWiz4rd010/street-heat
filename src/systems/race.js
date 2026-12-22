@@ -4,13 +4,14 @@ import { nextWaypoint, nearestNode } from "../ai/police.js";
 import { clamp, turnToward, wrapAngle } from "../util/math.js";
 import { pickRivalModels } from "../data/vehicles.js";
 import { createCar } from "../vehicles.js";
-import { pushOutBuildings } from "../world.js";
+import { pushOutBuildings } from "../world/spatial.js";
+import { raceRoute } from "../world/anchors.js";
 import { savePose } from "../core/loop.js";
 
 /** Illegal street race: start ring -> checkpoints against AI rivals that follow the street graph. */
 export function createRaceSystem({
     state, scene, world, audio, sharedMaterials, roadGraph,
-    getDistrictAt, getDistrictWaypointRoute, distanceTo, removeMesh,
+    getDistrictAt, distanceTo, removeMesh,
     addCash, addReputation, addScore, refreshProgress, setStatus, spawnPopup, updateWanted,
 }) {
     // ---- Street race: start ring -> 4 checkpoints against 2 AI rivals. -------------------------------
@@ -23,8 +24,9 @@ export function createRaceSystem({
 
     function start(event) {
         const district = getDistrictAt(event.x, event.z);
-        const checkpoints = getDistrictWaypointRoute(district.id, RACE.checkpoints, state.mission.stage + 2);
         const hub = nearestNode(roadGraph, event.x, event.z);
+        // Checkpoints from street to street of the district, starting at the grid node beside the start.
+        const checkpoints = raceRoute(world.anchors, district.id, hub.x, hub.z, RACE.checkpoints);
         const racers = [];
         const rivalModels = pickRivalModels(CAR_MODELS, RACE.rivals);
         for (let index = 0; index < RACE.rivals; index += 1) {

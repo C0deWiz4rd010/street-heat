@@ -2,6 +2,11 @@ import { DEFAULT_BINDINGS, normalizeBindings } from "./bindings.js";
 import { QUALITY_CHOICES } from "./render/quality.js";
 
 const SETTINGS_KEY = "street-heat-settings";
+/**
+ * Format version of the stored settings (Save v5). 1 = everything before Save v5 (no field). A stored value below
+ * the current one runs the migrations in normalizeSettings once and is written back.
+ */
+export const SETTINGS_VERSION = 2;
 
 export const SETTINGS_DEFAULTS = {
     master: 0.8,
@@ -19,6 +24,7 @@ export const SETTINGS_DEFAULTS = {
     muted: false,
     onboardingDone: false,
     bindings: { ...DEFAULT_BINDINGS },
+    settingsVersion: SETTINGS_VERSION,
 };
 
 // Saved values from before the Phase 3 tiers.
@@ -27,6 +33,12 @@ const CAMERA_MODES = ["near", "normal", "far"];
 export const CAMERA_VIEWS = ["chase", "north"];
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const number = (value, fallback, min, max) => (Number.isFinite(Number(value)) && value !== null && value !== "" ? clamp(Number(value), min, max) : fallback);
+
+/** The stored format version: a missing or broken field counts as 1 (before Save v5). */
+export function storedSettingsVersion(raw) {
+    const version = raw?.settingsVersion;
+    return Number.isInteger(version) && version >= 1 ? version : 1;
+}
 
 function normalizeQuality(value, fallback) {
     const migrated = LEGACY_QUALITY[value] ?? value;
@@ -52,6 +64,7 @@ export function normalizeSettings(raw = {}, prefersReducedMotion = false, touchD
         muted: raw.muted === true,
         onboardingDone: raw.onboardingDone === true,
         bindings: normalizeBindings(raw.bindings),
+        settingsVersion: SETTINGS_VERSION,
     };
 }
 
@@ -75,8 +88,10 @@ export function createSettings({ storage = null, prefersReducedMotion = false, t
         stored = {};
     }
     const values = normalizeSettings(stored, prefersReducedMotion, touchDevice);
-    // Write a migrated legacy quality ("medium" -> "auto") back right away.
-    if (LEGACY_QUALITY[stored.quality]) save();
+    // An older format (e.g. the legacy quality "medium" -> "auto") is written back right away, once.
+    // Nothing stored yet: nothing to migrate, the defaults are written with the first change.
+    const outdated = Object.keys(stored).length > 0 && storedSettingsVersion(stored) < SETTINGS_VERSION;
+    if (outdated || LEGACY_QUALITY[stored.quality]) save();
 
     function save() {
         try {
@@ -87,7 +102,7 @@ export function createSettings({ storage = null, prefersReducedMotion = false, t
     }
 
     function set(key, value) {
-        if (!(key in SETTINGS_DEFAULTS)) return;
+        if (!(key in SETTINGS_DEFAULTS) || key === "settingsVersion") return;
         Object.assign(values, normalizeSettings({ ...values, [key]: value }, prefersReducedMotion, touchDevice));
         save();
         onChange(key, values[key], values);

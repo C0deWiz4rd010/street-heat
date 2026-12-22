@@ -12,7 +12,7 @@ import { confirmFocus, moveFocus } from "./menuNav.js";
 import { createOnboarding } from "./onboarding.js";
 import { createSettings } from "./settings.js";
 import { CAR_MODELS } from "./config.js";
-import { createWorld } from "./world.js";
+import { createWorld } from "./world/build.js";
 import { createLights, createSceneAndCamera, createSharedMaterials } from "./core/sceneSetup.js";
 import { installSeededRandom } from "./core/rng.js";
 import { createSimDt, readUrlOverrides } from "./core/urlOverrides.js";

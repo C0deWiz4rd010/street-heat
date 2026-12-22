@@ -7,7 +7,7 @@ export const PROGRESSION = [0, -4, 3, -2];
 export const CHORD_TONES = [0, 3, 7];
 
 // One key per district gives each part of the city its own colour (semitones above A).
-export const DISTRICT_KEYS = { downtown: 0, industrial: -2, park: 3, harbor: 5 };
+export const DISTRICT_KEYS = { core: 0, foundry: -2, hillside: 3, docks: 5, oldtown: -4 };
 export const BASE_HZ = 55; // A1
 export const STEPS_PER_BAR = 16;
 

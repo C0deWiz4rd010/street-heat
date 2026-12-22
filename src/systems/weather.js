@@ -3,6 +3,9 @@ import { WEATHER_MODES } from "../config.js";
 import { distanceSq } from "../util/math.js";
 import { dawnFactor } from "./night.js";
 
+// Top of the Foundry smokestack mesh (world/structures.js createSmokestack: a 26 m chimney on the ground).
+const SMOKESTACK_TOP = 26;
+
 /**
  * Atmosphere under permanent night: weather colours and fog, moonlight and hemisphere fill, wet roads,
  * storm lightning, industrial steam. Over the last 10 % of the night only the hemisphere colour brightens
@@ -49,8 +52,10 @@ export function createWeatherSystem({ state, scene, renderer, lights, post, audi
     }
 
     /** Per-frame: ease wetness, run storm lightning, animate the world. */
-    // Industrial steam: smokestack and tank vents puff while the player is nearby.
-    const steamSources = [{ x: -38, z: 38, y: 15 }, ...world.obstacles.filter((o) => o.type === "tank").map((o) => ({ x: o.x, z: o.z, y: 3.9 }))];
+    // Industrial steam: the Foundry smokestack (a city landmark, 26 m chimney) and tank vents puff while the player
+    // is nearby.
+    const stacks = (world.city?.landmarks ?? []).filter((landmark) => landmark.kind === "smokestack").map((landmark) => ({ x: landmark.x, z: landmark.z, y: SMOKESTACK_TOP }));
+    const steamSources = [...stacks, ...world.obstacles.filter((o) => o.type === "tank").map((o) => ({ x: o.x, z: o.z, y: 3.9 }))];
     // Puff options per source, built once (no object per puff).
     for (const source of steamSources) {
         const tall = source.y > 8;

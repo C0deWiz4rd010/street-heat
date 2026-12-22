@@ -1,6 +1,5 @@
 import * as THREE from "three";
-import { DISTRICTS, REPUTATION_GAINS, TAGS_PER_DISTRICT } from "../config.js";
-import { generateTags } from "../progression.js";
+import { DISTRICTS, REPUTATION_GAINS, TAGS_PER_DISTRICT, districtById } from "../config.js";
 import { distanceSq } from "../util/math.js";
 import { skipRandom, withPrivateRandom } from "../core/rng.js";
 
@@ -23,14 +22,10 @@ const UP = new THREE.Vector3(0, 1, 0);
  * Drawn as one InstancedMesh per district (GPU-R1: 4 draws instead of 40 meshes); a tag record keeps a handle
  * {mesh, index}. A collected tag scales its instance to 0, the roof bob writes the instance's y.
  */
-export function createTagSystem({ state, scene, world, getDistrictAt, addCash, addReputation, addScore, refreshProgress, setStatus, spawnParticle, spawnPopup }) {
+export function createTagSystem({ state, scene, world, addCash, addReputation, addScore, refreshProgress, setStatus, spawnParticle, spawnPopup }) {
     // ---- Graffiti tags: 10 per district, picked up by driving close. -------------------------------
-    const tagDefs = generateTags({
-        buildings: world.buildings,
-        districtIds: DISTRICTS.map((district) => district.id),
-        districtIdOf: (x, z) => getDistrictAt(x, z).id,
-        perDistrict: TAGS_PER_DISTRICT,
-    });
+    // The spots and their generator-stable ids (`${district}-${n}`) come from the city anchors (world/anchors.js).
+    const tagDefs = world.anchors.tagSpots;
     const { batches, materials: tagMaterialList } = withPrivateRandom(TAG_MESH_SEED, () => createTagBatches(scene, tagDefs));
     skipRandom(TAG_LEGACY_DRAWS);
     const tags = tagDefs.map((def, index) => {
@@ -76,7 +71,7 @@ export function createTagSystem({ state, scene, world, getDistrictAt, addCash, a
             setTagVisible(tag, false);
             state.tags.push(tag.id);
             state.stats.tagsRun += 1;
-            const district = DISTRICTS.find((entry) => entry.id === tag.districtId);
+            const district = districtById(tag.districtId);
             const owned = tags.filter((entry) => entry.districtId === tag.districtId && entry.collected).length;
             addScore(150, false, "other");
             const cash = addCash(40);

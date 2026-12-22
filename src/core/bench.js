@@ -15,23 +15,33 @@ export const BENCH_POSE_STEPS = 90;
 export const BENCH_FLIGHT_SECONDS = 60;
 const STEP_MS = 1000 / 60;
 
-// Heading 0 faces +z, PI/2 faces +x. Streets run along x and z at -52, -26, 0, 26, 52.
-const DOWNTOWN_POSES = [
-    { x: 26, z: 6, rotation: 0 },
-    { x: 34, z: 26, rotation: Math.PI / 2 },
-    { x: 52, z: 44, rotation: Math.PI },
-    { x: 8, z: 52, rotation: Math.PI / 2 },
-    { x: 26, z: 26, rotation: Math.PI / 4 },
-    { x: 0, z: 30, rotation: 0 },
-    { x: 44, z: 0, rotation: -Math.PI / 2 },
-    { x: 52, z: 12, rotation: 0 },
+// Heading 0 faces +z, PI/2 faces +x. Road lines run along x and z at -300, -225, ..., 300 (75 m apart; boulevards
+// at 0 and +-150). Core poses lie in Neon Core (|x|, |z| < 150), docks poses in the Docks quarter (x, z < -150).
+const CORE_POSES = [
+    { x: 75, z: 20, rotation: 0 },
+    { x: 30, z: 75, rotation: Math.PI / 2 },
+    { x: -75, z: 110, rotation: Math.PI },
+    { x: 20, z: -75, rotation: Math.PI / 2 },
+    { x: 75, z: 75, rotation: Math.PI / 4 },
+    { x: 0, z: 40, rotation: 0 },
+    { x: 110, z: 0, rotation: -Math.PI / 2 },
+    { x: -75, z: -40, rotation: 0 },
 ];
-const mirror = (pose) => ({ x: -pose.x, z: -pose.z, rotation: pose.rotation + Math.PI });
+const DOCKS_POSES = [
+    { x: -225, z: -200, rotation: 0 },
+    { x: -260, z: -225, rotation: Math.PI / 2 },
+    { x: -300, z: -180, rotation: Math.PI },
+    { x: -200, z: -150, rotation: -Math.PI / 2 },
+    { x: -225, z: -225, rotation: Math.PI / 4 },
+    { x: -160, z: -300, rotation: Math.PI / 2 },
+    { x: -270, z: -75, rotation: -Math.PI / 2 },
+    { x: -225, z: -100, rotation: Math.PI },
+];
 
 export const BENCH_SCENE_SETUP = {
     menu: { menu: true, heat: 0, weather: "clear", poses: Array.from({ length: 8 }, (_, i) => ({ orbit: (i * Math.PI) / 4 })) },
-    core: { menu: false, heat: 5, weather: "clear", poses: DOWNTOWN_POSES },
-    docks: { menu: false, heat: 2, weather: "rain", poses: DOWNTOWN_POSES.map(mirror) },
+    core: { menu: false, heat: 5, weather: "clear", poses: CORE_POSES },
+    docks: { menu: false, heat: 2, weather: "rain", poses: DOCKS_POSES },
 };
 
 function prepareScene({ runtime, state }, setup, seed) {

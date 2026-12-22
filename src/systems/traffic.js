@@ -1,14 +1,21 @@
-import { CAR_MODELS, CONFIG, DISTRICTS } from "../config.js";
+import { CAR_MODELS, CONFIG, DISTRICTS, districtById } from "../config.js";
+import { districtBounds, districtIdAt } from "../world/cityGen.js";
 import { distanceSq, wrapAngle, axisYaw } from "../util/math.js";
 import { pickCivilian } from "../data/vehicles.js";
 import { addCollisionSpin, vehicleRadius } from "../physics/vehicle.js";
 import { createCar } from "../vehicles.js";
-import { pushOutBuildings } from "../world.js";
+import { pushOutBuildings } from "../world/spatial.js";
 import { createBodyContact, nudgePlayer, resolveBodies } from "../world/collision.js";
 import { savePose } from "../core/loop.js";
 
-// Lane centre distance from the street centre line (about a quarter of the 5.4 m street).
+// Lane centre distance from the street centre line (Phase 4c moves the lanes onto the graph edges with an
+// offset per road class).
 export const TRAFFIC_LANE_OFFSET = 1.35;
+// Ambient traffic spawns on the road lines within this window around the player, at least TRAFFIC_SPAWN_MIN away
+// (the 640 m city would leave the player's surroundings empty otherwise; Phase 4c recycles cars as well).
+export const TRAFFIC_SPAWN_RANGE = 110;
+const TRAFFIC_SPAWN_MIN = 30;
+const MAX_TRAFFIC_WEIGHT = Math.max(...DISTRICTS.map((district) => district.traffic ?? 1));
 
 /**
  * Cross-axis coordinate of the right-hand lane on `street` for a car driving along `axis` in `direction`.
@@ -238,15 +245,12 @@ export function createTrafficSystem({
     }
 
     function spawn() {
-        const district = chooseTrafficDistrict();
+        const axis = Math.random() < 0.5 ? "x" : "z";
+        const direction = Math.random() < 0.5 ? -1 : 1;
+        const { street, pos, district } = pickSpawnSpot(axis);
         const model = pickCivilian(district.id);
         // Spawned as the 2-draw LOD; the runtime switches near cars to full detail before the next render.
         const mesh = createCar(model, sharedMaterials, { lod: "low" });
-        const axis = Math.random() < 0.5 ? "x" : "z";
-        const streetOptions = getDistrictTrafficStreets(axis, district);
-        const street = streetOptions[Math.floor(Math.random() * streetOptions.length)];
-        const pos = getDistrictTrafficPosition(axis, district);
-        const direction = Math.random() < 0.5 ? -1 : 1;
         // Right-hand traffic: each direction keeps its own lane (TRAF-1).
         const lane = laneCoordinate(axis, street, direction);
         const x = axis === "x" ? pos : lane;
@@ -254,7 +258,7 @@ export function createTrafficSystem({
         mesh.position.set(x, 0.35, z);
         mesh.rotation.y = axisYaw(axis, direction);
         scene.add(mesh);
-        const baseSpeed = district.id === "park" ? 3.1 : district.id === "harbor" ? 3.8 : district.id === "industrial" ? 4.2 : 5.1;
+        const baseSpeed = district.id === "hillside" ? 3.1 : district.id === "docks" ? 3.8 : district.id === "foundry" ? 4.2 : district.id === "oldtown" ? 3.6 : 5.1;
         const naturalSpeed = baseSpeed + Math.random() * 3.2;
         const carRadius = vehicleRadius(model);
         const car = { mesh, x, z, rotation: mesh.rotation.y, axis, direction, lane, speed: naturalSpeed, naturalSpeed, pushVx: 0, pushVz: 0, radius: carRadius, model, cooldown: 0, nearMissCooldown: 0, districtId: district.id, skidX: Infinity, skidZ: Infinity };
@@ -263,34 +267,49 @@ export function createTrafficSystem({
         return car;
     }
 
-    function chooseTrafficDistrict() {
-        const totalWeight = DISTRICTS.reduce((sum, district) => sum + (district.traffic ?? 1), 0);
-        let roll = Math.random() * totalWeight;
-        for (const district of DISTRICTS) {
-            roll -= district.traffic ?? 1;
-            if (roll <= 0) return district;
+    /**
+     * A spot on a road line near the player: a line within TRAFFIC_SPAWN_RANGE across, a point within it along,
+     * not closer than TRAFFIC_SPAWN_MIN. Busy districts accept more spots (district.traffic).
+     */
+    function pickSpawnSpot(axis) {
+        const px = state.player.x;
+        const pz = state.player.z;
+        const across = axis === "x" ? pz : px;
+        const alongCenter = axis === "x" ? px : pz;
+        const lines = CONFIG.map.streets;
+        const limit = CONFIG.map.size * 0.46;
+        let spot = null;
+        for (let tries = 0; tries < 8; tries += 1) {
+            const near = lines.filter((line) => Math.abs(line - across) <= TRAFFIC_SPAWN_RANGE);
+            const options = near.length ? near : lines;
+            const street = options[Math.floor(Math.random() * options.length)];
+            const pos = Math.max(-limit, Math.min(limit, alongCenter + (Math.random() * 2 - 1) * TRAFFIC_SPAWN_RANGE));
+            const x = axis === "x" ? pos : street;
+            const z = axis === "z" ? pos : street;
+            const district = districtById(districtIdAt(x, z)) ?? DISTRICTS[0];
+            spot = { street, pos, district };
+            if (Math.hypot(x - px, z - pz) < TRAFFIC_SPAWN_MIN) continue;
+            if (Math.random() * MAX_TRAFFIC_WEIGHT <= (district.traffic ?? 1)) break;
         }
-        return DISTRICTS[DISTRICTS.length - 1];
+        return spot;
     }
 
+    /** Road lines inside the district's bounds that a car driving along `axis` can use. */
     function getDistrictTrafficStreets(axis, district) {
-        const options = CONFIG.map.streets.filter((street) => {
-            if (axis === "x") return district.z < 0 ? street <= 0 : street >= 0;
-            return district.x < 0 ? street <= 0 : street >= 0;
-        });
+        const bounds = districtBounds(district.id);
+        const lo = axis === "x" ? bounds.minZ : bounds.minX;
+        const hi = axis === "x" ? bounds.maxZ : bounds.maxX;
+        const options = CONFIG.map.streets.filter((street) => street >= lo && street <= hi);
         return options.length > 0 ? options : CONFIG.map.streets;
     }
 
+    /** A coordinate along `axis` inside the district's bounds (and inside the map). */
     function getDistrictTrafficPosition(axis, district) {
+        const bounds = districtBounds(district.id);
         const limit = CONFIG.map.size * 0.46;
-        if (axis === "x") {
-            return district.x < 0
-                ? -Math.random() * limit
-                : Math.random() * limit;
-        }
-        return district.z < 0
-            ? -Math.random() * limit
-            : Math.random() * limit;
+        const lo = Math.max(-limit, axis === "x" ? bounds.minX : bounds.minZ);
+        const hi = Math.min(limit, axis === "x" ? bounds.maxX : bounds.maxZ);
+        return lo + Math.random() * (hi - lo);
     }
 
     return { update, spawn, streets: getDistrictTrafficStreets, position: getDistrictTrafficPosition };

@@ -108,7 +108,7 @@ export function createPlayerSystem({
         setCarCircles(player, model);
         player.wallHitCooldown = Math.max(0, (player.wallHitCooldown ?? 0) - dt);
         const district = state.district ?? DISTRICTS[0];
-        const inShortcut = district.id === "park" && isInsideShortcutZone(player.x, player.z);
+        const inShortcut = district.id === "hillside" && isInsideShortcutZone(player.x, player.z);
         const surface = applyOffroadPerk(surfaceAt(player.x, player.z, district.id, inShortcut), model, perkSurface);
         const gripLevel = state.upgrades.grip;
         const nitroLevel = state.upgrades.nitro;
@@ -206,7 +206,7 @@ export function createPlayerSystem({
 
         moveAndCollide(player, mass, boostedMax, dt);
 
-        const nextShortcut = getDistrictAt(player.x, player.z).id === "park" && isInsideShortcutZone(player.x, player.z);
+        const nextShortcut = getDistrictAt(player.x, player.z).id === "hillside" && isInsideShortcutZone(player.x, player.z);
         if (nextShortcut && !player.inShortcut) state.mission.shortcutEntries += 1;
         player.inShortcut = nextShortcut;
         // The mesh follows in syncVisuals (interpolated between steps).
@@ -458,6 +458,10 @@ export function createPlayerSystem({
             return;
         }
         state.playerModelIndex = index;
+        // Car Mastery: state.upgrades now reads the new car's levels; re-check tuning parts and the caps.
+        state.upgradeVersion = (state.upgradeVersion ?? 0) + 1;
+        state.player.health = Math.min(state.player.health, getMaxHealth());
+        state.player.nitro = Math.min(state.player.nitro, getNitroMax());
         const oldRotation = playerCar.rotation.y;
         replaceCarModel(playerCar, CAR_MODELS[index], sharedMaterials);
         playerCar.rotation.y = oldRotation;

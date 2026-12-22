@@ -1,15 +1,15 @@
 # Street Heat
 
-Street Heat ist ein Neon-Noir-Fluchtspiel im Browser, gebaut mit Three.js und Vite. Du driftest durch eine Stadt mit vier Bezirken, entkommst einer Polizei, die Sichtlinien und Straßen ernst nimmt, sammelst Combos, schaltest Autos frei und baust deinen Ruf in jedem Bezirk auf.
+Street Heat ist ein Neon-Noir-Fluchtspiel im Browser, gebaut mit Three.js und Vite. Du driftest durch eine Stadt mit fünf Bezirken, entkommst einer Polizei, die Sichtlinien und Straßen ernst nimmt, sammelst Combos, schaltest Autos frei und baust deinen Ruf in jedem Bezirk auf.
 
 ## Features
 
 - **Fahren:** Velocity-basierte Physik mit Drift, Trail-Braking, Nitro, Untergründen (Straße, Pflaster, Schotter, Dock, Gras) und zehn Autos mit eigenem Charakter (vier Klassiker, Hornet, vier Bezirks-Signaturautos freischaltbar über Ruf, das Endgame-Auto Wraith) samt kleinen Perks (Wraith: Polizei sieht dich schlechter, Scarab: Offroad-Grip, Forge: längerer Nitro). Beschädigte Autos qualmen und funken.
-- **Stadt:** Vier Bezirke (Downtown, Industrial, Park, Harbor) mit eigener Tonart, Lichtfarbe und Details. Dauer-Nacht (eine Nacht von 22:00 bis zum Morgengrauen), Regen, Nebel und Gewitter mit Blitzen. Fester Seed, die Karte sieht immer gleich aus.
-- **Polizei:** Verfolgung über das Straßennetz (A\*), Sichtlinie und Suchverhalten, Rollen (Tail, Flank, Ram, PIT, Zange, Blocker), Roadblocks, Spike-Strips mit Vorwarnung, EMP, Helikopter bei Heat 5.
+- **Stadt:** Eine generierte Stadt von 640 × 640 m (`src/world/cityGen.js`) mit fünf Bezirken (Neon Core, Docks, Foundry, Old Town, Hillside Park), eigener Tonart, Lichtfarbe und Details. Drei Straßenklassen (Boulevards 16 m, Avenues 10 m, Gassen 5 m), eine Diagonale, deutsche Straßennamen und überdachte Garageneinfahrten als Deckung vor Polizei und Helikopter. Missionspunkte, Tags, Boss-Orte, Event-Spots und Scanner kommen aus einer Anker-API (`src/world/anchors.js`) mit generatorstabilen IDs. Dauer-Nacht (eine Nacht von 22:00 bis zum Morgengrauen), Regen, Nebel und Gewitter mit Blitzen. Fester Seed, die Stadt sieht immer gleich aus.
+- **Polizei:** Verfolgung über den Straßengraphen der Stadt (A\* mit Binär-Heap, allokationsfrei), Sichtlinie (Gebäude und Container blockieren sie) und Suchverhalten, Rollen (Tail, Flank, Ram, PIT, Zange, Blocker), Roadblocks, Spike-Strips mit Vorwarnung, EMP, Helikopter bei Heat 5.
 - **Missionen:** Missionsketten pro Bezirk (deklarativ in `src/data/missions.js`), Boss-Aufträge, Modifier („Nachtfahrt“, „Keine Bremse“, „Erzwungene Verfolgung“, „Zeitangriff“) und ein echter Fail-State mit Wiederholen gegen Cash.
-- **Events und Sammelobjekte:** Welt-Events, illegale Straßenrennen gegen KI-Rivalen, 40 Graffiti-Tags (10 pro Bezirk).
-- **Progression:** Garage mit Autos, Upgrades (sichtbares Tuning) und Looks (19 Lackierungen mit Finish und Livery, Felgen, Unterboden-Neon, Nitro-Flamme, Scheinwerferfarbe) mit drehbarer 3D-Vorschau in der Garage. Bezirksruf mit fünf Stufen und Freischaltungen, Contracts, Achievements, Run-Zusammenfassung mit Score-Aufschlüsselung.
+- **Events und Sammelobjekte:** Welt-Events, illegale Straßenrennen gegen KI-Rivalen, 50 Graffiti-Tags (10 pro Bezirk).
+- **Progression:** Garage mit Autos, Upgrades pro Auto (Car Mastery, sichtbares Tuning) und Looks pro Auto (19 Lackierungen mit Finish und Livery, Felgen, Unterboden-Neon, Nitro-Flamme, Scheinwerferfarbe) mit drehbarer 3D-Vorschau in der Garage. Bezirksruf mit fünf Stufen und Freischaltungen, Contracts, Achievements, Run-Zusammenfassung mit Score-Aufschlüsselung.
 - **Audio:** Rein synthetisch: Motor mit Gängen und eigener Stimme pro Auto (V8, Turbo, Diesel, Elektro, Zweitakter), Sirenen (Wail, Hi-Lo, Yelp), Rotor, Effekte und eine prozedurale Synthwave-Musik, deren Ebenen mit dem Heat wachsen. Getrennte Regler für Gesamt, Musik und Effekte.
 - **Eingabe:** Tastatur (frei belegbar), Gamepad (analog, Rumble, Menünavigation), Touch (virtueller Stick).
 
@@ -54,7 +54,9 @@ Die Architektur steht in [`docs/architecture.md`](docs/architecture.md). Kurz: `
 
 ### Spielstand
 
-Der Spielstand liegt im `localStorage` unter `neon-pursuit-profile-v2` (der Name blieb aus Kompatibilität), das Format trägt eine eigene `version` (aktuell 3). Ältere Stände werden beim Laden migriert, beschädigte fallen auf ein frisches Profil zurück.
+Der Spielstand (Save v5) liegt im `localStorage` unter `streetheat.v5.profile`. Er enthält Cash, Bestscore, freigeschaltete und gewähltes Auto, Upgrades und Looks **pro Auto**, Freischaltungen, Ruf pro Bezirk (`rep`), Bezirks-Freischaltungen (`districtUnlocks: {jobs, hideouts}`), Medaillen pro Modus, gesammelte Tags (stabile IDs wie `docks-3`), den laufenden Contract, Achievements, Lebenszeit-Zähler und `settingsVersion`. Beim Laden wird jedes Feld geprüft: Unbekanntes, falsche Typen, NaN, Infinity und negative Werte fallen auf den Standard zurück, eine leere Autoliste auf das Startauto.
+
+Stände aus der Zeit vor der neuen Stadt (`neon-pursuit-profile-v2`, `neon-pursuit-best`) werden **nicht** übernommen, sondern beim ersten Start entfernt: Es beginnt ein frisches Profil. Ghosts liegen unter `streetheat.v5.ghost.<strecke>`, die Tages-Bestenliste unter `streetheat.v5.daily`, beide getrennt vom Profil („Profil löschen“ lässt sie stehen). Die Einstellungen bleiben unter `street-heat-settings` und tragen eine eigene `settingsVersion`.
 
 ## Tech
 

@@ -1,10 +1,11 @@
 export const CONFIG = {
     map: {
-        size: 128,
-        streets: [-52, -26, 0, 26, 52],
-        blockCenters: [-39, -13, 13, 39],
-        streetWidth: 5.4,
-        blockSize: 19,
+        // Phase 4b city (world/cityGen.js): 640 x 640 m, road lines 75 m apart on both axes (boulevards 16 m at
+        // 0 and +-150, avenues 10 m, alleys 5 m inside the blocks, one diagonal avenue).
+        size: 640,
+        streets: [-300, -225, -150, -75, 0, 75, 150, 225, 300],
+        // Avenue width: the lane and spawn jitter of the line roads (boulevards are wider, see cityGen.lineWidth).
+        streetWidth: 10,
         poiRadius: 5.8,
     },
     player: {
@@ -23,6 +24,8 @@ export const CONFIG = {
     police: {
         maxCount: 16,
         spawnDistance: 34,
+        // Reinforcements that are not spawned "near" arrive from this far off (was 45 % of the old 128 m map).
+        farSpawnDistance: 70,
         searchDistance: 38,
         collisionRadius: 2.35,
         decayDelay: 7,
@@ -31,6 +34,10 @@ export const CONFIG = {
         roadblockCooldown: 8,
     },
     pickups: {
+        // Pickups, events and mission drops spawn inside their district, within this window around the player.
+        spawnRadius: 140,
+        // Pickups farther than this from the player are removed (beyond the mission seeding band of 170 m).
+        despawnRadius: 220,
         startCount: 20,
         maxCount: 22,
         collectRadius: 2.65,
@@ -72,7 +79,8 @@ export const CONFIG = {
         },
     },
     ui: {
-        minimapRange: 74,
+        // Metres from the player to the minimap edge (the 640 m city has 75 m blocks).
+        minimapRange: 96,
     },
 };
 
@@ -189,12 +197,32 @@ export const HEAT_TIERS = [
     { level: 5, name: "MAYHEM", score: 1.8, police: 14, tactics: "Alles auf dich" },
 ];
 
+// Five districts of the Phase 4b city (world/cityGen.js districtIdAt: Neon Core in the middle, the quarters around
+// it). The four old ids stay valid through LEGACY_DISTRICT_IDS (districtById, canonicalDistrictId), so data and
+// saves that still name downtown, industrial, park or harbor resolve to Neon Core, Foundry, Hillside Park and Docks.
 export const DISTRICTS = [
     {
-        id: "harbor",
-        name: "Hafenzone",
-        x: -1,
-        z: -1,
+        id: "core",
+        legacyId: "downtown",
+        name: "Neon Core",
+        color: "#6ec3ff",
+        bonus: "Cash-Bonus",
+        traffic: 1.55,
+        cashMultiplier: 1.28,
+        healMultiplier: 1,
+        nitroRegenBonus: 0,
+        shortcutBoost: 0,
+        eventRate: 1.04,
+        eventCashMultiplier: 1.08,
+        eventScoreMultiplier: 1.08,
+        eventHeatBonus: 0,
+        pickupWeights: { cash: 0.34, repair: 0.11, nitro: 0.14, intel: 0.13, parts: 0.14, emp: 0.14 },
+        eventWeights: { cashDrop: 0.24, partsCache: 0.08, hotVan: 0.18, roadClosure: 0.08, vipConvoy: 0.18, streetRace: 0.14, hiddenCache: 0.1 },
+    },
+    {
+        id: "docks",
+        legacyId: "harbor",
+        name: "Docks",
         color: "#5a9bb0",
         bonus: "High-Risk-Events",
         traffic: 0.9,
@@ -210,10 +238,45 @@ export const DISTRICTS = [
         eventWeights: { cashDrop: 0.1, partsCache: 0.08, hotVan: 0.3, roadClosure: 0.14, vipConvoy: 0.22, streetRace: 0.08, hiddenCache: 0.08 },
     },
     {
-        id: "park",
-        name: "Park",
-        x: 1,
-        z: -1,
+        id: "foundry",
+        legacyId: "industrial",
+        name: "Foundry",
+        color: "#d39a54",
+        bonus: "Teile, Repair und Drift-Höfe",
+        traffic: 1.1,
+        cashMultiplier: 1,
+        healMultiplier: 1.35,
+        nitroRegenBonus: 0,
+        shortcutBoost: 0,
+        eventRate: 1,
+        eventCashMultiplier: 1,
+        eventScoreMultiplier: 1,
+        eventHeatBonus: 0,
+        pickupWeights: { cash: 0.14, repair: 0.26, nitro: 0.12, intel: 0.1, parts: 0.3, emp: 0.08 },
+        eventWeights: { cashDrop: 0.1, partsCache: 0.26, hotVan: 0.18, roadClosure: 0.24, vipConvoy: 0.06, streetRace: 0.04, hiddenCache: 0.12 },
+    },
+    {
+        id: "oldtown",
+        legacyId: null,
+        name: "Old Town",
+        color: "#e07a5f",
+        bonus: "Gassen und Verstecke",
+        traffic: 0.8,
+        cashMultiplier: 1.1,
+        healMultiplier: 1,
+        nitroRegenBonus: 0,
+        shortcutBoost: 0,
+        eventRate: 1.1,
+        eventCashMultiplier: 1.05,
+        eventScoreMultiplier: 1.1,
+        eventHeatBonus: 0,
+        pickupWeights: { cash: 0.24, repair: 0.14, nitro: 0.14, intel: 0.2, parts: 0.12, emp: 0.16 },
+        eventWeights: { cashDrop: 0.16, partsCache: 0.12, hotVan: 0.14, roadClosure: 0.1, vipConvoy: 0.1, streetRace: 0.08, hiddenCache: 0.3 },
+    },
+    {
+        id: "hillside",
+        legacyId: "park",
+        name: "Hillside Park",
         color: "#78c86c",
         bonus: "Nitro und Abkürzungen",
         traffic: 0.45,
@@ -231,52 +294,30 @@ export const DISTRICTS = [
         pickupWeights: { cash: 0.17, repair: 0.1, nitro: 0.39, intel: 0.12, parts: 0.06, emp: 0.16 },
         eventWeights: { cashDrop: 0.18, partsCache: 0.12, hotVan: 0.08, roadClosure: 0.06, vipConvoy: 0.08, streetRace: 0.28, hiddenCache: 0.2 },
     },
-    {
-        id: "industrial",
-        name: "Industrie",
-        x: -1,
-        z: 1,
-        color: "#d39a54",
-        bonus: "Teile und Repair",
-        traffic: 1.1,
-        cashMultiplier: 1,
-        healMultiplier: 1.35,
-        nitroRegenBonus: 0,
-        shortcutBoost: 0,
-        eventRate: 1,
-        eventCashMultiplier: 1,
-        eventScoreMultiplier: 1,
-        eventHeatBonus: 0,
-        pickupWeights: { cash: 0.14, repair: 0.26, nitro: 0.12, intel: 0.1, parts: 0.3, emp: 0.08 },
-        eventWeights: { cashDrop: 0.1, partsCache: 0.26, hotVan: 0.18, roadClosure: 0.24, vipConvoy: 0.06, streetRace: 0.04, hiddenCache: 0.12 },
-    },
-    {
-        id: "downtown",
-        name: "Downtown",
-        x: 1,
-        z: 1,
-        color: "#6ec3ff",
-        bonus: "Cash-Bonus",
-        traffic: 1.55,
-        cashMultiplier: 1.28,
-        healMultiplier: 1,
-        nitroRegenBonus: 0,
-        shortcutBoost: 0,
-        eventRate: 1.04,
-        eventCashMultiplier: 1.08,
-        eventScoreMultiplier: 1.08,
-        eventHeatBonus: 0,
-        pickupWeights: { cash: 0.34, repair: 0.11, nitro: 0.14, intel: 0.13, parts: 0.14, emp: 0.14 },
-        eventWeights: { cashDrop: 0.24, partsCache: 0.08, hotVan: 0.18, roadClosure: 0.08, vipConvoy: 0.18, streetRace: 0.14, hiddenCache: 0.1 },
-    },
 ];
+
+/** Old district id -> Phase 4b district id. */
+export const LEGACY_DISTRICT_IDS = Object.freeze({ downtown: "core", industrial: "foundry", park: "hillside", harbor: "docks" });
+
+/** The current id for a district id that may be an old one (downtown, industrial, park, harbor). */
+export function canonicalDistrictId(id) {
+    return LEGACY_DISTRICT_IDS[id] ?? id;
+}
+
+/** District record by current or old id; null when unknown. */
+export function districtById(id) {
+    const canonical = canonicalDistrictId(id);
+    for (let i = 0; i < DISTRICTS.length; i += 1) if (DISTRICTS[i].id === canonical) return DISTRICTS[i];
+    return null;
+}
 
 // Extra contracts that unlock with a district's reputation tier 2.
 export const DISTRICT_CONTRACTS = [
-    { id: "tagsDowntown", district: "downtown", label: "Downtown-Writer", description: "Sprühe 3 Graffiti-Tags in Downtown.", metric: "tagsRun", target: 3, reward: 520 },
-    { id: "tagsIndustrial", district: "industrial", label: "Rost-Writer", description: "Sprühe 3 Graffiti-Tags im Industriebezirk.", metric: "tagsRun", target: 3, reward: 520 },
-    { id: "tagsPark", district: "park", label: "Park-Writer", description: "Sprühe 3 Graffiti-Tags im Park.", metric: "tagsRun", target: 3, reward: 520 },
-    { id: "tagsHarbor", district: "harbor", label: "Hafen-Writer", description: "Sprühe 3 Graffiti-Tags im Hafen.", metric: "tagsRun", target: 3, reward: 520 },
+    { id: "tagsDowntown", district: "core", label: "Neon-Writer", description: "Sprühe 3 Graffiti-Tags in Neon Core.", metric: "tagsRun", target: 3, reward: 520 },
+    { id: "tagsIndustrial", district: "foundry", label: "Rost-Writer", description: "Sprühe 3 Graffiti-Tags in der Foundry.", metric: "tagsRun", target: 3, reward: 520 },
+    { id: "tagsPark", district: "hillside", label: "Park-Writer", description: "Sprühe 3 Graffiti-Tags im Hillside Park.", metric: "tagsRun", target: 3, reward: 520 },
+    { id: "tagsHarbor", district: "docks", label: "Hafen-Writer", description: "Sprühe 3 Graffiti-Tags in den Docks.", metric: "tagsRun", target: 3, reward: 520 },
+    { id: "tagsOldtown", district: "oldtown", label: "Gassen-Writer", description: "Sprühe 3 Graffiti-Tags in der Old Town.", metric: "tagsRun", target: 3, reward: 520 },
 ];
 
 export const WEATHER_MODES = {
@@ -495,7 +536,7 @@ export const CAR_MODELS = [
         name: "Scarab",
         description: "Rallye-Crossover mit Bodenfreiheit. Park-Signatur.",
         unlockCost: 12000,
-        requires: { district: "park", tier: 2 },
+        requires: { district: "hillside", tier: 2 },
         color: "#3f8f4f",
         trim: "#1a2018",
         body: "suv",
@@ -524,7 +565,7 @@ export const CAR_MODELS = [
         name: "Barge",
         description: "Heckflossen-Kreuzer: schwer, stabil, riesiger Wendekreis. Downtown-Signatur.",
         unlockCost: 13000,
-        requires: { district: "downtown", tier: 2 },
+        requires: { district: "core", tier: 2 },
         color: "#b02f3a",
         trim: "#d9dee6",
         body: "cruiser",
@@ -552,7 +593,7 @@ export const CAR_MODELS = [
         name: "Forge",
         description: "Hot-Rod-Pickup mit Kompressor und Auspuffstacks. Industrial-Signatur.",
         unlockCost: 15000,
-        requires: { district: "industrial", tier: 2 },
+        requires: { district: "foundry", tier: 2 },
         color: "#d1561f",
         trim: "#1c1410",
         body: "pickup",
@@ -581,7 +622,7 @@ export const CAR_MODELS = [
         name: "Tide",
         description: "Dachloser Strand-Buggy mit Neon: leicht, schnell, rollt in Kurven. Harbor-Signatur.",
         unlockCost: 12500,
-        requires: { district: "harbor", tier: 2 },
+        requires: { district: "docks", tier: 2 },
         color: "#ff6f61",
         trim: "#0e3b43",
         body: "buggy",
@@ -645,13 +686,16 @@ export const PICKUP_TYPES = {
     emp: { color: "#f7fbff", score: 180, emp: true, wanted: -1, label: "EMP" },
 };
 
+// Points of interest on open lots beside a road (world/cityGen.js keeps 11 m around each free of buildings and
+// props): Safehouse in the Docks, Garage and Tankstelle in Neon Core, Precinct and Baustelle in the Foundry,
+// Depot in Old Town.
 export const POIS = [
-    { id: "safehouse", name: "Safehouse", x: -39, z: -39, color: "#57d68d" },
-    { id: "garage", name: "Garage", x: 39, z: -39, color: "#ffc64d" },
-    { id: "precinct", name: "Precinct", x: -39, z: 39, color: "#63c8ff" },
-    { id: "depot", name: "Depot", x: 39, z: 13, color: "#ff6a4f" },
-    { id: "fuel", name: "Tankstelle", x: 13, z: 39, color: "#fff08a" },
-    { id: "yard", name: "Baustelle", x: -13, z: 13, color: "#c9a5ff" },
+    { id: "safehouse", name: "Safehouse", x: -187.5, z: -168, color: "#57d68d" },
+    { id: "garage", name: "Garage", x: 52, z: -17, color: "#ffc64d" },
+    { id: "precinct", name: "Precinct", x: -112.5, z: 168, color: "#63c8ff" },
+    { id: "depot", name: "Depot", x: 168, z: 112.5, color: "#ff6a4f" },
+    { id: "fuel", name: "Tankstelle", x: -37.5, z: 17, color: "#fff08a" },
+    { id: "yard", name: "Baustelle", x: -187.5, z: 89, color: "#c9a5ff" },
 ];
 
 CONTRACTS.push(...DISTRICT_CONTRACTS);

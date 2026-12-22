@@ -23,7 +23,7 @@ export const PROP_CHUNK_MIN = 12;
 
 /**
  * Ground light pool of a street lamp, one splat type per lamp tint (src/render/splats.js registry). `radius`:
- * pools are drawn for lamps this close to the drawn player: the whole current map from its centre (menu orbit),
+ * pools are drawn for lamps this close to the drawn player: the menu orbit around the city centre
  * and the gameplay view (top edge about 45 m ahead) with room to spare.
  */
 export const LAMP_POOL = Object.freeze({ size: 10, intensity: 0.38, radius: 96 });
