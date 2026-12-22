@@ -636,3 +636,47 @@ Sechs Seeds je Zeile sind wenig, einzelne Mediane schwanken stark.
 ### Build (`npm run build`)
 
 `index-*.js` 440,41 kB (gzip 160,41; 6a: 430,94 / 156,31), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,31 kB (1,56), `index-*.css` 19,24 kB (4,80).
+
+## Phase 6c (Jobs, Economy, Stil-System)
+
+Gemessen am 2026-12-22 (Node 24.17), Vergleich mit Phase 6b (`885a883`).
+
+### Allokationen (3600 Schritte, 0 GCs im Fenster)
+
+| Stand | Steady KB | mit Spawns KB |
+|---|---|---|
+| 6b | 222 208 | 272 500 |
+| 6c | 213 512 | 271 750 |
+
+Grenzen unverändert (230 und 285 MB); die TODO-Ziele (64 KB, 256 KB) bleiben offen.
+
+### Fluchtbot (`node scripts/fairness.mjs . <seed>`)
+
+Entkommen, Heat 1 / 2 / 3 / 4:
+
+| Stand | Seeds 1–6 (von je 6) | Seeds 1–18 (von je 18) | Median Überleben in „hold“ 1–5, Seeds 1–18 (s) |
+|---|---|---|---|
+| 6b | 5 / 3 / 2 / 0 | 12 / 6 / 3 / 0 | 72 / 69 / 64 / 48 / 46 |
+| 6c | 3 / 2 / 3 / 0 | 11 / 4 / 5 / 0 | 64 / 57 / 52 / 40 / 39 |
+
+Die Summe der Fluchten ist praktisch gleich (21 und 20 von 72), deshalb wurde nichts nachgestellt. Die kürzere Überlebenszeit passt zum Wegfall der „Letzten Chance“. Der Bot nutzt kein Nitro und keine Jobs. Der Getaway-Bot (fährt mit Nitro und ohne Ausweichen durch den Verkehr) schafft in der Testauswahl 2 von 6, über die Seeds 1–24 sind es 11 von 24; die Verfolger schüttelt er 22-mal ab, 13 Läufe enden mit Totalschaden.
+
+### Bench-Posen im Browser-Pane (`?bench=…&mode=poses&seed=1337&dynres=0&audiotest&tier=…`)
+
+Alle 9 Kombinationen, Konsole ohne Fehler.
+
+| Szene / Tier | Haupt-Calls Ø / max | Schatten max | Dreiecke max |
+|---|---|---|---|
+| core high / low / mobile | 172 / 196 · 142 / 160 · 112 / 127 | 51 / 10 / 0 | 46 992 / 38 838 / 33 096 |
+| docks high / low / mobile | 135 / 166 · 107 / 132 · 83 / 102 | 34 / 11 / 0 | 30 094 / 24 524 / 22 944 |
+| menu high / low / mobile | 194 / 201 · 162 / 170 · 135 / 143 | 35 / 8 / 0 | 42 036 / 38 928 / 38 564 |
+
+`core` mobile liegt weiter über 110 (6b: 126). Die Zeile `core` ist nach dem Zusammenlegen der Roadblock-Meshes (8 Draws je Sperre, jetzt 2) neu gemessen; die Maxima bleiben gleich, weil in diesen Posen keine Sperre im Bild steht. `docs` und `menu` stammen von davor. Headless liegt der Budgettest bei `core` low 154 (Plan 160) und `core` mobile 131 (Plan 110, TODO-Test); die Testgrenzen stehen wieder auf 160 (low) und 140 (mobile).
+
+### Einkommen (`node scripts/economyTable.mjs`)
+
+Modell einer Nacht: 5 Jobs, 2 Events, 1 Rennen, 3 Tags, 75 % der Beute gesichert, zusammen $3 662 auf der Bank. Ein Auto kostet 2,2 bis 4,6 Nächte, der mittlere Upgrade-Preis passt 3,6-mal in eine Nacht. Die Annahmen sind geschätzt, nicht gespielt. Nicht mit dem Modell bis 6b vergleichbar ($3 122): Das zählte 3 Jobs und weder Rennen noch Tags oder Fluchten. Je Job zahlt 6c weniger ($380 statt $523 auf Stufe 3).
+
+### Build (`npm run build`)
+
+`index-*.js` 439,34 kB (gzip 161,21; 6b: 440,41 / 160,41), `three-*.js` 516,08 kB (131,36), `bench-*.js` 3,31 kB (1,56), `index-*.css` 19,62 kB (4,87).

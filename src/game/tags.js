@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { DISTRICTS, REPUTATION_GAINS, TAGS_PER_DISTRICT, districtById } from "../config.js";
+import { CASH_REWARDS, DISTRICTS, REPUTATION_GAINS, TAGS_PER_DISTRICT, districtById } from "../config.js";
 import { skipRandom, withPrivateRandom } from "../core/rng.js";
 
 // Until Phase 4a every tag was its own mesh (40 meshes, 4 materials, 1 geometry: 45 three.js uuids of 4
@@ -75,19 +75,20 @@ export function createTagSystem({ state, scene, world, addCash, addReputation, a
             setTagVisible(tag, false);
             state.tags.push(tag.id);
             state.stats.tagsRun += 1;
+            state.stats.tagsByDistrict[tag.districtId] = (state.stats.tagsByDistrict[tag.districtId] ?? 0) + 1;
             const district = districtById(tag.districtId);
             const owned = tags.filter((entry) => entry.districtId === tag.districtId && entry.collected).length;
             addScore(150, false, "other");
             // Secured: a tag counts once and is saved at once, so its reward must not be lost with the loot.
-            const cash = addCash(40, { secured: true });
+            const cash = addCash(CASH_REWARDS.tag, { secured: true });
             addReputation(tag.districtId, REPUTATION_GAINS.tag);
             spawnParticle(tag.x, tag.z, district?.color ?? "#ffffff", 14);
             notify(`Graffiti-Tag ${owned}/${TAGS_PER_DISTRICT} in ${district?.name}. +$${cash}`, { priority: "flavor", duration: 1.8, key: "tag" });
             if (owned === TAGS_PER_DISTRICT) {
-                addCash(500, { secured: true });
+                addCash(CASH_REWARDS.tagSet, { secured: true });
                 addReputation(tag.districtId, REPUTATION_GAINS.tagSet);
                 spawnPopup(`${district?.name.toUpperCase()} KOMPLETT`, "bounty");
-                notify(`Alle Tags in ${district?.name} gesprüht! Bonus +$500.`, { duration: 3.5, key: "tag" });
+                notify(`Alle Tags in ${district?.name} gesprüht! Bonus +$${CASH_REWARDS.tagSet}.`, { duration: 3.5, key: "tag" });
             }
             refreshProgress();
         }

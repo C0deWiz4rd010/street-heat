@@ -34,7 +34,7 @@ import { distanceTo, getDistrictAt, getPoi, isInsideShortcutZone } from "./game/
 import { createRoadblocks } from "./game/roadblocks.js";
 import { createRunLoop } from "./game/runLoop.js";
 import { createRunReset } from "./game/runReset.js";
-import { createScanner } from "./game/scanner.js";
+import { createStyle } from "./game/style.js";
 import { createScreenControl } from "./game/screenControl.js";
 import { createSimStep } from "./game/simStep.js";
 import { createSpawnDirector } from "./game/spawnDirector.js";
@@ -107,7 +107,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     systems.hazards = createHazards(ctx);
     systems.destruction = createDestruction(ctx);
     systems.helicopter = createHelicopter(ctx);
-    systems.scanner = createScanner(ctx);
+    systems.style = createStyle(ctx);
     systems.pois = createPois(ctx);
     systems.environment = createEnvironment(ctx);
     systems.garage = createGarage(ctx);
@@ -137,7 +137,6 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
     // Calls from one src/systems/ system into another are looked up late, so their creation order does not matter.
     const damagePlayer = (amount, source) => systems.player.damage(amount, source);
     const triggerNearMiss = (closeness) => systems.player.nearMiss(closeness);
-    const completeMission = () => systems.missions.complete();
 
     systems.camera = createCameraSystem({ state, camera, post, police });
     systems.weather = createWeatherSystem({ state, scene, renderer, lights, post, audio, world, effects });
@@ -152,6 +151,7 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         isInsideShortcutZone: (x, z) => isInsideShortcutZone(world, x, z), getNitroMax, getMaxHealth, getDistrictAt,
         spawnParticle, addScore, spawnPopup, destroyObstacle: systems.destruction.destroyObstacle, crashFx, notify, persistProfile, updateWanted,
         endRun: systems.run.end,
+        style: systems.style,
     });
     // The race is a mode: started by its event, stepped by the host, aborted by a run reset.
     modes.register("race", {
@@ -168,16 +168,16 @@ export function createGameRuntime({ scene, camera, renderer, world, ui, state, s
         triggerNearMiss, damagePlayer, crashFx, spawnParticle, registerTrafficCrash,
     });
     systems.missions = createMissionSystem({
-        state, scene, sharedMaterials, pickups, roadblocks,
+        state, scene, sharedMaterials, roadblocks, roadGraph,
         audio, updateWanted, spawnPopup, notify, spendCash, distanceTo: playerDistanceTo, addScore, addCash, addReputation, refreshProgress,
-        getNitroMax, getPoi: poiById, anchors: world.anchors, createPickupAt: systems.pickups.createPickupAt, createRoadblockMesh, spawnParticle, removeMesh,
+        getNitroMax, getPoi: poiById, anchors: world.anchors, createRoadblockMesh, spawnParticle, removeMesh,
     });
     systems.police = createPoliceSystem({
         police, traffic, state, world, scene, sharedMaterials, roadGraph, getDistrictAt,
-        distanceTo: playerDistanceTo, getHeatTier, refreshProgress, completeMission, addScore, addCash, spawnRoadblock,
+        distanceTo: playerDistanceTo, getHeatTier, refreshProgress, addScore, addCash, spawnRoadblock,
         spawnPopup, damagePlayer, crashFx, spawnParticle, notify, isInEscapeCover: systems.cover.isInEscapeCover, updateWanted,
         view, isSpotBlocked: isTrafficSpotBlocked, reportRam, isHiding: systems.pois.isHiding,
-        isScannerActive: systems.scanner.isActive,
+        stylePass: systems.style.pass,
     });
 
     /** Roadblocks, hazards and the convoy, race and boss vehicles: recycled traffic never lands on them. */
@@ -217,6 +217,11 @@ function createRuntimeApi(ctx) {
         buyOrSelectCar: garage.buyOrSelectCar,
         setLookOption: garage.setLookOption,
         resetProfile: systems.profile.resetProfile,
+        /** Jobs (src/data/jobs.js): what can be picked, and picking one for the current stage. */
+        listJobs: () => systems.missions.listJobs(),
+        selectJob: (id) => systems.missions.select(id),
+        /** District new runs start in (null = lowest reputation). */
+        setStartDistrict: (id) => systems.missions.setStartDistrict(id),
         // Measurement and bench hooks (also used by the headless test runtime).
         simulate: systems.frameLoop.simulate,
         placePlayer: systems.presentation.placePlayer,

@@ -13,11 +13,11 @@ main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio un
  ├─ world/         die Stadt (es gibt kein world.js mehr)
  │   ├─ world/build.js      `createWorld`: cityGen-Daten → Meshes, Props und Kollisionslisten; Gitter, Tag/Nacht-Visuals, Prop-Reset; schirmt den Zufallsstrom des Spiels ab
  │   ├─ world/buildContext.js  Zustand des laufenden Baus (Zufall, Mesh- und Prop-Builder, Fenster/Neon), von den Bau-Modulen geteilt
- │   ├─ world/surfaces.js, water.js, buildings.js, structures.js, propKinds.js, materials.js  Straßen/Blöcke, Wasser, Gebäude/Garagen, Einzelobjekte (Container, Kran, Wahrzeichen, Scanner), Prop-Typen, Materialien und Texturen
+ │   ├─ world/surfaces.js, water.js, buildings.js, structures.js, propKinds.js, materials.js  Straßen/Blöcke, Wasser, Gebäude/Garagen, Einzelobjekte (Container, Kran, Wahrzeichen, POI-Marker), Prop-Typen, Materialien und Texturen
  │   ├─ world/spatial.js    räumliche Abfragen: `insideBuilding`, `pushOutBuildings`, `obstacleAt`, `snapStreet`, `snapToRoad`, `coverAt`, `seesIntoCover`
  │   ├─ world/cityGen.js    rein, mit Seed: Stadt 640 × 640 m (Boulevards 16 m, Avenues 10 m, Gassen 5 m, eine Diagonale), Graph, Blöcke, Gebäude, Props, Container, Garagen (`cover`), Straßennamen, Oberflächen-Raster; fünf Bezirke (`districtIdAt`)
  │   ├─ world/lanes.js      rein: gerichtete Spuren je Graph-Kante (Rechtsverkehr, Versatz je Straßenklasse), Kreuzungsbögen, Abbiegewahl, Konfliktprüfung, Spawn-Raster
- │   ├─ world/anchors.js    rein: Anker-API aus der Stadt (`world.anchors`): POIs, Missionspunkte je Bezirk, Tag-Spots (`${district}-${n}`), Boss-Sites, Event-Spots, Scanner, Spawn-Knoten; `legacyPoint` für alte Koordinaten
+ │   ├─ world/anchors.js    rein: Anker-API aus der Stadt (`world.anchors`): POIs, Missionspunkte je Bezirk, Tag-Spots (`${district}-${n}`), Boss-Sites, Event-Spots, Spawn-Knoten
  │   ├─ world/occlusion.js  rein: welche Gebäude die Sicht Kamera → Auto verdecken (Slab-Test, höchstens 8 Fade-Slots, gemeinsame Uniforms)
  │   ├─ world/occlusionShader.js  Dither-Discard dieser Boxen in den Gebäude-Materialien
  │   └─ world/collision.js  Räumliches Gitter, Push-out aus Gebäuden, Props am Auto, Körpertrennung, nudgePlayer
@@ -32,8 +32,8 @@ main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio un
  │   ├─ systems/camera.js   Verfolgerkamera (62°, Gier aus Fahrtrichtung, geglätteter Blickpunkt), Heat-Zoom, FOV, Shake; Einstellung chase|north
  │   ├─ systems/traffic.js  Verkehr auf den Spuren des Stadtgraphen (world/lanes.js): Vorfahrt, Vorausschau, Trennung, Recycling, Beinahe-Treffer, Stau vor Sperren, Ausweichen vor Sirenen
  │   ├─ systems/police.js   Polizei: Rollen, Straßenverfolgung, Sichtlinie, Abgang, Kollisionen
- │   ├─ systems/player.js   Spielerauto: Steuerung zu Physik, Kollisionen, Nitro, Drift-Score, Schaden, Game Over, Provoke, Autowechsel
- │   ├─ systems/missions.js Missionen: Auswahl aus Daten, Modifier, Bonusziele, Abgabe, Bosse, Fail und Retry
+ │   ├─ systems/player.js   Spielerauto: Steuerung zu Physik, Kollisionen, Nitro-Verbrauch, Drift-Score, Schaden, Game Over, Provoke, Autowechsel
+ │   ├─ systems/missions.js Aufträge (Jobs): Phasen, Modifier, Bonusziele, Abgabe, Weiterziehen, Bosse, Fail und Retry
  │   ├─ systems/weather.js  Dauer-Nacht-Atmosphäre, Wetterfarben und -licht, Blitze, Dampf
  │   ├─ systems/night.js    rein: Nachtuhr, time.cycle 0 (22:00) bis 2 (Morgengrauen), Dämmerungsfaktor
  │   └─ systems/race.js     illegales Straßenrennen
@@ -43,7 +43,7 @@ main.js            verdrahtet Renderer, Welt, Runtime, Input, Settings, Audio un
  │   ├─ run.js, runLoop.js   eine Nacht: reine Regeln (Bust, Banken, drei Enden) und ihre Verdrahtung
  │   ├─ economy.js, wanted.js, cover.js, queries.js  Score/Cash/Ruf/Contracts, Heat und EMP, Deckung, reine Stadtfragen
  │   ├─ pickups.js, events.js, spawnDirector.js      Pickups, Welt-Events, wo etwas erscheint
- │   ├─ roadblocks.js, hazards.js, destruction.js, helicopter.js, scanner.js, pois.js, environment.js
+ │   ├─ roadblocks.js, hazards.js, destruction.js, helicopter.js, style.js, pois.js, environment.js
  │   ├─ garage.js, profile.js, screenControl.js      Shop, gedrosseltes Speichern, Menü/Pause/Tab
  │   ├─ vehicleVisuals.js, meshes.js, feedback.js, perfStats.js
  │   └─ tags.js              Graffiti-Tags
@@ -79,14 +79,15 @@ Diese Module kennen weder DOM noch Three.js und laufen in `npm test` headless:
 | `physics/vehicle.js` | `stepVehicle` (Einachs-Modell: Lenkung, dann die unveränderte Geschwindigkeit auf die neuen Achsen projizieren, Motor/Bremsen, gesättigte Reifenkraft, `slipAngle`), Drift-Zustand und Drift-Session, Gierrate aus Stößen, Wandreaktion, Untergründe, Hitbox aus der Form (`vehicleRadius`, `playerRadius`) |
 | `world/collision.js` | Räumliches Gitter (`buildGrid`, `buildingsNear`, `obstaclesNear`). `pushOutBoxes(world, pos, r, out)` schreibt `{hit, nx, nz, depth, inside}` und zählt nur echtes Eindringen (`d² < r² − 1e-6`). `pushOutCar` prüft das Auto als zwei Kreise (±0,25·Länge, Radius 0,55·Breite, `setCarCircles`), `propContact` findet den ersten Prop an diesen Kreisen. `resolveBodies(a, b, massA, massB, minDist, out)` rechnet die Trennung nach Masse aus (Anteile `ax/az`, `bx/bz`), `nudgePlayer(world, p, dx, dz)` verschiebt den Spieler und schiebt ihn sofort ohne Schaden aus Fassaden |
 | `world/spatial.js` | Abfragen auf der gebauten Welt, ohne Three.js: `insideBuilding` und `pushOutBuildings` (Gebäude-AABBs und Container-OBBs), `obstacleAt`, `snapStreet` (Liniengitter) und `snapToRoad` (jede Straße, auch Gassen und Diagonale), `coverAt` und `seesIntoCover` (Garagen-Deckung) |
-| `world/cityGen.js` | `generateCity({seed, pois})` / `getCity` (gecacht): `roads` (Klasse, Breite, Name), `nodes`/`edges` (Kreuzungen, Einmündungen, Diagonale), `blocks` (Bezirk, Art, Teilblöcke), `buildings`, `props`, `containers`, `garages` (`cover: true`), `water`, `lakes`, `landmarks`, `scanners`, `surface` (0,5-m-Raster für `world/heights.js`). Bezirke: `core`, `docks`, `foundry`, `oldtown`, `hillside`; alte Ids (downtown, industrial, park, harbor) über `canonicalDistrictId` in `config.js` |
-| `world/anchors.js` | `getAnchors(city)` (gecacht je Stadt) → `world.anchors = {pois, missionPoints[district], tagSpots, bossSites, eventSpots, scannerZones, spawnNodes, playerSpawn}`, jede Id generatorstabil. Straßenanker liegen mittig auf Kanten der Linienstraßen und der Diagonale (innerhalb ihres Bezirks, mit `axis` und Graph-Kante `edge`); POIs tragen ihren Straßenzugang (`roadAccess`). Bis Phase 6c bildet `legacyPoint(anchors, x, z, kind)` Punkte der alten 128-m-Karte auf den nächsten Anker gleicher Art im Nachfolgebezirk ab (downtown → core, industrial → foundry, park → hillside, harbor → docks); `legacyPoints` hält Listen unterscheidbar. `raceRoute` reiht Event-Spots zu Renn-Checkpoints. Nutzer: Missionen (Datenorte, `DISTRICT_MISSION_POINTS`, Boss-Sperren und -Transporter, Missions-Pickups, Zeit-Untergrenze nach Wegstrecke), Rennen, Events, Tags, Scanner, POIs, Spielerstart |
+| `world/cityGen.js` | `generateCity({seed, pois})` / `getCity` (gecacht): `roads` (Klasse, Breite, Name), `nodes`/`edges` (Kreuzungen, Einmündungen, Diagonale), `blocks` (Bezirk, Art, Teilblöcke), `buildings`, `props`, `containers`, `garages` (`cover: true`), `water`, `lakes`, `landmarks`, `surface` (0,5-m-Raster für `world/heights.js`). Bezirke: `core`, `docks`, `foundry`, `oldtown`, `hillside`; alte Ids (downtown, industrial, park, harbor) über `canonicalDistrictId` in `config.js` |
+| `world/anchors.js` | `getAnchors(city)` (gecacht je Stadt) → `world.anchors = {pois, missionPoints[district], tagSpots, bossSites, eventSpots, spawnNodes, playerSpawn}`, jede Id generatorstabil. Straßenanker liegen mittig auf Kanten der Linienstraßen und der Diagonale (innerhalb ihres Bezirks, mit `axis` und Graph-Kante `edge`); POIs tragen ihren Straßenzugang (`roadAccess`). `raceRoute` reiht Event-Spots zu Renn-Checkpoints. Nutzer: Jobs (Ziele, Boss-Sperren und -Transporter), Rennen, Events, Tags, POIs, Spielerstart |
 | `ai/police.js` | Straßengraph (`buildRoadGraph(city)` aus dem Stadtgraphen, oder ein Linien-Gitter) mit eigenem Suchzustand: CSR-Adjazenz, Binär-Heap als Open List, `Float32Array`-g/f-Scores und `Int32Array`-Eltern mit Generationszähler statt Reset, Gitter-Buckets (40 m) für `nearestNode`. `searchPath` (Knotenindizes in `graph.search.path`), `nearestNode` und `nextWaypoint` (schreibt in `graph.waypoint` oder `out`) allozieren nichts; `findPath` liefert die Route als Knotenliste. Sichtlinie (`hasLineOfSight`, in Zeitscheiben von `systems/police.js` aufgerufen) prüft Gebäude und Container-OBBs, `seesTarget` zusätzlich Deckungszonen (Garagen). `graph.covers` listet die Garagen mit ihrem nächsten Graphknoten (Daten für Phase 5) |
-| `data/missions.js` | deklarative Missionen, Boss-Aufträge, Modifier, `resolveMission` |
-| `scoring.js` | Combo-Multiplikator und -Timer, Heat-Abklingen, Zonenbesuche für Near-Miss und Close Call (zahlen erst beim Verlassen, ohne Kontakt) |
+| `data/jobs.js` | rein: Job-Typen (Kurier, Getaway, Heist, Konvoi-Überfall, Auto auf Bestellung), Boss-Aufträge, Modifier, `jobSlot(chainIndex, bossCounter, startDistrict)`, `startDistrictFor` (niedrigster Ruf oder Wahl per `runtime.setStartDistrict`), eigene Job-Namen für Old Town (`DISTRICT_JOB_TEXT`), Cash-Basis `jobPay` (getrennt vom Score), `resolveJob` (Ortsangaben "district", "far", "hideout"), Timer und Belohnung |
+| `game/jobPath.js`, `game/takedown.js` | rein: Weglänge über den Straßengraphen für den Job-Timer; Rammtreffer auf ein Zielfahrzeug (Konvoi, Konvoi-Event) |
+| `scoring.js` | Combo-Multiplikator und -Timer, Heat-Abklingen, Zonenbesuche für Near-Miss und Close Call (zahlen erst beim Verlassen, ohne Kontakt), Stil-System (`STYLE`, `stepDriftTrail`, `inWake`, `linkStyle`) |
 | `ai/helicopter.js` | Hubschrauber (HELI-1): track/lost/reacquire, höchstens 15 m/s, Lichtkreis = Erkennungsfläche |
 | `core/scenario.js` | `?scenario=boxin`: Spieler in einer Garagenbucht (der Straßengraph hat keine Sackgassen), 3 Cops, Schritte vor dem ersten Bild, ohne Speichern |
-| `economy.js` | Kapazitäten (Karosserie +12 HP je Rüstungsstufe, Nitro +18), Rüstung (`armorDamageFactor`: −8 % Schaden je Stufe, max. ≈ 2,2× effektive HP), Cash pro Run, Preistabelle |
+| `economy.js` | Kapazitäten (Karosserie +12 HP je Rüstungsstufe, Nitro +18), Rüstung (`armorDamageFactor`: −8 % Schaden je Stufe, max. ≈ 2,2× effektive HP), Modell einer Nacht (`nightIncome`, `estimateRunCash`, `averageEventCash`; Ausgabe: `node scripts/economyTable.mjs`), Preistabelle |
 | `progression.js` | Ruf-Stufen, Graffiti-Tag-Verteilung, Auto-Freischaltung über Ruf (`carRequirement`) |
 | `save.js` | Save v5: `PROFILE_KEY` `streetheat.v5.profile`, `createDefaultProfile`, `sanitizeProfile` (füllt jedes Feld, verwirft falsche Typen, NaN/Infinity, negative Werte, unbekannte Autos, Achievements, Contracts und alte Tag-Ids), `loadProfile` (kein Import von v4, alte Keys werden entfernt), `saveProfile`, `clearProfile`; eigene Keys und kleine Helfer für Ghosts (`ghostKey`, `saveGhost`, `loadGhost`) und die Tages-Bestenliste (`loadDaily`, `recordDaily`) |
 | `engineTones.js` | Motorstimmen (Wellenformen, Obertöne, Filterresonanz) pro Auto, von `audio.js` beim Autowechsel gesetzt |
@@ -104,14 +105,13 @@ Diese Module kennen weder DOM noch Three.js und laufen in `npm test` headless:
 | `ui/dom.js` | `setText`, `setHTML`, `setNumber(el, n, format)` (formatiert nur bei neuer Zahl), `setScaleX` (Balken als `transform: scaleX`, 0,5-%-Schritte, vorgebaute Strings), `setOpacity`, `setClass`, `setClassName`, `setHidden`, `setAttr`. Jede Funktion merkt sich den letzten Wert am Element und schreibt nur bei einer Änderung; echte Writes zählt `domCounter` (Ring über 120 Frames: Mittel und Max pro Frame, innerHTML getrennt), zu sehen in F3 und `__street.perf.snapshot().dom` |
 | `audio/params.js` | `setParam(param, value, time, tc)` merkt sich das letzte Ziel am AudioParam und überspringt Ziele innerhalb von max(1e-4, 0,5 % des letzten); `jumpParam` springt (Doppler bei Cop-Wechsel) und hält das Gedächtnis aktuell |
 | `util/minimap.js` | Minimap-Geometrie, von HUD und Tests geteilt: `worldToMinimap` (Nord-oben, schreibt in ein Scratch-Objekt, keine Allokation pro Frame) und `minimapArrowAngle` (`PI - r`, Pfeil zeigt in Fahrtrichtung) |
-| `systems/missions.js` (`missionSlot`) | Missionsplan, rein: `missionSlot(chainIndex, bossCounter)` liefert die nächste Kettenmission (Bezirk, Stufe) oder einen Boss. `chainIndex` zählt verlassene reguläre Missionen, `bossCounter` verlassene Bosse; ein Boss ist eine zusätzliche Stufe (Anzeige 1/1) und verbraucht nie einen Kettenschritt |
 | `world/lanes.js` | `buildLaneGraph(city)`: je Graph-Kante zwei gerichtete Spuren, rechts versetzt (`LANE_OFFSETS`: Boulevard 3,5 m, Avenue inklusive Diagonale 2,3 m, Gasse 1,2 m), vor den Knoten gekürzt. Graph-Kanten unter 12 m (die Diagonale dicht an einer Kreuzung) werden nur im Spurgraphen zu einer Kreuzung zusammengezogen (der Stadtgraph für die Polizei bleibt unverändert); `turnControl` (quadratischer Bogen über die Kreuzung), `chooseNextEdge` (geradeaus bevorzugt, Gassen seltener, Wenden nur in Sackgassen), `movementsConflict` (kreuzen sich zwei Bögen), Stützpunkte alle 6 m für Spawn und Recycling |
 | `util/frustum.js` | `frustumPlanes(projection, view, out)` und `sphereInFrustum` auf reinen 16er-Arrays; Browser und Headless entscheiden damit gleich, was im Bild ist; `createViewFrustum(camera)` teilt die Ebenen pro Schritt zwischen Verkehr-Recycling und Polizei |
 | `ai/policeRoles.js` | Reine Polizei-Entscheidungen (Phase 5): Rollen aus `along`/`lateral` mit Hysterese, Rollenziele (Vorhalt nur für pincer, block-ahead, flank), `clampToRoad`, PIT-Heckviertel, Kurvenbremse, Ankunftsregler, Suchvorhersage mit Fächer, `pickSirenTargets` (Glow und Sirene) |
 | `systems/policeDrive.js` | Fahren der Cops je Zustand (chase, search, patrol, leave): Wegpunkte ohne dicke Sichtlinie, Kurvenbremse, Untergrund, Aufholen auf freier Geraden, Push-out aus Gebäuden und Props, Rückwärtsgang beim Festhängen |
 | `systems/policePool.js`, `systems/policeSpawn.js` | Autopool je Look und Farbe (Reset aller Felder und Sichtzustände, Shader-Prewarm über `runtime.prewarm()`); Spawn-Orte (Spawn-Knoten und Kantenmitten, 34–70 m, außerhalb des Frustums, eher hinter/neben dem Spieler) und Abzugsziele (`leaveNode`) |
 
-**Abweichung Phase 4b (Old Town):** `MISSION_DISTRICT_ORDER` kennt nur die vier alten Bezirke. Old Town hat Missionsanker, aber weder Kette noch Boss; seine Aufträge kommen mit den Jobs in Phase 6c. Bis dahin gibt es dort Events, Pickups, Tags und Kontrakte.
+**Old Town (Phase 6c):** Old Town ist Teil der Job-Rotation (`JOB_DISTRICT_ORDER`) und hat eigene Job-Namen und -Texte; einen eigenen Boss gibt es nicht.
 
 ## Module und ctx.systems (Phase 6a)
 
@@ -131,7 +131,7 @@ systems.economy.addScore(info.score, false, "pickups");
 
 Regeln an den Nahtstellen (Phase 0):
 - **E-Taste an POIs:** `missionSystem.interact(input)` läuft im Physikschritt vor `updatePoiEffects` (`game/pois.js`). Eine abgabebereite Mission am POI bekommt E zuerst; `poiClaimedByMission(poi)` hält Garage und Safehouse dann still. Safehouse: kein Effekt während einer Verfolgung. Wer ungesehen dort steht (unter 2 m/s), baut Heat doppelt so schnell ab (`pois.isHiding`); E besticht für $150 je Heat-Stufe (Sperre 30 s).
-- **Hotkeys:** G wirkt in Menü und Garage, im Run nur innerhalb des Garagen-Rings (`state.atGarage`, `garageKeysAllowed()`), die Zifferntasten nur in der Garage; R startet im Run erst nach 0,8 s Halten neu (`input.restartHold`); sonst meldet die Statuszeile den Grund. P und Esc schalten nur zwischen `playing` und `paused` um (siehe Screens), Menü, Garage und Ergebnis bleiben unberührt.
+- **Hotkeys:** G wirkt nur in Menü und Garage (`garageKeysAllowed()`; im Run öffnet E die Garage an ihrem Ring), die Zifferntasten nur in der Garage; R startet im Run erst nach 0,8 s Halten neu (`input.restartHold`); sonst meldet die Statuszeile den Grund. P und Esc schalten nur zwischen `playing` und `paused` um (siehe Screens), Menü, Garage und Ergebnis bleiben unberührt.
 - **Verborgener Tab:** `visibilitychange` ruft `setHidden()`: Profil speichern, laufenden Run pausieren (bleibt nach dem Zurückkehren pausiert), `audio.setSuspended(hidden)`. Mit `keepRunningHidden` (main.js setzt es bei `?audiotest` und `?bench`) wird nur gespeichert, damit Pane-Skripte im verborgenen Pane weiterlaufen.
 - **Kollision (Phase 1):** Wände und Props schaden nur mit der Geschwindigkeit *in* die Fläche (> 4 m/s) und höchstens alle 0,35 s (`player.wallHitCooldown`); Schaden `= v_n·1,1/(Masse·0,75+0,25)`. Beim Streifen dreht die Nase mit 10/s zur Wandtangente, das Substepping läuft weiter, Wandreibung ist proportional zur Normalgeschwindigkeit. Nicht zerstörbare Props verhalten sich wie Wände; nur ein Prop, der bricht, bremst (anteilig zum frontalen Anteil). Spieler↔Verkehr und Spieler↔Polizei trennen sich in jedem Schritt über `resolveBodies`, der Cooldown begrenzt nur Impuls, Schaden und Effekte. Jede Positionskorrektur von außen (Verkehr, Polizei, Gefahren) läuft über `nudgePlayer`.
 - **Schaden:** `player.damage(amount, source)` ist die einzige Stelle für Rüstung (`armorDamageFactor`), `mission.collisionCount` (crash/hazard) und `cleanEscape.crashes` (crash). Aufrufer übergeben den rohen Treffer.
@@ -147,7 +147,7 @@ Hinweis zur Reihenfolge: Die Systeme aus `src/systems/` bekommen Funktionen als 
 
 ## Modi
 
-`core/modes.js` führt höchstens einen Modus: `register(id, {enter, update, exit, hud, isActive})`, `start(id, payload)`, `stop()`, `update(dt)`. Der Schritt ruft nur `modes.update`; ein Modus, der selbst fertig ist (`isActive()` false), fällt heraus, ein Run-Reset bricht ihn mit `stop()` ab. Bisher gibt es `race` (gestartet vom Welt-Event, Logik in `systems/race.js`). `modes.hud()` liest noch niemand (Renn-Chip in Phase 7).
+`core/modes.js` führt höchstens einen Modus: `register(id, {enter, update, exit, hud, isActive})`, `start(id, payload)`, `stop()`, `update(dt)`. Der Schritt ruft nur `modes.update`; ein Modus, der selbst fertig ist (`isActive()` false), fällt heraus, ein Run-Reset bricht ihn mit `stop()` ab. Bisher gibt es `race` (Logik in `systems/race.js`): Am Marker eines Renn-Events startet `events.offerRace` es erst auf E im Stand gegen Startgeld von der Bank (nach Job und POIs, die E zuerst bekommen). Solange es läuft, steht der Job-Timer und kein neues Welt-Event erscheint; nur Platz 1 und 2 zahlen, nur ein Sieg zählt als Event. Bezirks-Tag-Contracts (`metric: "districtTags"`, `stats.tagsByDistrict`) verfallen beim Run-Start, wenn zu wenige Tags übrig sind. `modes.hud()` liest noch niemand (Renn-Chip in Phase 7).
 
 ## Meldungen (notify)
 
@@ -168,13 +168,25 @@ Spiellogik ruft `random()` aus `core/rng.js`, nie `Math.random` (ein Test prüft
 - **Einnahmen:** `economy.addCash(amount, {secured})` zahlt in `run.loot` (Pickups, Kopfgeld, Missionen samt Bonus und Kette, Events, Rennen, Tags, Clean Escape). Nur Contract- und Achievement-Prämien sind `secured` (sie gelten sofort als ausgezahlt). Ausgaben (`spendCash`) nutzen immer die Bank. Prämien mit `secured` werden ohne Bezirks-, Ruf- und Provoke-Bonus gezahlt; Provoke verstärkt nur `source: "pickup"`.
 - **Heat durch Verhalten** (`game/wanted.js`): eine Zeugen-Regel (`witnessed`: Streife mit Sicht innerhalb `CONFIG.police.witnessRange`). Bei Heat 0 heben Rasen (über 85 % Höchsttempo, 1,5 s), Nitro und zerstörte Props auf 1; Rammen gibt +1 (Sperre 10 s), ein gesehener Unfall oder drei Unfälle in 10 s ebenso. Missionen heben Heat als Auslöser (`heatOn`: `onStart` oder `onCargo`). Alle Zeiten sind Simulationszeit in `state.wanted`.
 - **Clean Escape:** startet einmal bei Heat 4 (bis Heat wieder 0 war) und zählt nur natürlichen Abbau: `updateWanted(level, source)` beendet ihn bei jeder anderen Senkung.
-- **Garage:** Reparatur $1,5 je HP (+$0,5 je Heat-Stufe), Nitro gratis; ohne Geld gratis bis 25 %. Passive Regeneration 0,4 HP/s (0,3 mit Heat), unter 25 % keine.
+- **Garage:** Reparatur $1,5 je HP (+$0,5 je Heat-Stufe), Nitro gratis; ohne Geld gratis bis 25 %. Passive HP-Regeneration 0,4 HP/s (0,3 mit Heat), unter 25 % keine. Ein Treffer auf 0 HP beendet den Run (keine „Letzte Chance“).
 - **EMP und Scanner:** EMP betäubt Cops 4 s an Ort und Stelle, Heat bleibt, der Abbau läuft 8 s halb so schnell. Scanner zeigt 8 s alle Cops samt Sichtkreis auf der Minimap. Beide erscheinen erst ab Heat 2, höchstens 1 EMP und 2 Scanner.
 - **Balancing:** `node scripts/fairness.mjs . <seed> [--clean]` misst Überlebenszeit und Entkommen je Heat-Stufe.
 - **Banken:** E im Safehouse-Ring außerhalb von CHASE (`game/pois.js`, vor der Bestechung).
 - **Enden** (`game/runLoop.js`, `systems.run.end`): `busted` (2 Cops in Kontaktradius + 1,5 m und v < 4 m/s für 2,5 s; die Leiste leert sich doppelt so schnell), `wrecked` (25 % bleiben), `dawn` (`time.cycle = 2`, `NIGHT_SECONDS` = 720; +10 %). Alle führen nach `results`. Ein Neustart verwirft die Beute.
 - **Polizei:** Läuft der Bust-Timer, rammen die Cops den stehenden Spieler nicht weiter, sondern halten ihn fest (`systems/policeDrive.js`).
 - **Messläufe:** `runtime.setBustEnabled(false)` (Bench, `?scenario`, Allokationslauf, 120-s-Abnahme); die Regel selbst bleibt unverändert. Die Bot-Abnahme ist `scripts/lib/runLoopRun.mjs`.
+
+## Stil-System und Popups (Phase 6c)
+
+Nitro regeneriert nicht von selbst. Quellen: Fahrstil (`game/style.js`, Regeln rein in `scoring.js`), Tankstelle (16/s, gratis), Garagen-Service (+20, nicht während einer Verfolgung), Nitro-Pickups, Jobs und der Nitro-Upgrade-Kauf.
+
+- **Drift:** je 10 m echtem Drift 7 Nitro, aber nur auf neuem Boden: das Segmentende muss 20 m von den Enden der letzten 12 Segmente entfernt sein (die zwei jüngsten ausgenommen). Donuts zahlen nach den ersten Segmenten nichts mehr.
+- **Near-Miss und Close Call:** 6 bis 14 je sauberem Vorbeifahren (`stepZoneVisit`).
+- **Windschatten:** 2,5 bis 13 m hinter Verkehr, Cop oder Rivale, gleiche Richtung, beide über 7 m/s, der Vordermann höchstens 2 m/s langsamer: nach 0,35 s 9 Nitro/s, Popup `WINDSCHATTEN`.
+- **Kette:** jeder Stil-Move (Vorbeifahrt, Drift-Sitzung, Windschatten-Stint) innerhalb von 5 s zählt als Glied, +2 je Glied (höchstens +8).
+- Jede Nitro-Upgrade-Stufe hebt die Gewinne um 10 %.
+
+`state.popups` hat zwei Plätze (`[0]` neuestes, `[1]` das davor), Typen `nearMiss`, `drift`, `slipstream`, `bounty`, `fail`, `normal`; das HUD zeigt sie in `#popup` und `#popupPrev` (Neugestaltung in Phase 7). Höchstens ein Welt-Event läuft neben dem Job. Scanner-Zonen gibt es nicht mehr; das Scanner-Pickup (`intel`) bleibt.
 
 ## Fixer Takt und Reihenfolge pro Frame
 
@@ -191,7 +203,7 @@ Spiellogik ruft `random()` aus `core/rng.js`, nie `Math.random` (ein Test prüft
 
 ## Golden-Run
 
-`node scripts/lib/goldenRun.mjs <seed> [repoRoot] [--dump=<schritt>]` spielt headless 5430 Schritte nach festem Drehbuch (Fahren, Tags, Garage, Missionen, Fail und Retry, Sperren, Spikes, Hubschrauber, EMP, Safehouse, Scanner, Zerstörung, Events, Rennen, Pause, Game Over, Neustart) und gibt alle 300 Schritte einen Hash des Zustands aus, dazu einen End-Hash und die erreichten Pfade. Mit `repoRoot` läuft dasselbe Skript gegen eine andere Kopie des Codes; `--dump` zeigt den Zustand eines Schritts, um eine Abweichung zu finden. `npm test` vergleicht die Seeds 1337, 42 und 7 mit `GOLDEN_HASHES` in `logic-smoke.mjs`. Ändert eine Phase das Verhalten absichtlich, werden die Werte neu aufgenommen; Meldungstexte gehören nicht zum Hash.
+`node scripts/lib/goldenRun.mjs <seed> [repoRoot] [--dump=<schritt>]` spielt headless 5430 Schritte nach festem Drehbuch (Fahren, Tags, Garage, Missionen, Fail und Retry, Sperren, Spikes, Hubschrauber, EMP, Safehouse, Windschatten und Drift-Nitro, Zerstörung, Events, Rennstart und Rennen, Pause, Game Over, Neustart) und gibt alle 300 Schritte einen Hash des Zustands aus, dazu einen End-Hash und die erreichten Pfade. Mit `repoRoot` läuft dasselbe Skript gegen eine andere Kopie des Codes; `--dump` zeigt den Zustand eines Schritts, um eine Abweichung zu finden. `npm test` vergleicht die Seeds 1337, 42 und 7 mit `GOLDEN_HASHES` in `logic-smoke.mjs`. Ändert eine Phase das Verhalten absichtlich, werden die Werte neu aufgenommen; Meldungstexte gehören nicht zum Hash.
 
 ## Tests
 

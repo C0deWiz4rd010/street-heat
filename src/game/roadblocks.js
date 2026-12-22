@@ -1,7 +1,8 @@
 import * as THREE from "three";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { CONFIG } from "../config.js";
 import { markShared } from "../effects.js";
-import { withPrivateRandom, random } from "../core/rng.js";
+import { mulberry32, random, skipRandom, withPrivateRandom, withRandomSource } from "../core/rng.js";
 import { applySpeedFactor } from "../physics/vehicle.js";
 import { createMaterial } from "../vehicles.js";
 import { nearestStreet } from "../world/spatial.js";
@@ -26,6 +27,10 @@ const ROADBLOCK_MIN_SCALE = 0.05;
 // Roadblock meshes kept for reuse (PERF-R13); more than this many at once get their own and leave the scene.
 const ROADBLOCK_POOL = 4;
 const ROADBLOCK_PREWARM_SEED = 0x7c0c;
+const ROADBLOCK_MESH_SEED = 0x7c0d;
+// Math.random draws (three's uuids) of the former eight-mesh block, and of its shared parts on the first build.
+const ROADBLOCK_LEGACY_DRAWS = 52;
+const ROADBLOCK_LEGACY_PART_DRAWS = 24;
 
 /** Roadblocks: fair placement ahead of the player, the pooled barrier meshes and the hits on them. */
 export function createRoadblocks(ctx) {
@@ -33,6 +38,7 @@ export function createRoadblocks(ctx) {
     const { roadblocks } = ctx.entities;
     const freeRoadblocks = [];
     let roadblockParts = null;
+    const meshRandom = mulberry32(ROADBLOCK_MESH_SEED);
 
     // How far ahead of the player a police van's barrier stands (m).
     const VAN_BLOCK_AHEAD = 30;
@@ -194,45 +200,42 @@ export function createRoadblocks(ctx) {
         else scene.remove(mesh);
     }
 
+    /** Barrier and cones are one mesh, the stripes a second: two draws per roadblock. */
     function createRoadblockParts() {
+        const cone = new THREE.ConeGeometry(0.36, 0.9, 12);
+        const box = new THREE.BoxGeometry(6.2, 0.54, 0.48);
+        const stripe = new THREE.BoxGeometry(0.74, 0.6, 0.5);
+        const bodyParts = [box.clone().translate(0, 0.34, 0)];
+        for (const x of [-3.6, 3.6]) {
+            for (const z of [-0.95, 0.95]) bodyParts.push(cone.clone().translate(x, 0.46, z));
+        }
+        const stripeParts = [-2.2, 0, 2.2].map((x) => stripe.clone().translate(x, 0.38, 0.02));
         const parts = {
             barrierMat: createMaterial("#f47d3f", { roughness: 0.42, metalness: 0.18, emissive: "#8a2f13", emissiveIntensity: 0.1 }),
             stripeMat: createMaterial("#f7fbff", { roughness: 0.28, metalness: 0.16 }),
-            coneMat: createMaterial("#ff9c45", { roughness: 0.48, metalness: 0.08, emissive: "#ff7c2f", emissiveIntensity: 0.18 }),
-            main: new THREE.BoxGeometry(6.2, 0.54, 0.48),
-            stripe: new THREE.BoxGeometry(0.74, 0.6, 0.5),
-            cone: new THREE.ConeGeometry(0.36, 0.9, 12),
+            body: mergeGeometries(bodyParts, false),
+            stripes: mergeGeometries(stripeParts, false),
         };
+        for (const geometry of [cone, box, stripe, ...bodyParts, ...stripeParts]) geometry.dispose();
         markShared(...Object.values(parts));
         return parts;
     }
 
+    /** Uuids come from a private stream, while the seeded game stream advances as it did before the merge. */
     function buildRoadblockMesh() {
+        skipRandom(ROADBLOCK_LEGACY_DRAWS + (roadblockParts ? 0 : ROADBLOCK_LEGACY_PART_DRAWS));
+        return withRandomSource(meshRandom, createRoadblockGroup);
+    }
+
+    function createRoadblockGroup() {
         roadblockParts ??= createRoadblockParts();
-        const { barrierMat, stripeMat, coneMat } = roadblockParts;
         const group = new THREE.Group();
         group.userData.roadblock = true;
-
-        const main = new THREE.Mesh(roadblockParts.main, barrierMat);
-        main.position.y = 0.34;
-        systems.meshes.tierCaster(main);
-        group.add(main);
-
-        for (const offset of [-2.2, 0, 2.2]) {
-            const stripe = new THREE.Mesh(roadblockParts.stripe, stripeMat);
-            stripe.position.set(offset, 0.38, 0.02);
-            systems.meshes.tierCaster(stripe);
-            group.add(stripe);
-        }
-
-        for (const offset of [-3.6, 3.6]) {
-            const cone = new THREE.Mesh(roadblockParts.cone, coneMat);
-            cone.position.set(offset, 0.46, 0.95);
-            systems.meshes.tierCaster(cone);
-            group.add(cone);
-            const coneBack = cone.clone();
-            coneBack.position.z = -0.95;
-            group.add(coneBack);
+        const body = new THREE.Mesh(roadblockParts.body, roadblockParts.barrierMat);
+        const stripes = new THREE.Mesh(roadblockParts.stripes, roadblockParts.stripeMat);
+        for (const mesh of [body, stripes]) {
+            systems.meshes.tierCaster(mesh);
+            group.add(mesh);
         }
         return group;
     }

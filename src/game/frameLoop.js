@@ -62,10 +62,7 @@ export function createFrameLoop(ctx) {
             state.saveSettings?.();
             notify(`Grafik: ${post.getQualityLabel?.() ?? post.getQualityConfig().label}`, { duration: 1.6, key: "settings" });
         }
-        if (input.consume("g")) {
-            if (garageKeysAllowed(state)) systems.garage.toggleGarage();
-            else if (inRun(state.screen)) notify("Garage nur am Garagen-Ring (E oder G).", { duration: 1.4, key: "garage" });
-        }
+        if (input.consume("g") && garageKeysAllowed(state)) systems.garage.toggleGarage();
         if (input.consume("escape")) systems.screenControl.togglePause();
         if (input.consume("c")) {
             const order = Object.keys(CONFIG.camera.modes);

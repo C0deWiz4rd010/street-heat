@@ -45,7 +45,6 @@ export function createPoliceSystem({
     getHeatTier,
     world,
     refreshProgress,
-    completeMission,
     addScore,
     roadGraph,
     getDistrictAt,
@@ -66,7 +65,7 @@ export function createPoliceSystem({
     camera,
     view = createViewFrustum(camera),
     isSpotBlocked = () => false,
-    isScannerActive,
+    stylePass,
 }) {
     const pool = createPolicePool({ scene, sharedMaterials });
     const spawner = createPoliceSpawner({ world, roadGraph, view, isBlocked: isSpawnBlocked });
@@ -329,11 +328,8 @@ export function createPoliceSystem({
         state.lifetime.closeCalls += 1;
         if (state.wanted.level >= 3) state.stats.highHeatCloseCalls += 1;
         refreshProgress();
-        if (state.mission.type === "pursuit") {
-            state.mission.progress += 1;
-            if (state.mission.progress >= state.mission.target) completeMission();
-        }
         addScore(Math.round((45 + state.wanted.level * 12) * (0.5 + closeness)), false, "nearMiss");
+        stylePass(closeness);
     }
 
     /**
@@ -607,7 +603,6 @@ export function createPoliceSystem({
         if (state.weather.mode === "fog") factor -= 0.34;
         if (state.weather.mode === "storm") factor -= 0.16;
         if (isInEscapeCover(state.player.x, state.player.z)) factor -= 0.16;
-        if (isScannerActive()) factor += 0.12;
         if (state.helicopter.active && state.helicopter.detected) factor += 0.22;
         return clamp(factor, 0.55, 1.45) * (CAR_MODELS[state.playerModelIndex]?.perks?.policeSight ?? 1);
     }

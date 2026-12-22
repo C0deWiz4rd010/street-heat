@@ -138,14 +138,18 @@ export function createRaceSystem({
         if (silent) return;
         const payout = RACE.payouts[place - 1];
         if (!payout) {
-            notify(place === 0 ? "Rennen verloren: Zeit abgelaufen." : "Rennen beendet ohne Platzierung.", { priority: "critical", duration: 2.6, key: "race" });
+            const text = place === 0 ? "Rennen verloren: Zeit abgelaufen." : `Rennen verloren: Platz ${place}. Nur Platz 1 und 2 zahlen.`;
+            notify(text, { priority: "critical", duration: 2.6, key: "race" });
             return;
         }
         addScore(payout.score, true, "events");
         const cash = addCash(payout.cash);
         addReputation(race.districtId, payout.rep);
-        state.stats.events += 1;
-        state.lifetime.events += 1;
+        // Only a win counts as an event (contract, lifetime).
+        if (place === 1) {
+            state.stats.events += 1;
+            state.lifetime.events += 1;
+        }
         refreshProgress();
         spawnPopup(`PLATZ ${place}!`, "bounty");
         notify(`Rennen: Platz ${place} von ${race.racers.length + 1}. Preisgeld +$${cash}.`, { priority: "critical", duration: 3.2, key: "race" });

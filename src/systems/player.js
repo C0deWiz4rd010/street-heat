@@ -90,6 +90,7 @@ export function createPlayerSystem({
     updateWanted,
     effects,
     sharedMaterials,
+    style,
 }) {
     // Scratch objects reused every step (no per-step allocation).
     const controls = { forward: false, reverse: false, handbrake: false, turn: 0, throttleAmount: 0, brakeAmount: 0 };
@@ -127,7 +128,6 @@ export function createPlayerSystem({
         player.surface = surface.id;
         // The car's normal cap with engine upgrades (no surface, nitro or shortcut): camera FOV and shake (CAM-4).
         player.maxSpeed = spec.steerRefSpeed;
-        const nitroMax = getNitroMax();
         const keys = input.keys;
         const stick = input.analog ?? NO_STICK;
         // Keys are all-or-nothing; stick and triggers give partial gas and brake.
@@ -173,10 +173,6 @@ export function createPlayerSystem({
         if (nitro) {
             player.nitro = Math.max(0, player.nitro - (dt * CONFIG.player.nitroBurn) / (model.perks?.nitroTime ?? 1));
             spawnParticle(player.x - newFwdX * 2, player.z - newFwdZ * 2, currentLook(state).flame.color, 2);
-        } else {
-            const districtNitro = district.nitroRegenBonus ?? 0;
-            const shortcutNitro = inShortcut ? 0.95 : 0;
-            player.nitro = Math.min(nitroMax, player.nitro + dt * (CONFIG.player.nitroRegen + nitroLevel * 0.9 + districtNitro + shortcutNitro));
         }
 
         // Drift scoring: only a real slide counts (slip above the drift angle at speed), proportional to the angle beyond it.
@@ -188,6 +184,7 @@ export function createPlayerSystem({
             state.combo.driftScore += driftGain * 10;
             state.stats.driftScore += driftGain * 10;
             if (state.combo.driftBank >= DRIFT_BANK_STEP) bankDrift(DRIFT_BANK_STEP, gripLevel);
+            style.drift(dt);
         }
 
         // Drift session (hysteresis 0.5 / 0.1): the popup shows the score really banked (DRIVE-M1).
@@ -209,7 +206,6 @@ export function createPlayerSystem({
         moveAndCollide(player, mass, boostedMax, dt);
 
         const nextShortcut = getDistrictAt(player.x, player.z).id === "hillside" && isInsideShortcutZone(player.x, player.z);
-        if (nextShortcut && !player.inShortcut) state.mission.shortcutEntries += 1;
         player.inShortcut = nextShortcut;
         // The mesh follows in syncVisuals (interpolated between steps).
 
@@ -379,20 +375,6 @@ export function createPlayerSystem({
         state.player.regenCooldown = 6.5;
         state.cameraShake = Math.max(state.cameraShake, mitigated * 0.02);
         if (state.player.health <= 0) {
-            // Last chance — once per run, survive on fumes
-            if (!state.player.lastChanceUsed) {
-                state.player.lastChanceUsed = true;
-                state.player.health = 22;
-                state.player.regenCooldown = 10;
-                state.score = Math.max(0, state.score * 0.7);
-                state.combo.chain = 0;
-                state.combo.multiplier = 1;
-                state.combo.timer = 0;
-                state.cameraShake = 1.2;
-                notify("LETZTER AUSWEG — Karosserie kritisch! Garage ansteuern!", { priority: "critical", duration: 3.5, key: "health" });
-                spawnPopup("LETZTE CHANCE!", "normal");
-                return;
-            }
             state.player.health = 0;
             endRun("wrecked");
         }
@@ -440,6 +422,7 @@ export function createPlayerSystem({
         const earned = Math.round((80 + state.combo.chain * 5) * (0.5 + closeness));
         addScore(earned, false, "nearMiss");
         spawnParticle(state.player.x, state.player.z, "#ffc64d", 6);
+        style.pass(closeness);
         spawnPopup(`CLOSE! +${earned}`, "nearMiss");
         audio?.nearMiss?.();
         if (nearMiss.streak >= 3) {

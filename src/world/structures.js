@@ -2,10 +2,9 @@ import * as THREE from "three";
 import { createMaterial } from "../vehicles.js";
 import { markReflective } from "../render/materials.js";
 import { build } from "./buildContext.js";
-import { OVERLAYS } from "./heights.js";
 import { applyOcclusionFade } from "./occlusionShader.js";
 
-/** One-off objects: container stacks, pavilion, crane, pipes, POI markers, scanner rings and landmarks. */
+/** One-off objects: container stacks, pavilion, crane, pipes, POI markers and landmarks. */
 
 // Container: 2.3 x 1.1 x 1.18 m, columns 2.45 m and rows 1.35 m apart, levels 1.12 m.
 const CONTAINER = Object.freeze({ length: 2.3, height: 1.1, width: 1.18, colStep: 2.45, rowStep: 1.35, levelStep: 1.12 });
@@ -126,42 +125,6 @@ export function createPoiMarker(poi) {
     group.position.set(poi.x, 0.12, poi.z);
     group.userData.poi = poi;
     return group;
-}
-
-/** Scanner rings on the generated crossings (Neon Core, Foundry, Docks). */
-export function createScannerZones(scene, scannerZones, definitions) {
-    for (const zone of definitions) {
-        const ring = new THREE.Mesh(
-            new THREE.TorusGeometry(zone.radius, 0.2, 12, 42),
-            createMaterial(zone.color, {
-                roughness: 0.18,
-                metalness: 0.56,
-                emissive: zone.color,
-                emissiveIntensity: 0.24,
-                transparent: true,
-                opacity: 0.42,
-            })
-        );
-        ring.rotation.x = Math.PI / 2;
-        ring.position.set(zone.x, 0.18, zone.z);
-        scene.add(ring);
-
-        const core = new THREE.Mesh(
-            new THREE.CylinderGeometry(zone.radius * 0.78, zone.radius * 0.78, 0.04, 28),
-            createMaterial(zone.color, {
-                roughness: 0.92,
-                metalness: 0.04,
-                transparent: true,
-                opacity: 0.08,
-            })
-        );
-        // The (transparent) core covers road, blocks and sidewalks: its top sits just above the sidewalk layer.
-        core.position.set(zone.x, OVERLAYS.scannerCore.top - 0.02, zone.z);
-        scene.add(core);
-
-        // coreLevel 0..1: the core only glows while the player is near (game/scanner.js fades it, GPU-R8).
-        scannerZones.push({ ...zone, ring, core, pulse: build.random() * Math.PI * 2, coreLevel: 0 });
-    }
 }
 
 export function createLandmarkTower(x, z) {

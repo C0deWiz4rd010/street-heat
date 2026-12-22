@@ -10,6 +10,7 @@ export const DEFAULT_BINDINGS = {
     nitro: "shift",
     provoke: "q",
     interact: "e",
+    push: "f",
     garage: "g",
     camera: "c",
 };
@@ -23,12 +24,16 @@ export const ACTION_LABELS = {
     nitro: "Nitro",
     provoke: "Provoke",
     interact: "Interagieren",
-    garage: "Garage",
+    push: "Weiterziehen (Hot Drop)",
+    garage: "Garage (Menü)",
     camera: "Kamera wechseln",
 };
 
 // Keys that must stay free for fixed functions (pause, debug, car switch, restart, menus).
 export const RESERVED_KEYS = new Set(["escape", "p", "r", "f3", "f4", "tab", "enter", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "arrowup", "arrowdown", "arrowleft", "arrowright"]);
+
+// Fallbacks for an action whose default key the stored bindings already use.
+const SPARE_KEYS = ["f", "v", "b", "n", "h", "j", "k"];
 
 /** Readable key name for the UI. */
 export function keyLabel(key) {
@@ -43,6 +48,11 @@ export function normalizeBindings(raw) {
     for (const action of Object.keys(DEFAULT_BINDINGS)) {
         const key = raw[action];
         if (typeof key === "string" && key.length > 0 && key.length <= 12 && !RESERVED_KEYS.has(key)) result[action] = key;
+    }
+    // An action added after these bindings were stored gives way: a key the player chose keeps its action.
+    for (const action of Object.keys(DEFAULT_BINDINGS)) {
+        const taken = (key) => Object.keys(result).some((other) => other !== action && result[other] === key);
+        if (raw[action] === undefined && taken(result[action])) result[action] = SPARE_KEYS.find((key) => !taken(key));
     }
     const values = Object.values(result);
     return new Set(values).size === values.length ? result : { ...DEFAULT_BINDINGS };

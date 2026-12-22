@@ -1,11 +1,12 @@
 import * as THREE from "three";
-import { CAR_MODELS, REPUTATION_GAINS, WORLD_EVENTS, districtById } from "../config.js";
+import { CAR_MODELS, EVENT_TUNING, RACE, REPUTATION_GAINS, WORLD_EVENTS, districtById } from "../config.js";
 import { markShared } from "../effects.js";
 import { savePose } from "../core/loop.js";
 import { districtBounds } from "../world/cityGen.js";
 import { clamp, distanceSq, axisYaw } from "../util/math.js";
 import { createCar, createMaterial } from "../vehicles.js";
 import { random } from "../core/rng.js";
+import { TAKEDOWN, stepTakedown } from "./takedown.js";
 
 /** World events (stash, cash drop, convoys, road closure, street race): spawn, movement, reward, removal. */
 export function createEvents(ctx) {
@@ -15,10 +16,9 @@ export function createEvents(ctx) {
     markShared(eventGeo);
 
     function updateWorldEvents(dt) {
-        if (!state.worldEvent.active) {
-            // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; not retuned in Phase 6b, revisit with the economy pass).
-            const nightRate = state.time.phase === "night" ? 1.15 : 1;
-            state.worldEvent.timer -= dt * (state.district?.eventRate ?? 1) * nightRate;
+        // One event at most next to the job; a running race counts as that one.
+        if (!state.worldEvent.active && !state.race?.active) {
+            state.worldEvent.timer -= dt * (state.district?.eventRate ?? 1) * EVENT_TUNING.spawnRate;
             if (state.worldEvent.timer <= 0 && !state.spawnsFrozen) spawnWorldEvent();
         }
 
@@ -34,20 +34,19 @@ export function createEvents(ctx) {
             state.worldEvent.timer = Math.max(0, event.life);
             state.worldEvent.x = event.x;
             state.worldEvent.z = event.z;
-            if (event.kind === "race" && distanceSq(state.player.x, state.player.z, event.x, event.z) < (event.collectRadius ?? 13) ** 2) {
-                if (!state.race?.active) modes.start("race", event);
-                removeWorldEvent(index);
-                continue;
-            }
-            if (distanceSq(state.player.x, state.player.z, event.x, event.z) < (event.collectRadius ?? 13) ** 2) {
+            // A race is never collected: offerRace() starts it on E.
+            // A convoy is not collected but rammed (BAL-REWARD-1): three hits, each raising the heat.
+            const done = event.kind === "convoy" ? ramConvoy(event, dt)
+                : event.kind !== "race" && distanceSq(state.player.x, state.player.z, event.x, event.z) < (event.collectRadius ?? 13) ** 2;
+            if (done) {
                 systems.economy.addReputation(event.districtId, REPUTATION_GAINS.event);
                 systems.economy.addScore(event.score, true, "events");
                 const cashGain = systems.economy.addCash(event.cash || 0);
                 if (event.heal) state.player.health = Math.min(systems.economy.getMaxHealth(), state.player.health + event.heal);
-                if (event.nitro) state.player.nitro = Math.min(systems.economy.getNitroMax(), state.player.nitro + event.nitro);
                 if (event.emp) systems.wanted.triggerEmp(event.x, event.z);
                 if (event.pickupBurst) systems.pickups.spawnDistrictPickup(event.pickupBurst, event.districtId, event.x, event.z);
-                systems.wanted.updateWanted(state.wanted.level + event.heat);
+                // A convoy has raised the heat with its hits already.
+                if (event.kind !== "convoy") systems.wanted.updateWanted(state.wanted.level + event.heat);
                 state.stats.events += 1;
                 state.lifetime.events += 1;
                 systems.economy.refreshProgress();
@@ -62,15 +61,63 @@ export function createEvents(ctx) {
         }
     }
 
+    const RACE_PROMPT = `E Rennen starten (Startgeld $${RACE.entryFee} von der Bank)`;
+    // Rebuilt only when the bank changes: the prompt is set every step while the player waits at the marker.
+    let brokeCash = -1;
+    let brokeText = "";
+    function brokePrompt(cash) {
+        if (cash !== brokeCash) {
+            brokeCash = cash;
+            brokeText = `Rennen: Startgeld $${RACE.entryFee}, auf der Bank nur $${cash}`;
+        }
+        return brokeText;
+    }
+
+    /**
+     * Race opt-in (GP-OVERLAP-RACE): standing at the marker, E pays the entry fee from the bank and starts it.
+     * Runs after the job and the POIs, so it stays out of the way when either owns the prompt.
+     */
+    function offerRace(input) {
+        if (!state.running || state.actionPrompt || state.race?.active) return;
+        let index = -1;
+        for (let i = 0; i < eventPickups.length; i += 1) {
+            const event = eventPickups[i];
+            if (event.kind === "race" && distanceSq(state.player.x, state.player.z, event.x, event.z) < RACE.startRadius ** 2) index = i;
+        }
+        if (index < 0) return;
+        if (state.player.speedMag >= RACE.startSpeed) {
+            state.actionPrompt = "Zum Rennstart anhalten";
+            return;
+        }
+        state.actionPrompt = state.cash < RACE.entryFee ? brokePrompt(state.cash) : RACE_PROMPT;
+        if (!input.consume("e")) return;
+        if (!systems.economy.spendCash(RACE.entryFee)) {
+            notify(`Rennen abgelehnt: Das Startgeld von $${RACE.entryFee} kommt von der Bank, dort liegen nur $${state.cash}. Sichere erst Beute im Safehouse.`, { priority: "critical", duration: 3, key: "race" });
+            audio?.denied();
+            return;
+        }
+        modes.start("race", eventPickups[index]);
+        removeWorldEvent(index);
+    }
+
+    /** True with the hit that takes the convoy down. */
+    function ramConvoy(event, dt) {
+        if (!stepTakedown(event, state.player, dt)) return false;
+        state.cameraShake = Math.max(state.cameraShake, 0.3);
+        systems.feedback.spawnParticle(event.x, event.z, event.color, 18);
+        systems.wanted.updateWanted(state.wanted.level + 1);
+        const down = event.hits >= TAKEDOWN.hits;
+        notify(down ? `${event.label} gestoppt (Heat +1).` : `Treffer ${event.hits}/${TAKEDOWN.hits}: ${event.label} ruft die Polizei (Heat +1).`, { priority: "critical", duration: 2, key: "mission-heat" });
+        return down;
+    }
+
     function spawnWorldEvent() {
         if (eventPickups.length > 0) return;
         const district = systems.spawnDirector.chooseSpawnDistrict("event");
         const eventId = systems.spawnDirector.pickWeightedKey(district.eventWeights);
         const event = WORLD_EVENTS.find((entry) => entry.id === eventId) ?? WORLD_EVENTS[0];
-        // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; not retuned in Phase 6b, revisit with the economy pass).
-        const nightBonus = state.time.phase === "night" ? 1.22 : 1;
         const life = district.id === "docks" ? 34 : 38;
-        const eventState = createWorldEventState(event, district, life, nightBonus);
+        const eventState = createWorldEventState(event, district, life);
         if (!eventState) return;
         scene.add(eventState.mesh);
         eventPickups.push(eventState);
@@ -79,21 +126,22 @@ export function createEvents(ctx) {
         state.worldEvent.timer = life;
         state.worldEvent.x = eventState.x;
         state.worldEvent.z = eventState.z;
-        const hint = event.kind === "closure" ? " Fahr durch die Lücke." : "";
+        const hint = event.kind === "closure" ? " Fahr durch die Lücke." : event.kind === "convoy" ? " Ramm ihn dreimal."
+            : event.kind === "race" ? ` Am Marker anhalten und E drücken (Startgeld $${RACE.entryFee}).` : "";
         notify(`Event entdeckt: ${event.label}.${hint}`, { duration: 2, key: "event" });
     }
 
-    function createWorldEventState(event, district, life, nightBonus) {
+    function createWorldEventState(event, district, life) {
         const common = {
             ...event,
             districtId: district.id,
-            score: Math.round(event.score * (district.eventScoreMultiplier ?? 1) * nightBonus),
-            cash: Math.round((event.cash || 0) * (district.eventCashMultiplier ?? 1) * nightBonus),
+            score: Math.round(event.score * (district.eventScoreMultiplier ?? 1) * EVENT_TUNING.payoutBonus),
+            cash: Math.round((event.cash || 0) * (district.eventCashMultiplier ?? 1) * EVENT_TUNING.payoutBonus),
             heat: (event.heat || 0) + (district.eventHeatBonus ?? 0),
             life,
             maxLife: life,
             // A closure pays only for threading the gap between its barriers (BUG-CLOSURE-UNREACHABLE).
-            collectRadius: event.kind === "convoy" ? 6.2 : event.kind === "closure" ? 2.5 : 13,
+            collectRadius: event.kind === "closure" ? 2.5 : 13,
         };
 
         if (event.kind === "convoy") {
@@ -113,9 +161,7 @@ export function createEvents(ctx) {
             }
             const model = event.id === "hotVan"
                 ? { ...CAR_MODELS[3], name: "Hot Van", color: "#ff6a4f", trim: "#2b1515" }
-                : event.id === "vipConvoy"
-                    ? { ...CAR_MODELS[2], name: "VIP", color: "#7fd6ff", trim: "#102534", roof: "sport" }
-                    : { ...CAR_MODELS[2], name: "Street Racer", color: "#79ffb3", trim: "#14261e", roof: "sport" };
+                : { ...CAR_MODELS[2], name: "VIP", color: "#7fd6ff", trim: "#102534", roof: "sport" };
             // Headlights in the event colour (shared NPC headlight material per colour); LOD chosen per frame.
             const mesh = createCar(model, sharedMaterials, { bodyColor: model.color, trimColor: model.trim, headlightColor: event.color, lod: "low" });
             mesh.position.set(x, 0.36, z);
@@ -127,10 +173,8 @@ export function createEvents(ctx) {
                 rotation: mesh.rotation.y,
                 axis,
                 direction,
-                // Permanent night (Phase 3): phase is always "night", so the night value always applies (a balance change vs. the old day/night mean; not retuned in Phase 6b, revisit with the economy pass).
-                speed: (event.speed ?? 5.2) * (state.time.phase === "night" ? 1.08 : 1),
+                speed: (event.speed ?? 5.2) * EVENT_TUNING.convoySpeed,
                 baseY: 0.36,
-                nitro: event.kind === "race" ? 24 : 0,
                 ...common,
             };
             savePose(mover);
@@ -249,5 +293,5 @@ export function createEvents(ctx) {
         event.rotation = axisYaw(event.axis, event.direction);
     }
 
-    return { updateWorldEvents };
+    return { updateWorldEvents, offerRace };
 }

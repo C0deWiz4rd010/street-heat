@@ -230,7 +230,6 @@ export function generateCity({ seed = CITY_SEED, pois = [] } = {}) {
         stripes: [],
         pipes: [],
         landmarks: [],
-        scanners: [],
         pois: pois.map((poi) => ({ ...poi })),
         surface: null,
     };
@@ -245,7 +244,6 @@ export function generateCity({ seed = CITY_SEED, pois = [] } = {}) {
     for (const block of blocks) fillBlock(ctx, block);
     addLamps(ctx);
     addPuddles(ctx);
-    addScanners(ctx);
     city.surface = rasterizeSurface(city);
     return city;
 }
@@ -1101,23 +1099,6 @@ function addPuddles(ctx) {
             sx: size * range(rng, 1.2, 2),
             sz: size,
         });
-    }
-}
-
-/** Scanner zones on a crossing in Neon Core, Foundry and Docks. */
-function addScanners(ctx) {
-    const { city, rng } = ctx;
-    const defs = [
-        { districtId: "core", label: "Core-Scan", heatBoost: 0.9, color: "#63c8ff", radius: 9.4 },
-        { districtId: "foundry", label: "Werkhof-Scan", heatBoost: 1.05, color: "#ffb25c", radius: 10.2 },
-        { districtId: "docks", label: "Hafenzoll", heatBoost: 1.15, color: "#7fd6ff", radius: 9.8 },
-    ];
-    for (const def of defs) {
-        const crossings = city.nodes.filter((node) => districtIdAt(node.x, node.z) === def.districtId
-            && CITY_LINES.includes(node.x) && CITY_LINES.includes(node.z) && Math.abs(node.x) < CITY_HALF - 40 && Math.abs(node.z) < CITY_HALF - 40
-            && !(node.x === 0 && node.z === 0) && !city.pois.some((poi) => Math.hypot(poi.x - node.x, poi.z - node.z) < 30));
-        const node = crossings[Math.floor(rng() * crossings.length)];
-        city.scanners.push({ ...def, x: node.x, z: node.z });
     }
 }
 

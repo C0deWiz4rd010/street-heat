@@ -55,8 +55,8 @@ export function createPickups(ctx) {
             const d2 = distanceSq(state.player.x, state.player.z, pickup.x, pickup.z);
             if (d2 < CONFIG.pickups.collectRadius * CONFIG.pickups.collectRadius) {
                 collectPickup(index);
-            } else if (!state.spawnsFrozen && d2 > CONFIG.pickups.despawnRadius ** 2 && pickup.missionStage !== state.mission.stage) {
-                // Left behind: make room for pickups near the player (the running mission's own ones stay).
+            } else if (!state.spawnsFrozen && d2 > CONFIG.pickups.despawnRadius ** 2) {
+                // Left behind: make room for pickups near the player.
                 pickups.splice(index, 1);
             }
         }
@@ -88,15 +88,6 @@ export function createPickups(ctx) {
         const reveal = info.reveal ? ` Polizei ${info.reveal} s auf der Karte.` : "";
         notify(`${info.label} aufgenommen. +${Math.round(gained)} Score${loot}.${reveal}`, { priority: "flavor", duration: 1.5, key: "pickup" });
         pickups.splice(index, 1);
-
-        if (state.mission.type === "pickup") {
-            if (pickup.districtId === state.mission.districtId) {
-                state.mission.progress += 1;
-            } else {
-                notify(`${info.label} gesichert, aber der Auftrag läuft in ${state.mission.districtName}.`, { duration: 1.2, key: "pickup" });
-            }
-            if (state.mission.progress >= state.mission.target) systems.missions.complete();
-        }
     }
 
     function spawnPickup() {

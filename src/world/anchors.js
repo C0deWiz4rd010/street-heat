@@ -14,21 +14,13 @@ import {
  *   anchors.tagSpots            graffiti tags, ids `${district}-${n}`
  *   anchors.bossSites           mid-block points of the straight road lines (with their axis) per district
  *   anchors.eventSpots          every mid-block road point (events, races, mission pickups)
- *   anchors.scannerZones        the scanner crossings
  *   anchors.spawnNodes          the road graph nodes with their district
  *   anchors.playerSpawn         the run start (the central boulevard crossing)
- *
- * Until Phase 6c the mission data still holds coordinates of the old 128 m map: legacyPoint(anchors, x, z, kind)
- * maps such a point to the nearest anchor of the same kind in the district that replaced the old one
- * (downtown -> core, industrial -> foundry, park -> hillside, harbor -> docks).
  */
 
 export const MISSION_POINTS_PER_DISTRICT = 12;
-/** Half size of the pre-4b map (128 m); its quadrants were the four old districts. */
-export const LEGACY_HALF = 64;
-// Road anchors keep this distance (m) to a POI lot and to a scanner crossing.
+// Road anchors keep this distance (m) to a POI lot.
 const POI_GAP = 14;
-const SCANNER_GAP = 18;
 // A road anchor needs an edge at least this long (mid-block, not squeezed between two joints).
 const MIN_EDGE = 20;
 // A road anchor lies inside its district: the district reaches this far (m) around it (half a boulevard), so
@@ -65,7 +57,6 @@ export function buildAnchors(city) {
         tagSpots: buildTagSpots(city),
         bossSites,
         eventSpots,
-        scannerZones: city.scanners.map((scanner) => ({ ...scanner, id: `${scanner.districtId}-scanner`, kind: "scannerZone", district: scanner.districtId })),
         spawnNodes: city.nodes.map((node) => ({ id: `node-${node.id}`, kind: "spawnNode", node: node.id, x: node.x, z: node.z, district: districtIdAt(node.x, node.z) })),
         playerSpawn: { x: 0, z: 0, rotation: 0 },
     };
@@ -75,7 +66,7 @@ export function buildAnchors(city) {
 
 /**
  * The middle of every road edge of the line roads and the diagonal (alleys are too narrow for a target) inside a
- * district, away from the POI lots and the scanner crossings. In edge order, so the order follows the generator.
+ * district, away from the POI lots. In edge order, so the order follows the generator.
  */
 function collectRoadPoints(city) {
     const points = [];
@@ -90,7 +81,6 @@ function collectRoadPoints(city) {
         const district = districtIdAt(x, z);
         if (!insideDistrict(district, x, z)) continue;
         if (city.pois.some((poi) => Math.hypot(poi.x - x, poi.z - z) < POI_GAP)) continue;
-        if (city.scanners.some((scanner) => Math.hypot(scanner.x - x, scanner.z - z) < scanner.radius + SCANNER_GAP)) continue;
         points.push({
             x,
             z,
@@ -243,27 +233,7 @@ export function inContainer(city, x, z, r = 0) {
     return false;
 }
 
-// ---- Legacy remap ------------------------------------------------------------------------------------------
-
-const LEGACY_TO_DISTRICT = Object.freeze({ downtown: "core", industrial: "foundry", park: "hillside", harbor: "docks" });
-
-/** The old district of a point on the 128 m map (its quadrant). */
-export function legacyDistrictAt(x, z) {
-    if (x < 0) return z < 0 ? "harbor" : "industrial";
-    return z < 0 ? "park" : "downtown";
-}
-
-/**
- * A point of the old map moved into the district that replaced its quadrant, at the same relative spot:
- * old downtown spans all of Neon Core, the other quadrants their quarter of the new city.
- */
-export function legacyToCity(x, z) {
-    const district = LEGACY_TO_DISTRICT[legacyDistrictAt(x, z)];
-    const u = Math.min(1, Math.abs(x) / LEGACY_HALF);
-    const v = Math.min(1, Math.abs(z) / LEGACY_HALF);
-    if (district === "core") return { district, x: -CORE_HALF + u * 2 * CORE_HALF, z: -CORE_HALF + v * 2 * CORE_HALF };
-    return { district, x: Math.sign(x || 1) * u * CITY_HALF, z: Math.sign(z || 1) * v * CITY_HALF };
-}
+// ---- Queries -----------------------------------------------------------------------------------------------
 
 /** Anchors of one kind, optionally only those in `district`. */
 export function anchorsOfKind(anchors, kind, district = null) {
@@ -273,32 +243,9 @@ export function anchorsOfKind(anchors, kind, district = null) {
     else if (kind === "tagSpot") list = anchors.tagSpots;
     else if (kind === "bossSite") list = anchors.bossSites;
     else if (kind === "eventSpot") list = anchors.eventSpots;
-    else if (kind === "scannerZone") list = anchors.scannerZones;
     else if (kind === "spawnNode") list = anchors.spawnNodes;
     else throw new Error(`unknown anchor kind ${kind}`);
     return district && kind !== "missionPoint" ? list.filter((anchor) => anchor.district === district) : list;
-}
-
-/**
- * Compatibility remap until Phase 6c: an old-map point (x, z) -> the nearest anchor of `kind` in the district
- * that replaced its old one (falls back to any district when that one has none). `exclude` (a Set of ids) keeps
- * a list of points apart. Returns a copy with `legacy: {x, z}`.
- */
-export function legacyPoint(anchors, x, z, kind = "missionPoint", { exclude = null } = {}) {
-    const mapped = legacyToCity(x, z);
-    const anchor = nearestTo(anchorsOfKind(anchors, kind, mapped.district), mapped.x, mapped.z, exclude)
-        ?? nearestTo(anchorsOfKind(anchors, kind), mapped.x, mapped.z, exclude);
-    return anchor ? { ...anchor, legacy: { x, z } } : null;
-}
-
-/** legacyPoint over a list of named old points: distinct anchors, the old names kept. */
-export function legacyPoints(anchors, list, kind = "missionPoint") {
-    const exclude = new Set();
-    return list.map((point) => {
-        const anchor = legacyPoint(anchors, point.x, point.z, kind, { exclude });
-        exclude.add(anchor.id);
-        return { ...anchor, name: point.name ?? anchor.name };
-    });
 }
 
 // ---- Routes ------------------------------------------------------------------------------------------------

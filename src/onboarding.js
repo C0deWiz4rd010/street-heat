@@ -4,10 +4,10 @@ import { isSimulating } from "./core/screens.js";
 export const ONBOARDING_STEPS = [
     { id: "drive", text: "Fahren: WASD oder Pfeiltasten. Gib Gas!", done: (s) => Math.abs(s.player.speed) > 6, max: 20 },
     { id: "drift", text: "Drift: Leertaste halten und lenken. Drifts bringen Punkte.", done: (s) => s.player.drift > 0.3, max: 16 },
-    { id: "nitro", text: "Nitro: Shift halten. Die Leiste lädt sich beim Fahren wieder auf.", done: (s) => Boolean(s.player.nitroActive), max: 14 },
+    { id: "nitro", text: "Nitro: Shift halten. Drifts, knappe Überholmanöver und Windschatten füllen die Leiste, die Tankstelle auch.", done: (s) => Boolean(s.player.nitroActive), max: 14 },
     { id: "heat", text: "Heat: Cops jagen dich nur mit Sichtlinie. Fahr hinter Gebäude, um sie abzuschütteln.", done: (s) => s.wanted.level > 0, max: 16 },
     { id: "mission", text: "Mission: Fahr zum weißen Marker auf der Minimap, bevor die Zeit abläuft.", done: (s) => s.stats.missions > 0, max: 16 },
-    { id: "garage", text: "Garage: fahr hin und drück E oder G. Dort gibt es Upgrades und neue Autos.", done: (s) => s.screen === "garage", max: 12 },
+    { id: "garage", text: "Garage: fahr hin und drück E. Dort gibt es Upgrades und neue Autos.", done: (s) => s.screen === "garage", max: 12 },
 ];
 
 const MIN_SHOW_SECONDS = 3;

@@ -5,10 +5,11 @@ Street Heat ist ein Neon-Noir-Fluchtspiel im Browser, gebaut mit Three.js und Vi
 ## Features
 
 - **Fahren:** Velocity-basierte Physik mit Drift, Trail-Braking, Nitro, Untergründen (Straße, Pflaster, Schotter, Dock, Gras) und zehn Autos mit eigenem Charakter (vier Klassiker, Hornet, vier Bezirks-Signaturautos freischaltbar über Ruf, das Endgame-Auto Wraith) samt kleinen Perks (Wraith: Polizei sieht dich schlechter, Scarab: Offroad-Grip, Forge: längerer Nitro). Beschädigte Autos qualmen und funken.
-- **Stadt:** Eine generierte Stadt von 640 × 640 m (`src/world/cityGen.js`) mit fünf Bezirken (Neon Core, Docks, Foundry, Old Town, Hillside Park), eigener Tonart, Lichtfarbe und Details. Drei Straßenklassen (Boulevards 16 m, Avenues 10 m, Gassen 5 m), eine Diagonale, deutsche Straßennamen und überdachte Garageneinfahrten als Deckung vor Polizei und Helikopter. Missionspunkte, Tags, Boss-Orte, Event-Spots und Scanner kommen aus einer Anker-API (`src/world/anchors.js`) mit generatorstabilen IDs. Dauer-Nacht (eine Nacht von 22:00 bis zum Morgengrauen), Regen, Nebel und Gewitter mit Blitzen. Fester Seed, die Stadt sieht immer gleich aus.
+- **Stadt:** Eine generierte Stadt von 640 × 640 m (`src/world/cityGen.js`) mit fünf Bezirken (Neon Core, Docks, Foundry, Old Town, Hillside Park), eigener Tonart, Lichtfarbe und Details. Drei Straßenklassen (Boulevards 16 m, Avenues 10 m, Gassen 5 m), eine Diagonale, deutsche Straßennamen und überdachte Garageneinfahrten als Deckung vor Polizei und Helikopter. Missionspunkte, Tags, Boss-Orte und Event-Spots kommen aus einer Anker-API (`src/world/anchors.js`) mit generatorstabilen IDs. Dauer-Nacht (eine Nacht von 22:00 bis zum Morgengrauen), Regen, Nebel und Gewitter mit Blitzen. Fester Seed, die Stadt sieht immer gleich aus.
 - **Polizei:** Verfolgung über den Straßengraphen der Stadt (A\* mit Binär-Heap, allokationsfrei), Sichtlinie (Gebäude und Container blockieren sie) und Suchverhalten, Rollen (Tail, Flank, Ram, PIT, Zange, Blocker), Roadblocks, Spike-Strips mit Vorwarnung, EMP, Helikopter bei Heat 5.
-- **Missionen:** Missionsketten pro Bezirk (deklarativ in `src/data/missions.js`), Boss-Aufträge, Modifier („Nachtfahrt“, „Keine Bremse“, „Erzwungene Verfolgung“, „Zeitangriff“) und ein echter Fail-State mit Wiederholen gegen Cash.
-- **Events und Sammelobjekte:** Welt-Events, illegale Straßenrennen gegen KI-Rivalen, 50 Graffiti-Tags (10 pro Bezirk).
+- **Jobs:** Kurier, Getaway, Heist, Konvoi-Überfall und Auto auf Bestellung (deklarativ in `src/data/jobs.js`), Boss-Aufträge, Modifier und ein echter Fail-State: der erste neue Versuch ist gratis (E).
+- **Stil:** Drift, knappes Vorbeifahren, Windschatten und Ketten füllen das Nitro. Von selbst lädt es sich nicht auf; Tankstelle und Garage helfen nach.
+- **Events und Sammelobjekte:** Welt-Events, illegale Straßenrennen gegen KI-Rivalen (Start mit E gegen Startgeld), 50 Graffiti-Tags (10 pro Bezirk).
 - **Progression:** Garage mit Autos, Upgrades pro Auto (Car Mastery, sichtbares Tuning) und Looks pro Auto (19 Lackierungen mit Finish und Livery, Felgen, Unterboden-Neon, Nitro-Flamme, Scheinwerferfarbe) mit drehbarer 3D-Vorschau in der Garage. Bezirksruf mit fünf Stufen und Freischaltungen, Contracts, Achievements, Run-Zusammenfassung mit Score-Aufschlüsselung.
 - **Audio:** Rein synthetisch: Motor mit Gängen und eigener Stimme pro Auto (V8, Turbo, Diesel, Elektro, Zweitakter), Sirenen (Wail, Hi-Lo, Yelp), Rotor, Effekte und eine prozedurale Synthwave-Musik, deren Ebenen mit dem Heat wachsen. Getrennte Regler für Gesamt, Musik und Effekte.
 - **Eingabe:** Tastatur (frei belegbar), Gamepad (analog, Rumble, Menünavigation), Touch (virtueller Stick).
@@ -22,8 +23,9 @@ Street Heat ist ein Neon-Noir-Fluchtspiel im Browser, gebaut mit Three.js und Vi
 | Handbremse und Drift | Leertaste | B oder LB | DR |
 | Nitro | Shift | A oder RB | N2O |
 | Provoke (Heat +1, mehr Punkte) | Q | Y | PRO |
-| Interagieren (Garage, Abgabe) | E | X | E |
-| Garage | G | L3 | – |
+| Interagieren (Garage, Abgabe, Rennen, neuer Versuch) | E | X | E |
+| Weiterziehen (Hot Drop) | F | R3 | Knopf |
+| Garage (nur im Menü; im Run mit E am Garagen-Ring) | G | L3 | – |
 | Kamera nah / normal / weit | C | Back | – |
 | Pause | P oder Esc | Start | – |
 | Auto wechseln (nur in der Garage) | 1 bis 9, 0 | – | – |
@@ -32,7 +34,7 @@ Street Heat ist ein Neon-Noir-Fluchtspiel im Browser, gebaut mit Three.js und Vi
 
 **Eine Nacht:** Was du unterwegs verdienst, ist Beute und noch nicht sicher. Im Safehouse (E, nicht während einer Verfolgung) kommt sie auf die Bank. Halten dich mindestens zwei Streifen 2,5 s lang fest (unter 4 m/s), bist du verhaftet und die Beute ist weg. Bei Totalschaden bleibt ein Viertel, beim Morgengrauen (nach etwa 12 Minuten Fahrt) wird alles mit 10 % Zuschlag gesichert. Ein Neustart verwirft die Beute. Contract- und Achievement-Prämien gehen direkt auf die Bank, bezahlt wird immer vom Bankguthaben.
 
-**Fahndung:** Streifen reagieren auf das, was sie sehen: Rasen, Nitro, umgefahrene Props, Unfälle und Rammen. Wer außer Sicht bleibt, schüttelt sie ab; im Safehouse stillzustehen geht doppelt so schnell, der Kontakt dort kostet $150 je Heat-Stufe. Ein EMP betäubt die Streifen 4 s, senkt aber die Heat nicht; der Scanner zeigt 8 s lang alle Cops auf der Karte. Die Garage repariert nur gegen Geld (ohne Geld notdürftig bis 25 %).
+**Fahndung:** Streifen reagieren auf das, was sie sehen: Rasen, Nitro, umgefahrene Props, Unfälle und Rammen. Wer außer Sicht bleibt, schüttelt sie ab; im Safehouse stillzustehen geht doppelt so schnell, der Kontakt dort kostet $150 je Heat-Stufe. Ein EMP betäubt die Streifen 4 s, senkt aber die Heat nicht; der Scanner zeigt 8 s lang alle Cops auf der Karte. Die Garage repariert nur gegen Geld (ohne Geld notdürftig bis 25 %). Ein Totalschaden beendet den Run sofort.
 
 Im Controller-Menü bewegt das Steuerkreuz den Fokus, A bestätigt, B geht zurück. Alle Aktionen der linken Spalte außer Pfeilen, P, Esc, R und F-Tasten lassen sich in **Einstellungen → Tastenbelegung** ändern.
 

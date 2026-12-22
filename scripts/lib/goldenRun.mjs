@@ -95,8 +95,9 @@ function snapshot() {
         provoke: state.provoke,
         cleanEscape: state.cleanEscape,
         nearMiss: state.nearMiss,
-        popup: state.popup,
-        prompts: [state.actionPrompt, state.cameraShake, state.atGarage, state.garageCooldown, state.safehouseBribeCooldown, state.roadblockCooldown, state.cameraMode],
+        popups: state.popups,
+        style: state.style,
+        prompts: [state.actionPrompt, state.cameraShake, state.garageCooldown, state.safehouseBribeCooldown, state.roadblockCooldown, state.cameraMode],
         sirens: [state.nearestPoliceDistance, state.nearestPoliceClosing, state.wallSlide],
         race: race ? [race.timer, race.player.index, race.order.length, pick(race.racers, ["x", "z", "speed", "index", "finished"])] : null,
         police: pick(entities.police, ["x", "z", "rotation", "speed", "unitType", "state", "leaving"]),
@@ -226,17 +227,16 @@ function missionRuns(count) {
     let lastDone = state.stats.missions;
     for (let i = 0; i < 90 && state.stats.missions < count; i += 1) {
         const missions = runtime.missions;
-        let target = missions.getNavigationTarget();
-        if (state.mission.type === "delivery" && !state.mission.cargo) target = state.mission.from;
-        if (state.mission.turnInReady) target = missions.currentTurnInTarget();
-        if (state.mission.type === "pickup") {
-            target = entities.pickups.find((pickup) => pickup.districtId === state.mission.districtId) ?? target;
-            if (!target) state.mission.progress = state.mission.target - 1;
-        }
-        if (!target) target = entities.pickups[0];
+        const car = missions.mover();
+        const target = missions.getNavigationTarget();
         if (target) place(target);
-        // A boss that drives is hacked by staying close to it.
-        press("e", state.mission.isBoss ? 40 : 10);
+        // A convoy is rammed at speed; everything else wants a stop (a boss that is hacked, a while).
+        if (state.mission.phase === "hit" && car) {
+            place({ x: car.x + 3, z: car.z });
+            push(14);
+        }
+        pressed.add("e");
+        tick(state.mission.phase === "hack" || state.mission.phase === "crack" ? 40 : 10, {});
         if (state.stats.missions !== lastDone) {
             lastDone = state.stats.missions;
             mark("turnIn");
@@ -249,12 +249,12 @@ function missionFailure() {
     state.mission.timer = 0.01;
     tick(5);
     if (state.mission.failed) mark("fail");
-    press("x", 30);
+    press("e", 30);
     if (!state.mission.failed) mark("retry");
     state.mission.timer = 0.01;
     tick(5);
     state.cash = 0;
-    press("x", 5);
+    press("e", 5);
     tick(500);
     state.cash = 20000;
 }
@@ -265,6 +265,9 @@ function police() {
     runtime.setWeather("storm", 6);
     runtime.setHeat(3);
     tick(200);
+    // On the main boulevard, so there is a road ahead for the barrier.
+    runtime.placePlayer(0, -120, 0);
+    push(20);
     if (runtime.spawnRoadblock({ tactical: true })) mark("roadblock");
     tick(30);
     if (entities.roadblocks.length) {
@@ -286,7 +289,7 @@ function police() {
     }
     runtime.setHeat(5);
     runtime.setWeather("fog", 6);
-    tick(400);
+    for (let i = 0; i < 12 && !state.helicopter.active; i += 1) tick(100);
     if (state.helicopter.active) mark("helicopter");
     tick(200);
     // An EMP pickup right under the car.
@@ -313,13 +316,34 @@ function hideouts() {
     state.safehouseBribeCooldown = 0;
     press("e", 5);
     state.cash = 20000;
-    const zone = world.scannerZones[0];
-    if (zone) {
-        runtime.setHeat(1);
-        place(zone);
-        tick(260, {});
-        mark("scanner");
+}
+
+/** Riding in the wake of a traffic car, then a long handbrake slide: the two style moves the script does not hit by itself. */
+function style() {
+    healthUp = true;
+    runtime.setHeat(0);
+    for (const car of entities.traffic.slice(0, 6)) {
+        for (let i = 0; i < 40; i += 1) {
+            car.speed = 12;
+            runtime.placePlayer(car.x - Math.sin(car.rotation) * 6, car.z - Math.cos(car.rotation) * 6, car.rotation);
+            push(11);
+            tick(1, {});
+        }
+        if (state.style.slipstream) {
+            mark("slipstream");
+            break;
+        }
     }
+    runtime.placePlayer(0, -120, 0);
+    state.player.nitro = 5;
+    const nitro = state.player.nitro;
+    // The script's steering is too gentle to break the tail loose: the velocity is held well off the nose instead.
+    for (let i = 0; i < 90; i += 1) {
+        const p = state.player;
+        Object.assign(p, { vx: Math.sin(p.rotation + 0.7) * 18, vz: Math.cos(p.rotation + 0.7) * 18, speed: 14, speedMag: 18 });
+        tick(1, { w: true, " ": true });
+    }
+    if (state.player.nitro > nitro) mark("driftNitro");
 }
 
 function emp() {
@@ -348,7 +372,7 @@ function debris() {
 }
 
 function events() {
-    for (let round = 0; round < 30; round += 1) {
+    for (let round = 0; round < 45; round += 1) {
         // Another district each round: its event weights decide what spawns.
         const spots = world.anchors.eventSpots;
         place(spots[(round * 97) % spots.length]);
@@ -357,7 +381,7 @@ function events() {
         const event = entities.eventPickups[0];
         if (!event) continue;
         mark(`event:${event.kind ?? "drop"}`);
-        if (round % 7 === 5) {
+        if (round % 7 === 5 && event.kind !== "closure") {
             event.life = 0.01;
             tick(10);
             continue;
@@ -365,8 +389,24 @@ function events() {
         if (event.kind === "closure") mark("closure");
         place(event);
         tick(20);
+        if (event.kind === "convoy") ramConvoy(event);
+        if (event.kind === "race") startRace(event);
         if (state.race?.active) driveRace(false);
     }
+}
+
+/** Three hits on an event convoy, with room between them; a convoy that survives them is let go. */
+function ramConvoy(event) {
+    for (let hit = 0; hit < 3 && entities.eventPickups.includes(event); hit += 1) {
+        place({ x: event.x + 3, z: event.z });
+        push(14);
+        tick(5);
+        place({ x: event.x + 20, z: event.z });
+        tick(60);
+    }
+    if (entities.eventPickups.includes(event)) event.life = 0.01;
+    else mark("convoyTaken");
+    tick(5);
 }
 
 function driveRace(lose) {
@@ -384,6 +424,14 @@ function driveRace(lose) {
     }
 }
 
+/** Stops at the race marker and pays the entry fee with E (6c: races are no longer started by driving past). */
+function startRace(event) {
+    state.cash = Math.max(state.cash, 1000);
+    place(event);
+    press("e", 2);
+    if (state.race?.active) mark("raceStart");
+}
+
 /** A race start of our own, whatever the event dice rolled. */
 function raceEvent(lose) {
     const mesh = new THREE.Group();
@@ -391,9 +439,9 @@ function raceEvent(lose) {
     const z = state.player.z;
     mesh.position.set(x, 1.4, z);
     game.scene.add(mesh);
-    entities.eventPickups.push({ id: "streetRace", kind: "race", label: "Rennen", color: "#79ffb3", mesh, x, z, baseY: 1.4, life: 30, maxLife: 30, collectRadius: 13, score: 0, cash: 0, heat: 0, districtId: state.district.id });
+    entities.eventPickups.push({ id: "streetRace", kind: "race", label: "Rennen", color: "#79ffb3", mesh, x, z, baseY: 1.4, life: 30, maxLife: 30, score: 0, districtId: state.district.id });
     state.worldEvent.active = true;
-    tick(5);
+    startRace(entities.eventPickups[entities.eventPickups.length - 1]);
     if (state.race?.active) driveRace(lose);
 }
 
@@ -418,8 +466,6 @@ function screens() {
 function gameOver() {
     healthUp = false;
     runtime.setHeat(2);
-    runtime.damagePlayer(1000, "crash");
-    tick(30);
     runtime.damagePlayer(1000, "crash");
     if (screenName() === "results") mark("gameOver");
     tick(30);
@@ -474,6 +520,7 @@ missionRuns(state.stats.missions + 3);
 missionFailure();
 police();
 hideouts();
+style();
 debris();
 events();
 raceEvent(false);

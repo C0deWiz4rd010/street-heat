@@ -18,12 +18,13 @@ export function createPois(ctx) {
     const EMERGENCY_SHARE = 0.25;
 
     /**
-     * True when the active mission owns the E key at this POI: a hand-in that is ready there.
-     * (A failed mission retries with X anywhere, so it never claims E at a POI.)
+     * True when the active job owns the E key at this POI: a hand-in that is ready there, or the retry of a
+     * failed job (which takes E anywhere).
      */
     function poiClaimedByMission(poi) {
         const mission = state.mission;
-        if (mission.failed || !mission.turnInReady) return false;
+        if (mission.failed) return true;
+        if (!mission.turnInReady) return false;
         const target = systems.missions.currentTurnInTarget();
         return Boolean(target) && distanceSq(target.x, target.z, poi.x, poi.z) < 1;
     }
@@ -92,7 +93,6 @@ export function createPois(ctx) {
         const nearGarage = distanceTo(state, garage.x, garage.z) < CONFIG.map.poiRadius;
         const nearSafehouse = distanceTo(state, safehouse.x, safehouse.z) < CONFIG.map.poiRadius;
         const chased = state.wanted.status === "CHASE";
-        state.atGarage = nearGarage;
 
         if (nearGarage && !poiClaimedByMission(garage)) {
             state.actionPrompt = "E Garage öffnen";

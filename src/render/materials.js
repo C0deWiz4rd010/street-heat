@@ -34,7 +34,7 @@ export const FADE_HIDE_OPACITY = 0.01;
 
 /**
  * Sets a fading transparent layer's opacity and hides the material at (near) zero, so three never adds
- * it to a render list (GPU-R8: dry puddles, beams without headlights, faded scanner cores).
+ * it to a render list (GPU-R8: dry puddles, beams without headlights, a faded layer).
  */
 export function setFadeOpacity(material, opacity) {
     material.opacity = opacity;

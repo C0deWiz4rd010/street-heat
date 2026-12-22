@@ -21,12 +21,15 @@ const { addCollisionSpin, addPitSpin, applyOffroadPerk, applySpeedFactor, cancel
 const { buildRoadGraph, findPath, hasLineOfSight, nearestNode, nextWaypoint, searchPath, seesTarget } = await import("../src/ai/police.js");
 const { buildGrid } = await import("../src/world/collision.js");
 const cityGen = await import("../src/world/cityGen.js");
-const { BOSS_MISSIONS, MISSION_CHAINS, MISSION_MODIFIERS, resolveMission } = await import("../src/data/missions.js");
+const jobs = await import("../src/data/jobs.js");
+const { BOSS_JOBS, JOBS, JOB_MODIFIERS, jobSlot } = jobs;
+const { routeLength } = await import("../src/game/jobPath.js");
+const { TAKEDOWN, stepTakedown } = await import("../src/game/takedown.js");
 const { carRequirement, generateTags, reputationTier } = await import("../src/progression.js");
 const { SETTINGS_DEFAULTS, SETTINGS_VERSION, createSettings, normalizeSettings, storedSettingsVersion } = await import("../src/settings.js");
 const { ONBOARDING_STEPS, createOnboarding } = await import("../src/onboarding.js");
 const { PAINT_JOBS, FINISHES, LIVERIES, LOOK_GROUPS, DEFAULT_LOOK, normalizeLook, resolveLook, isUnlocked } = await import("../src/data/looks.js");
-const { economyTable, estimateRunCash, maxHealth, nitroCapacity } = await import("../src/economy.js");
+const { averageEventCash, economyTable, estimateRunCash, maxHealth, nightIncome, nitroCapacity } = await import("../src/economy.js");
 const { ENGINE_TONES, engineToneFor } = await import("../src/engineTones.js");
 const music = await import("../src/music.js");
 const { SIREN_MODES, sirenLevelFor, sirenModeFor } = await import("../src/siren.js");
@@ -36,7 +39,8 @@ const { createInput, rampSteer, stickDeadzone } = await import("../src/input.js"
 const { countBustCops, newRun, settleRun, stepBust } = await import("../src/game/run.js");
 const { driftAngleScale, driftCounterMult, smoothAnalogSteer } = await import("../src/systems/player.js");
 const { axisVelocity, axisYaw, clamp: clampValue, distanceSq: distSq, turnToward, wrapAngle } = await import("../src/util/math.js");
-const { COMBO_MAX_MULTIPLIER, comboMultiplier, heatDecayDelay, registerCombo, stepHeatDecay, tickCombo } = await import("../src/scoring.js");
+const { COMBO_MAX_MULTIPLIER, comboMultiplier, heatDecayDelay, registerCombo, stepHeatDecay, tickCombo,
+    DRIFT_SEGMENT, STYLE, createStyleState, inWake, linkStyle, stepDriftTrail } = await import("../src/scoring.js");
 const fleet = await import("../src/data/vehicles.js");
 const { BODY_ARCHETYPES, SHOWCASE_OVERRIDES, archetypeFor, archetypeId, sideContour, wheelLayout } = fleet;
 const THREE_LIB = await import("three");
@@ -52,7 +56,6 @@ const { createFakeInput } = await import("../src/core/fakeInput.js");
 const { RECYCLE_DISTANCE, RECYCLE_JAM_SECONDS, RECYCLE_RING, RECYCLE_STAND_SECONDS } = await import("../src/systems/traffic.js");
 const { LANE_OFFSETS, buildLaneGraph, chooseNextEdge, turnControl } = await import("../src/world/lanes.js");
 const { frustumPlanes, sphereInFrustum } = await import("../src/util/frustum.js");
-const { missionSlot } = await import("../src/systems/missions.js");
 const { minimapArrowAngle, worldToMinimap } = await import("../src/util/minimap.js");
 const { createDomCounter, domCounter, setClass, setHTML, setNumber, setOpacity, setScaleX, setText } = await import("../src/ui/dom.js");
 const { HUD_HZ } = await import("../src/ui.js");
@@ -689,29 +692,54 @@ function randomGraph(seed, count) {
     return buildRoadGraph({ nodes, edges });
 }
 
-describe("missions", () => {
-    it("declarative data resolves for every district and stage", () => {
-        const missionHelpers = {
-            getPoi: (id) => ({ name: id, x: 1, z: 2 }),
-            anchor: () => ({ name: "Zone", x: 3, z: 4 }),
-            route: (count) => Array.from({ length: count }, (_, i) => ({ name: `wp${i}`, x: i, z: i })),
-        };
-        // Chains are still keyed by the pre-4b district ids (the mission system maps new ids via legacyId).
-        assert.deepEqual(Object.keys(MISSION_CHAINS).sort(), DISTRICTS.filter((district) => district.legacyId).map((district) => district.legacyId).sort(), "every old district keeps its mission chain");
-        for (const [districtId, chain] of Object.entries(MISSION_CHAINS)) {
-            assert.equal(chain.length, 3, `${districtId} chain has three steps`);
-            for (let stage = 1; stage <= 24; stage += 1) {
-                const config = resolveMission(chain[(stage - 1) % 3], stage, missionHelpers);
-                assert.ok(config.target > 0 && config.timer > 0, `${districtId} stage ${stage} needs target and timer`);
-                assert.ok(config.type === "pursuit" || config.to || config.route?.length === config.target, `${districtId} stage ${stage} needs a destination`);
+describe("job data (Phase 6c: data/jobs.js)", () => {
+    const helpers = { place: (spec, avoid) => ({ name: spec, x: avoid.length, z: 0 }) };
+
+    it("every job resolves at every stage; places name anchor kinds, never the garage", () => {
+        assert.deepEqual(JOBS.map((job) => job.id), ["courier", "getaway", "heist", "convoy", "order"]);
+        assert.deepEqual(BOSS_JOBS.map((job) => job.type), ["bossArmored", "bossHeli", "bossBlockade"]);
+        assert.ok(BOSS_JOBS.every((boss) => boss.boss && boss.districtId));
+        for (const job of [...JOBS, ...BOSS_JOBS]) {
+            for (const spec of [job.from, job.to]) assert.ok(spec === undefined || ["district", "far", "hideout"].includes(spec), `${job.id}: ${spec}`);
+            for (let stage = 1; stage <= 48; stage += 1) {
+                const config = jobs.resolveJob(job, stage, helpers);
+                assert.ok(job.type === "bossHeli" || job.type === "bossBlockade" || config.to, `${job.id} stage ${stage} needs a destination`);
+                assert.ok((config.minimumHeat ?? 0) <= 5);
             }
         }
-        assert.equal(resolveMission(MISSION_CHAINS.downtown[1], 1, missionHelpers).target, 3);
-        assert.equal(resolveMission(MISSION_CHAINS.downtown[1], 19, missionHelpers).target, 5, "target scaling is capped");
-        assert.equal(resolveMission(MISSION_CHAINS.downtown[0], 4, missionHelpers).timer, 54, "timer grows per stage block");
-        assert.equal(BOSS_MISSIONS.length, 3);
-        assert.ok(BOSS_MISSIONS.every((boss) => boss.isBoss && boss.bossType && boss.districtId));
-        assert.ok(MISSION_MODIFIERS.every((modifier) => modifier.reward > 1), "modifiers must pay a bonus");
+        assert.equal(jobs.resolveJob(JOBS[1], 1, helpers).minimumHeat, 2);
+        assert.equal(jobs.resolveJob(JOBS[1], 40, helpers).minimumHeat, 3, "heat scaling is capped");
+        assert.ok(JOB_MODIFIERS.every((modifier) => modifier.reward > 1), "modifiers must pay a bonus");
+    });
+
+    it("timer = path / (0.6 vRef) + slack; the slack shrinks with the stage (BAL-TIMER-1)", () => {
+        assert.equal(jobs.jobTimer(228, 1), Math.ceil(228 / (0.6 * jobs.JOB_VREF) + 14));
+        assert.equal(jobs.jobTimer(228, 40), Math.ceil(228 / (0.6 * jobs.JOB_VREF) + 6));
+        assert.ok(jobs.jobTimer(228, 1, { timeAttack: true }) < jobs.jobTimer(228, 1));
+        assert.equal(jobs.QUICK_FINISH_SHARE, 0.3);
+    });
+
+    it("the schedule is pure: a boss is an extra stage and never takes a chain step", () => {
+        assert.deepEqual(jobSlot(5, 0), { boss: false, jobId: "courier", districtId: "foundry", chainStage: 2 });
+        assert.equal(jobSlot(6, 0).jobId, "bossArmored");
+        assert.equal(jobSlot(12, 1).jobId, "bossHeli");
+        assert.equal(jobSlot(18, 2).jobId, "bossBlockade");
+        assert.equal(jobSlot(6, 1).jobId, "getaway");
+    });
+
+    it("a takedown needs three fast hits, each after coming apart", () => {
+        const target = { x: 0, z: 0 };
+        const car = (x, speed) => ({ x, z: 0, vx: speed, vz: 0, speed, speedMag: speed });
+        assert.equal(stepTakedown(target, car(3, 6), 1 / 60), false, "too slow");
+        const first = car(3, 15);
+        assert.equal(stepTakedown(target, first, 1 / 60), true);
+        assert.ok(first.speedMag < 15, "the impact slows the car");
+        for (let i = 0; i < 120; i += 1) assert.equal(stepTakedown(target, car(3, 15), 1 / 60), false, "resting against it is one hit");
+        for (let hit = 2; hit <= TAKEDOWN.hits; hit += 1) {
+            stepTakedown(target, car(20, 15), 1);
+            assert.equal(stepTakedown(target, car(3, 15), 1 / 60), true);
+        }
+        assert.equal(target.hits, 3);
     });
 });
 
@@ -721,7 +749,8 @@ describe("progression", () => {
         assert.equal(reputationTier(REPUTATION_TIERS[2].at).index, 2);
         assert.equal(reputationTier(99999).next, null, "top tier has no next tier");
         assert.ok(REPUTATION_TIERS.every((tier, i) => i === 0 || tier.at > REPUTATION_TIERS[i - 1].at), "tiers must ascend");
-        assert.equal(RACE.payouts.length, RACE.rivals + 1, "one payout per finishing place");
+        assert.equal(RACE.payouts.length, 2, "only places 1 and 2 pay (BAL-RACE-LAST)");
+        assert.ok(RACE.payouts[0].cash > RACE.payouts[1].cash && RACE.payouts[1].cash > RACE.entryFee, "a paid place earns more than the entry fee");
     });
 
     it("graffiti tags are deterministic and lie in their district", () => {
@@ -843,12 +872,13 @@ describe("wall response, engine tones, looks, economy", () => {
         assert.ok(isUnlocked({ unlock: null }, []) && !isUnlocked({ unlock: "x" }, []));
     });
 
-    it("a new car costs roughly 3-5 typical runs", () => {
+    it("a new car costs roughly 2-5 typical nights", () => {
         const economy = economyTable();
         assert.ok(economy.perRun > 500, "a run pays something");
-        assert.ok(estimateRunCash({ missions: 6 }) > estimateRunCash({ missions: 3 }), "more missions pay more");
+        assert.ok(estimateRunCash({ jobs: 6 }) > estimateRunCash({ jobs: 3 }), "more jobs pay more");
         assert.ok(economy.rows.every((row) => row.price > 0 && Number.isFinite(row.runs)));
-        assert.ok(economy.rows.filter((row) => row.item.startsWith("Auto")).every((row) => row.runs >= 2.5 && row.runs <= 5.5), "a new car should cost roughly 3-5 typical runs");
+        // Lower bound 2.5 until Phase 6b: that model left out races, tags and escapes and counted three jobs, not five.
+        assert.ok(economy.rows.filter((row) => row.item.startsWith("Auto")).every((row) => row.runs >= 2 && row.runs <= 5), "a new car should cost roughly 2-5 typical nights");
         console.log(`economy: ~$${economy.perRun}/run -> ` + economy.rows.filter((row) => row.item.startsWith("Auto")).map((row) => `${row.item} ${row.runs.toFixed(1)} Runs`).join(", "));
     });
 });
@@ -894,16 +924,20 @@ describe("bindings, gamepad, keyboard ramp", () => {
     it("bindings translate, rebind, swap and refuse reserved keys", () => {
         assert.equal(translateKey("w"), "w", "default bindings are the identity");
         assert.equal(translateKey("arrowup"), "arrowup", "unowned keys pass through");
-        const custom = rebind(DEFAULT_BINDINGS, "nitro", "f");
-        assert.equal(custom.nitro, "f");
-        assert.equal(translateKey("f", custom), "shift", "the new key acts as nitro");
+        const custom = rebind(DEFAULT_BINDINGS, "nitro", "v");
+        assert.equal(custom.nitro, "v");
+        assert.equal(translateKey("v", custom), "shift", "the new key acts as nitro");
         assert.equal(translateKey("shift", custom), null, "the old key no longer does");
         const swapped = rebind(DEFAULT_BINDINGS, "throttle", "s");
         assert.equal(swapped.brake, "w", "binding a taken key swaps the two actions");
         assert.equal(translateKey("s", swapped), "w");
         assert.deepEqual(rebind(DEFAULT_BINDINGS, "nitro", "escape"), DEFAULT_BINDINGS, "reserved keys are refused");
         assert.deepEqual(normalizeBindings({ nitro: "f", throttle: "f" }), DEFAULT_BINDINGS, "clashing stored bindings reset");
-        assert.equal(normalizeBindings({ nitro: "f" }).nitro, "f");
+        // Stored before "push" existed: the player's own key stays on nitro, the new action moves to a spare key.
+        const older = normalizeBindings({ nitro: "f" });
+        assert.equal(older.nitro, "f");
+        assert.notEqual(older.push, "f");
+        assert.equal(new Set(Object.values(older)).size, Object.keys(older).length, "no key is bound twice");
         assert.deepEqual(normalizeBindings("junk"), DEFAULT_BINDINGS);
     });
 
@@ -1603,6 +1637,370 @@ describe("headless runtime", () => {
 // ---------------------------------------------------------------------------------------------------
 // Phase 0 emergency fixes, all on the headless runtime with seed 1337.
 
+/** Puts the car at (x, z) with a velocity of `speed` along x. */
+function parkAt(game, x, z, speed = 0, rotation = Math.PI / 2) {
+    game.runtime.placePlayer(x, z, rotation);
+    Object.assign(game.state.player, { vx: speed, vz: 0, speed, speedMag: speed });
+}
+
+/** An emptied world, so nothing but the job touches the car. */
+function quietJob(game, id) {
+    const { runtime } = game;
+    runtime.setSpawnsFrozen(true);
+    runtime.setBustEnabled(false);
+    for (const list of Object.values(runtime.entities)) if (list !== runtime.entities.roadblocks) list.length = 0;
+    assert.equal(runtime.selectJob(id), true, `${id} selected`);
+    return game.state.mission;
+}
+
+const garageClear = (point) => !point || Math.hypot(point.x - poi("garage").x, point.z - poi("garage").z) > CONFIG.map.poiRadius;
+
+describe("jobs on the runtime (Phase 6c: GP-DEAD-MISSIONS, GP-FAIL-1, GP-HOTDROP-1)", () => {
+    it("over stages 1..48 every job is chosen; no target lies on the garage, timer and path fit", () =>
+        withGame((game) => {
+            const { runtime, state } = game;
+            const mission = state.mission;
+            runtime.missions.start();
+            const played = new Set();
+            const districts = new Set();
+            const bossStages = [];
+            for (let stage = 1; stage <= 48; stage += 1) {
+                assert.equal(mission.stage, stage);
+                played.add(mission.jobId);
+                districts.add(mission.districtId);
+                if (mission.isBoss) bossStages.push(stage);
+                for (const point of [mission.from, mission.to]) assert.ok(garageClear(point), `stage ${stage}: ${mission.jobId} targets the garage`);
+                const points = [state.player, mission.from, mission.to].filter(Boolean);
+                if (points.length > 1 && !mission.isBoss) {
+                    const path = routeLength(runtime.roadGraph, points);
+                    const pace = jobs.JOB_PACE * jobs.JOB_VREF;
+                    const extra = JOBS.find((job) => job.id === mission.jobId).extraTime ?? 0;
+                    // A job whose way out is only known later (convoy, getaway) has less path here than its timer covers.
+                    if (mission.jobId === "courier" || mission.jobId === "heist" || mission.jobId === "order") {
+                        const timeAttack = state.modifiers.timeAttack ? jobs.TIME_ATTACK_FACTOR : 1;
+                        assert.ok(mission.timer >= (path / pace) * timeAttack, `stage ${stage}: ${mission.timer} s for ${path.toFixed(0)} m`);
+                        assert.ok(mission.timer <= path / pace + 14 + extra + 1, `stage ${stage}: ${mission.timer} s for ${path.toFixed(0)} m is generous`);
+                    }
+                    assert.ok(mission.timer >= 6 && mission.timer <= 200, `${mission.timer} s`);
+                }
+                if (mission.bonus.id === "quickFinish") assert.equal(mission.bonus.target, Math.ceil(mission.startTimer * 0.3));
+                runtime.missions.complete();
+            }
+            assert.deepEqual([...played].sort(), [...JOBS, ...BOSS_JOBS].map((job) => job.id).sort());
+            assert.equal(districts.size, DISTRICTS.length, "every district hosts jobs");
+            assert.equal(bossStages[0], 7, "the first boss is an extra stage after two full chains");
+            assert.ok(bossStages.length >= 6, `bosses at ${bossStages.join(", ")}`);
+        }));
+
+    it("every job is selectable; a job that has begun cannot be swapped", () =>
+        withGame((game) => {
+            const { runtime, state } = game;
+            const list = runtime.listJobs();
+            assert.equal(list.length, JOBS.length + BOSS_JOBS.length);
+            for (const job of list) {
+                assert.equal(runtime.selectJob(job.id), true, job.id);
+                assert.equal(state.mission.jobId, job.id);
+                assert.equal(state.mission.stage, 1, "picking does not advance the schedule");
+            }
+            assert.equal(runtime.selectJob("nope"), false);
+            runtime.selectJob("courier");
+            parkAt(game, state.mission.from.x, state.mission.from.z);
+            game.step(2, idle());
+            assert.equal(state.mission.cargo, true);
+            assert.equal(runtime.selectJob("heist"), false);
+        }));
+
+    it("a new run plays the scheduled job again, not the one picked before", () =>
+        withGame((game) => {
+            const { runtime, state } = game;
+            runtime.startRun();
+            assert.equal(runtime.selectJob("bossHeli"), true);
+            runtime.startRun();
+            assert.deepEqual([state.mission.jobId, state.mission.isBoss, state.wanted.level], ["courier", false, 0]);
+        }));
+
+    it("picking the running job again changes nothing; a failed job cannot be swapped for free", () =>
+        withGame((game) => {
+            const { runtime, state } = game;
+            const mission = quietJob(game, "courier");
+            game.step(5 * 60, idle());
+            mission.collisionCount = 1;
+            const before = [mission.timer, mission.collisionCount, mission.from.x, mission.from.z];
+            assert.equal(runtime.selectJob("courier"), true);
+            assert.deepEqual([mission.timer, mission.collisionCount, mission.from.x, mission.from.z], before);
+            mission.timer = 0;
+            game.step(1, idle());
+            assert.equal(mission.failed, true);
+            assert.equal(runtime.selectJob("heist"), false);
+            assert.equal(runtime.selectJob("courier"), false);
+            assert.equal(state.mission.failed, true);
+        }));
+
+    it("a boss picked in chain step 1 pays no chain bonus", () =>
+        withGame((game) => {
+            const { runtime, state } = game;
+            const pay = (chainFailed) => {
+                runtime.startRun();
+                const mission = quietJob(game, "bossHeli");
+                assert.deepEqual([mission.chainStep, mission.chainLength], [1, 3]);
+                mission.chainFailed = chainFailed;
+                const loot = state.run.loot;
+                runtime.missions.complete();
+                return state.run.loot - loot;
+            };
+            assert.equal(pay(false), pay(true));
+        }));
+
+    it("the getaway's way out is far from where the cops were shaken off", () =>
+        withGame((game) => {
+            const { runtime, state } = game;
+            const mission = quietJob(game, "getaway");
+            const shake = () => {
+                state.wanted.status = "CLEAR";
+                for (let i = 0; i < 4 * 60 && mission.phase === "lose"; i += 1) runtime.missions.update(1 / 60);
+                assert.equal(mission.phase, "deliver");
+                return { ...mission.to };
+            };
+            const first = shake();
+            // The same job again, this time shaken off right next to its way out.
+            mission.timer = 0;
+            runtime.missions.update(1 / 60);
+            assert.equal(runtime.missions.retry(), true);
+            runtime.placePlayer(first.x + 3, first.z, 0);
+            const second = shake();
+            const away = Math.hypot(second.x - first.x - 3, second.z - first.z);
+            assert.ok(away >= 160, `${away.toFixed(0)} m`);
+        }));
+
+    it("driving through at 15 m/s does not arm the hand-in; stopping does, E hands in (GP-HOTDROP-1)", () =>
+        withGame((game) => {
+            const { state } = game;
+            const mission = quietJob(game, "courier");
+            parkAt(game, mission.from.x, mission.from.z);
+            game.step(2, idle());
+            assert.equal(mission.phase, "deliver");
+            const to = { ...mission.to };
+            // Along the road, so the car never stands in a house.
+            const alongZ = to.axis === "z";
+            for (let d = -10; d <= 16; d += 0.25) {
+                if (alongZ) parkAt(game, to.x, to.z + d, 15, 0);
+                else parkAt(game, to.x + d, to.z, 15);
+                game.step(1, idle());
+                assert.equal(mission.turnInReady, false, `armed ${d} m from the centre`);
+            }
+            assert.deepEqual([mission.riskLevel, state.wanted.level], [0, 0], "no accidental hot drop");
+            parkAt(game, to.x, to.z);
+            game.step(2, idle());
+            assert.equal(mission.turnInReady, true);
+            assert.match(state.actionPrompt, /E Auftrag abgeben \| F Weiterziehen x1\.35/);
+            game.step(1, idle().press("e"));
+            assert.equal(state.mission.stage, 2);
+        }));
+
+    it("F pushes on: more money, more heat, a new district point or the hideout", () =>
+        withGame((game) => {
+            const { state, runtime, world } = game;
+            const mission = quietJob(game, "courier");
+            parkAt(game, mission.from.x, mission.from.z);
+            game.step(2, idle());
+            const targets = [...world.anchors.missionPoints[mission.districtId], poi("safehouse")];
+            for (let tier = 1; tier <= 3; tier += 1) {
+                const previous = { ...mission.to };
+                parkAt(game, previous.x, previous.z);
+                game.step(2, idle());
+                const timer = mission.timer;
+                game.step(1, idle().press("f"));
+                assert.equal(mission.riskLevel, tier);
+                assert.equal(state.wanted.level, tier);
+                assert.ok(mission.timer > timer);
+                assert.ok(targets.some((point) => point.x === mission.to.x && point.z === mission.to.z), mission.to.name);
+                assert.ok(garageClear(mission.to));
+            }
+            assert.equal(runtime.missions.canPush(), false, "the last tier has no push");
+        }));
+
+    it("a failure: heat +1, combo gone, same stage, first retry free on E, then paid, else re-rolled (GP-FAIL-1, INPUT-RETRY-X)", () =>
+        withGame((game) => {
+            const { state } = game;
+            const mission = quietJob(game, "courier");
+            const places = [mission.from.id, mission.to.id];
+            Object.assign(state.combo, { chain: 5, multiplier: 3, timer: 4 });
+            state.cash = 0;
+            const fail = () => {
+                mission.timer = 0.001;
+                game.step(1, idle());
+                assert.equal(mission.failed, true);
+            };
+            fail();
+            assert.deepEqual([state.wanted.level, state.combo.chain, state.combo.multiplier, mission.stage], [1, 0, 1, 1]);
+            game.step(1, idle());
+            assert.match(state.actionPrompt, /^E Erneut versuchen \(gratis\)/);
+            // The garage does not swallow the retry key.
+            const garage = poi("garage");
+            game.runtime.placePlayer(garage.x, garage.z, 0);
+            game.step(1, idle().press("e"));
+            assert.deepEqual([mission.failed, mission.stage, state.screen], [false, 1, "playing"]);
+            assert.deepEqual([mission.from.id, mission.to.id], places, "the retry is the same job");
+            fail();
+            game.step(1, idle());
+            assert.equal(mission.failCost, 72);
+            game.step(1, idle().press("e"));
+            assert.equal(mission.failed, true, "no cash, no retry");
+            game.step(9 * 60, idle());
+            assert.deepEqual([mission.failed, mission.stage, mission.jobId], [false, 1, "courier"], "re-rolled, not skipped");
+            fail();
+            state.cash = 100;
+            game.step(1, idle().press("e"));
+            assert.deepEqual([mission.failed, state.cash], [false, 28]);
+        }));
+
+    it("the chain bonus is lost after a failure and back with the next chain", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const mission = state.mission;
+            // Nothing else talks over the hand-in toast.
+            state.achievements = ACHIEVEMENTS.map((item) => item.id);
+            state.contract.claimed = true;
+            const toast = () => {
+                runtime.notifier.clear();
+                runtime.missions.complete();
+                return runtime.notifier.list.map((entry) => entry.text).join(" | ");
+            };
+            const chain = () => [toast(), toast(), toast()];
+            assert.ok(chain()[2].includes("Chain +$"));
+            mission.timer = 0.001;
+            game.step(1, idle());
+            game.step(1, idle().press("e"));
+            assert.equal(mission.failed, false);
+            assert.ok(!chain()[2].includes("Chain +$"), "a chain with a failure pays no bonus");
+            toast();
+            assert.ok(!mission.isBoss);
+            assert.ok(chain()[2].includes("Chain +$"), "the next chain pays again");
+        }));
+
+    it("a convoy job takes three hits, each raising the heat", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const mission = quietJob(game, "convoy");
+            assert.equal(mission.phase, "hit");
+            const car = runtime.missions.mover();
+            for (let hit = 1; hit <= 3; hit += 1) {
+                parkAt(game, car.x + 20, car.z);
+                game.step(60, idle());
+                parkAt(game, car.x + 3, car.z, 14);
+                game.step(1, idle());
+                assert.equal(state.wanted.level, hit);
+            }
+            assert.equal(mission.phase, "deliver");
+            assert.equal(mission.to.name, poi("safehouse").name);
+        }));
+
+    it("a convoy event takes three hits too (BAL-REWARD-1)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            game.step(1, idle());
+            runtime.setBustEnabled(false);
+            runtime.entities.police.length = 0;
+            runtime.entities.traffic.length = 0;
+            state.worldEvent.timer = 0;
+            state.district = DISTRICTS[0];
+            for (let i = 0; i < 60 && !runtime.entities.eventPickups.some((event) => event.kind === "convoy"); i += 1) {
+                for (const event of runtime.entities.eventPickups) event.life = 0;
+                game.step(1, idle());
+                state.worldEvent.timer = 0;
+                game.step(1, idle());
+            }
+            const convoy = runtime.entities.eventPickups.find((event) => event.kind === "convoy");
+            assert.ok(convoy, "a convoy event came");
+            const events = state.stats.events;
+            for (let hit = 1; hit <= 3; hit += 1) {
+                parkAt(game, convoy.x + 20, convoy.z);
+                game.step(60, idle());
+                assert.equal(state.stats.events, events, "touching it does not collect it");
+                const heat = state.wanted.level;
+                parkAt(game, convoy.x + 3, convoy.z, 14);
+                game.step(1, idle());
+                assert.equal(state.wanted.level, Math.min(5, heat + 1));
+            }
+            assert.equal(state.stats.events, events + 1);
+        }));
+
+    it("the getaway opens the way out only after 3 s out of sight (GP-ESCAPE-MISSION)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const mission = quietJob(game, "getaway");
+            assert.deepEqual([mission.phase, mission.to, state.wanted.level], ["lose", null, 2]);
+            const step = (status, seconds) => {
+                for (let i = 0; i < seconds * 60; i += 1) {
+                    state.wanted.status = status;
+                    runtime.missions.update(1 / 60);
+                }
+            };
+            step("SEARCH", 5);
+            assert.equal(mission.phase, "lose", "nobody has seen the car yet");
+            step("CHASE", 2);
+            step("SEARCH", 2.5);
+            step("CHASE", 0.1);
+            step("SEARCH", 2.5);
+            assert.equal(mission.phase, "lose", "a new sighting starts the count again");
+            step("SEARCH", 0.6);
+            assert.equal(mission.phase, "deliver");
+            assert.ok(mission.to && mission.timer > 0);
+        }));
+
+    it("heist and order need a stop; their heat comes with the cargo and says why (GP-HEAT-1)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            for (const [id, heat, reason] of [["heist", 3, "Alarm am Tresor"], ["order", 2, "gestohlen"]]) {
+                state.wanted.level = 0;
+                const mission = quietJob(game, id);
+                assert.equal(state.wanted.level, 0, "no heat at the start");
+                parkAt(game, mission.from.x, mission.from.z, 14);
+                game.step(1, idle());
+                assert.equal(mission.cargo, false, "driving through takes nothing");
+                runtime.notifier.clear();
+                for (let i = 0; i < 4 * 60 && !mission.cargo; i += 1) {
+                    parkAt(game, mission.from.x, mission.from.z);
+                    game.step(1, idle());
+                }
+                assert.deepEqual([mission.phase, state.wanted.level], ["deliver", heat]);
+                assert.ok(runtime.notifier.list.some((entry) => entry.text.includes(reason)), `${id} tells why`);
+                runtime.selectJob("courier");
+                state.mission.cargo = false;
+                state.mission.progress = 0;
+            }
+        }));
+
+    it("breaking through a blockade at 14 m/s removes the barrier without a collision (BUG-BOSS-BLOCKADE)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const mission = quietJob(game, "bossBlockade");
+            const blockers = runtime.entities.roadblocks.filter((block) => block.bossOwned);
+            assert.equal(blockers.length, 2);
+            for (const [index, blocker] of blockers.entries()) {
+                const health = state.player.health;
+                for (let d = -12; d <= 14 && mission.progress === index && mission.phase === "breach"; d += 14 / 60) {
+                    parkAt(game, blocker.x + d, blocker.z, 14);
+                    game.step(1, idle());
+                }
+                assert.ok(!runtime.entities.roadblocks.includes(blocker), "the barrier is gone");
+                assert.equal(state.player.health, health, "no damage");
+                assert.equal(mission.collisionCount, 0);
+                if (index === 0) assert.equal(mission.progress, 1, "the checkpoint lies behind the barrier");
+            }
+            assert.equal(mission.phase, "deliver");
+        }));
+
+    it("an old v5 save with mission fields loads and keeps its data", () => {
+        const stored = { ...createDefaultProfile(CAR_MODELS, UPGRADES), cash: 4321, mission: { stage: 9, chainIndex: 8, chainFailed: true }, chain: { stage: 2 } };
+        const loaded = sanitizeProfile(JSON.parse(JSON.stringify(stored)), CAR_MODELS, UPGRADES);
+        assert.deepEqual([loaded.version, loaded.cash], [SAVE_VERSION, 4321]);
+    });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Phase 0 emergency fixes, all on the headless runtime with seed 1337.
+
 const idle = () => createFakeInput({ throttle: false });
 const poi = (id) => POIS.find((entry) => entry.id === id);
 
@@ -1744,6 +2142,151 @@ describe("fallen lamp (SIM-M1, BUG-HAZ1)", () => {
     });
 });
 
+describe("races, economy and contracts (Phase 6c: GP-OVERLAP-RACE, BAL-RACE-LAST, BAL-REWARD-1, BUG-CONTRACT-TAGS)", () => {
+    /** A race marker on a road spot well away from every POI, with the car standing on it. */
+    function raceMarker(game) {
+        const { runtime, state, world } = game;
+        runtime.setSpawnsFrozen(true);
+        runtime.setBustEnabled(false);
+        for (const list of Object.values(runtime.entities)) list.length = 0;
+        const spot = world.anchors.eventSpots.find((entry) => world.anchors.pois.every((point) => Math.hypot(point.x - entry.x, point.z - entry.z) > 40));
+        const event = { id: "streetRace", kind: "race", label: "Rennen", color: "#79ffb3", mesh: new THREE_LIB.Group(), x: spot.x, z: spot.z, baseY: 1.4, life: 60, maxLife: 60, score: 0, districtId: "core" };
+        runtime.entities.eventPickups.push(event);
+        state.worldEvent.active = true;
+        parkAt(game, spot.x, spot.z);
+        return event;
+    }
+
+    it("no race starts by itself; a broke player is refused with the amount; E pays the fee and starts", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const event = raceMarker(game);
+            state.cash = 50;
+            game.step(2, idle());
+            assert.equal(state.race, null, "driving up does not start it");
+            assert.match(state.actionPrompt, /Startgeld \$200.*nur \$50/);
+            game.step(1, idle().press("e"));
+            assert.deepEqual([state.race, state.cash], [null, 50]);
+            assert.match(runtime.notifier.list.map((toast) => toast.text).join(" "), /Rennen abgelehnt.*\$200.*\$50/);
+            state.cash = 500;
+            parkAt(game, event.x, event.z, 12);
+            game.step(1, idle().press("e"));
+            assert.equal(state.race, null, "not at speed");
+            parkAt(game, event.x, event.z);
+            game.step(1, idle());
+            assert.match(state.actionPrompt, /^E Rennen starten \(Startgeld \$200/);
+            game.step(1, idle().press("e"));
+            assert.ok(state.race?.active);
+            assert.deepEqual([state.cash, runtime.entities.eventPickups.length], [300, 0]);
+        }));
+
+    it("the job timer pauses during the race and no other event turns up (GP-OVERLAP-RACE)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            raceMarker(game);
+            state.cash = 200;
+            game.step(1, idle().press("e"));
+            assert.ok(state.race?.active);
+            runtime.setSpawnsFrozen(false);
+            state.worldEvent.timer = 0.01;
+            const timer = state.mission.timer;
+            game.step(120, idle());
+            assert.equal(state.mission.timer, timer);
+            assert.equal(runtime.entities.eventPickups.length, 0, "the race is the one event");
+            runtime.modes.stop();
+            game.step(60, idle());
+            assert.ok(state.mission.timer < timer - 0.9, "the clock runs again");
+        }));
+
+    it("only places 1 and 2 pay, only a win counts as an event (BAL-RACE-LAST)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            state.achievements = ACHIEVEMENTS.map((item) => item.id);
+            state.contract.claimed = true;
+            const finish = (place) => {
+                runtime.setSpawnsFrozen(true);
+                runtime.modes.start("race", { x: state.player.x, z: state.player.z });
+                const race = state.race;
+                for (let i = 0; i < place - 1; i += 1) race.racers[i].finished = true;
+                race.player.index = race.checkpoints.length - 1;
+                const last = race.checkpoints[race.player.index];
+                state.run.loot = 0;
+                const events = state.stats.events;
+                parkAt(game, last.x, last.z);
+                game.step(1, idle());
+                assert.equal(state.race, null);
+                return [state.run.loot > 0, state.stats.events - events];
+            };
+            assert.deepEqual([finish(1), finish(2), finish(3)], [[true, 1], [true, 0], [false, 0]]);
+            assert.equal(RACE.payouts.length, 2);
+        }));
+
+    it("an average job pays at least the average event, even at stage 1 (BAL-REWARD-1)", () => {
+        const average = JOBS.reduce((sum, job) => sum + Math.floor(jobs.jobPay(1, job) * jobs.JOB_CASH_FACTOR), 0) / JOBS.length;
+        assert.equal(jobs.JOB_CASH_FACTOR, 0.5);
+        assert.ok(average >= averageEventCash(), `job ${average} vs event ${averageEventCash().toFixed(0)}`);
+    });
+
+    it("a night buys a few upgrades, a new car takes several nights", () => {
+        const { perRun, rows } = economyTable();
+        assert.equal(perRun, estimateRunCash());
+        const { loot, secured } = nightIncome();
+        assert.ok(loot.races > 0 && loot.cleanEscape > 0 && secured.tags > 0, "races, tags and escape are modelled");
+        const upgrades = rows.filter((row) => !row.item.startsWith("Auto "));
+        const bought = upgrades.length / upgrades.reduce((sum, row) => sum + row.runs, 0);
+        assert.ok(bought >= 1 && bought <= 4, `${bought.toFixed(2)} upgrades of mean price per night`);
+        for (const row of rows.filter((entry) => entry.item.startsWith("Auto "))) assert.ok(row.runs >= 2 && row.runs <= 6, `${row.item}: ${row.runs.toFixed(1)} nights`);
+    });
+
+    it("a new run starts in the district with the lowest reputation, or the chosen one (PROG-DISTRICT-1)", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            assert.equal(jobs.startDistrictFor({}), "core");
+            assert.equal(jobs.startDistrictFor({ core: 40, foundry: 40, hillside: 10, docks: 40, oldtown: 20 }), "hillside");
+            Object.assign(state.reputation, { core: 200, foundry: 90, hillside: 90, docks: 10, oldtown: 90 });
+            runtime.startRun();
+            assert.equal(state.mission.districtId, "docks");
+            assert.equal(runtime.setStartDistrict("oldtown"), true);
+            assert.deepEqual([state.mission.districtId, state.mission.stage], ["oldtown", 1]);
+            assert.equal(state.mission.chainName, jobs.DISTRICT_JOB_TEXT.oldtown.courier.title, "Old Town has its own jobs");
+            assert.equal(runtime.setStartDistrict("nowhere"), false);
+            runtime.startRun();
+            assert.equal(state.mission.districtId, "oldtown", "the choice outlives a restart");
+            runtime.setStartDistrict(null);
+            assert.equal(state.mission.districtId, "docks");
+            assert.deepEqual(Object.keys(jobs.DISTRICT_JOB_TEXT.oldtown), JOBS.map((job) => job.id));
+        }));
+
+    it("tag contracts count their own district and expire when too few tags are left (BUG-CONTRACT-TAGS)", () =>
+        withGame((game) => {
+            const { state, runtime, world } = game;
+            state.achievements = ACHIEVEMENTS.map((item) => item.id);
+            state.reputation.core = 400;
+            runtime.setSpawnsFrozen(true);
+            const own = world.tags.filter((tag) => tag.districtId === "core");
+            const other = world.tags.find((tag) => tag.districtId === "docks");
+            const hold = (progress) => Object.assign(state.contract, { id: "tagsDowntown", base: 0, progress, claimed: false, completed: false });
+            hold(0);
+            const spray = (tag) => {
+                parkAt(game, tag.x, tag.z);
+                game.step(1, idle());
+                assert.equal(tag.collected, true);
+            };
+            spray(other);
+            assert.equal(state.contract.progress, 0, "a tag elsewhere does not count");
+            spray(own[0]);
+            assert.equal(state.contract.progress, 1);
+            // Two tags left, two needed: it stays.
+            for (const tag of own.slice(1, -2)) tag.collected = true;
+            runtime.reset();
+            assert.deepEqual([state.contract.id, state.contract.progress], ["tagsDowntown", 1]);
+            own.at(-1).collected = true;
+            runtime.reset();
+            assert.notEqual(state.contract.id, "tagsDowntown");
+            assert.match(runtime.notifier.list.map((toast) => toast.text).join(" "), /Contract verfallen: Neon-Writer/);
+        }));
+});
+
 describe("garage, safehouse and the E key (BUG-POI1, GP-EXPL-*)", () => {
     it("garage with turnInReady: E completes the mission; without a claim E opens the garage", async () => {
         await withGame((game) => {
@@ -1751,7 +2294,7 @@ describe("garage, safehouse and the E key (BUG-POI1, GP-EXPL-*)", () => {
             const mission = game.state.mission;
             game.runtime.placePlayer(garage.x, garage.z, 0);
             Object.assign(mission, {
-                type: "delivery", cargo: true, failed: false, timer: 60,
+                type: "courier", phase: "deliver", cargo: true, failed: false, timer: 60,
                 from: { name: "Hub", x: 0, z: 0 }, to: { name: garage.name, x: garage.x, z: garage.z }, turnInReady: true,
             });
             const stage = mission.stage;
@@ -1953,7 +2496,11 @@ describe("exploits, heat and reset (Phase 6b)", () => {
             game.step(1, idle());
             assert.equal(state.wanted.level, 5, "intel does not lower the heat");
             assert.ok(state.wanted.intel > 7.9);
-            game.step(8 * 60, idle());
+            // Heat 5 wrecks a standing car within these seconds: kept alive, the run has to go on.
+            for (let second = 0; second < 8; second += 1) {
+                state.player.health = 100;
+                game.step(60, idle());
+            }
             assert.ok(state.wanted.intel < 1e-6, "over after 8 s");
         }));
 
@@ -1964,7 +2511,7 @@ describe("exploits, heat and reset (Phase 6b)", () => {
             state.contract.claimed = true;
             const job = () => {
                 state.run.loot = 0;
-                Object.assign(state.mission, { type: "delivery", stage: 1, chainStep: 1, chainLength: 3, cashoutMultiplier: 1, isBoss: false, bonus: null });
+                Object.assign(state.mission, { type: "courier", jobId: "courier", stage: 1, chainStep: 1, chainLength: 3, cashoutMultiplier: 1, isBoss: false, bonus: null });
                 runtime.missions.complete();
                 return state.run.loot;
             };
@@ -2094,11 +2641,6 @@ describe("exploits, heat and reset (Phase 6b)", () => {
             assert.equal(state.wanted.level, 3);
         }));
 
-    it("a heist's heat comes with the cargo, not with the job (GP-HEAT-1)", () => {
-        const heist = MISSION_CHAINS.industrial.find((entry) => entry.type === "heist");
-        assert.equal(heist.heatOn, "onCargo");
-    });
-
     it("60 s paused leave the weather timer unchanged", () =>
         withGame((game) => {
             game.step(1, idle());
@@ -2114,7 +2656,7 @@ describe("exploits, heat and reset (Phase 6b)", () => {
         // Profile, session and fields other systems own (missions.start, modes.stop, the save).
         const kept = new Set(["profile", "cash", "bestScore", "playerModelIndex", "unlockedCars", "carUpgrades", "carLooks", "upgrades", "look",
             "unlocks", "reputation", "districtUnlocks", "medals", "tags", "achievements", "lifetime", "contract", "mission", "modifiers", "debug",
-            "renderPose", "resolvedLook", "lookCache", "upgradeVersion", "spawnsFrozen", "screen", "statusMessage", "statusTimer", "restartHold", "race"]);
+            "renderPose", "resolvedLook", "lookCache", "upgradeVersion", "spawnsFrozen", "screen", "statusMessage", "statusTimer", "restartHold", "race", "startDistrict"]);
         const dirty = (target, key) => {
             const value = target[key];
             if (typeof value === "number") target[key] = 7777;
@@ -2272,7 +2814,6 @@ describe("run loop (Phase 6b: GP-STAKES-1, INPUT-HOTKEYS)", () => {
             runtime.reset();
             assert.deepEqual([state.cash, state.run.loot, state.run.result], [100, 0, null]);
             state.run.loot = 400;
-            state.player.lastChanceUsed = true;
             runtime.damagePlayer(1000, "crash");
             assert.deepEqual([state.run.result, state.cash, state.screen], ["wrecked", 200, "results"]);
             runtime.reset();
@@ -2411,13 +2952,13 @@ describe("hotkey scoping and storm audio (BUG-R4, BUG-UI1, FLOW-P, AUD-14)", () 
         });
     });
 
-    it("G mid-run only works inside the garage ring, the number keys only in the garage (INPUT-HOTKEYS)", async () => {
+    it("no garage hotkey mid-run, not even at the ring; E opens it there and G closes it; number keys only in the garage (INPUT-HOTKEYS)", async () => {
         await withGame((game) => {
             const { state } = game;
             state.unlockedCars.push(CAR_MODELS[1].id);
             game.step(1, idle()); // the first step greets the district via the status line
             game.step(1, idle().press("g"));
-            assert.match(state.statusMessage, /Garage nur am Garagen-Ring/, "a refused G says why");
+            assert.equal(state.screen, "playing", "G does nothing mid-run");
             game.runtime.switchCar(1);
             assert.deepEqual([state.screen, state.playerModelIndex], ["playing", 0], "away from the garage: no shop, no car swap");
             const garage = poi("garage");
@@ -2426,6 +2967,8 @@ describe("hotkey scoping and storm audio (BUG-R4, BUG-UI1, FLOW-P, AUD-14)", () 
             game.runtime.switchCar(1);
             assert.equal(state.playerModelIndex, 0, "even inside the ring the number keys do not swap cars mid-run");
             game.step(1, idle().press("g"));
+            assert.equal(state.screen, "playing", "not at the ring either");
+            game.step(1, idle().press("e"));
             assert.equal(state.screen, "garage");
             game.runtime.switchCar(1);
             assert.equal(state.playerModelIndex, 1, "in the garage the number keys swap cars");
@@ -2814,40 +3357,6 @@ describe("minimap arrow (BUG-MINIMAP-ARROW)", () => {
     });
 });
 
-describe("mission schedule (GP-DEAD-MISSIONS)", () => {
-    it("over stages 1..48 every chain entry is played and at least 4 bosses come", async () => {
-        await withGame((game) => {
-            const missions = game.runtime.missions;
-            const mission = game.state.mission;
-            missions.start();
-            const played = new Set();
-            const bossStages = [];
-            for (let stage = 1; stage <= 48; stage += 1) {
-                assert.equal(mission.stage, stage);
-                if (mission.isBoss) bossStages.push(stage);
-                else played.add(`${mission.districtId}:${mission.chainStep}:${mission.chainName}`);
-                if (!mission.isBoss) assert.ok(DISTRICTS.some((district) => district.id === mission.districtId), `${mission.districtId}: a city district id`);
-                missions.complete();
-            }
-            for (const [districtId, chain] of Object.entries(MISSION_CHAINS)) {
-                chain.forEach((entry, index) => {
-                    const hit = [...played].some((key) => key.startsWith(`${canonicalDistrictId(districtId)}:${index + 1}:${entry.title}`));
-                    assert.ok(hit, `${entry.title} (${districtId} step ${index + 1}) is reachable`);
-                });
-            }
-            assert.ok(bossStages.length >= 4, `bosses at ${bossStages.join(", ")}`);
-            assert.equal(bossStages[0], 7, "the first boss is an extra stage after two full chains");
-        });
-    });
-
-    it("the schedule is pure: a boss never takes a chain step", () => {
-        assert.deepEqual(missionSlot(5, 0), { boss: false, districtId: "industrial", chainStage: 2 });
-        assert.equal(missionSlot(6, 0).boss, true);
-        assert.deepEqual(missionSlot(6, 1), { boss: false, districtId: "park", chainStage: 0 });
-        assert.equal(BOSS_MISSIONS[missionSlot(6, 0).bossIndex].bossType, "armoredTransporter", "boss order kept");
-    });
-});
-
 // ---------------------------------------------------------------------------------------------------
 // Phase 1 driving on the real player system (headless runtime, seed 1337).
 
@@ -2882,7 +3391,7 @@ describe("player driving on the runtime (Phase 1)", () => {
         input.keys[" "] = true;
         const popups = [];
         let sessions = 0;
-        let last = game.state.popup;
+        let last = game.state.popups[0];
         for (let i = 0; i < driftSteps + neutralSteps; i += 1) {
             const wasActive = game.state.player.driftActive;
             if (i === driftSteps) {
@@ -2892,8 +3401,8 @@ describe("player driving on the runtime (Phase 1)", () => {
             }
             game.step(1, input);
             if (!wasActive && game.state.player.driftActive) sessions += 1;
-            if (game.state.popup !== last) {
-                last = game.state.popup;
+            if (game.state.popups[0] !== last) {
+                last = game.state.popups[0];
                 if (last?.text.startsWith("DRIFT!")) popups.push(last.text);
             }
         }
@@ -3253,7 +3762,6 @@ describe("walls, props and bodies (Phase 1 collision)", () => {
     it("a weaving headless drive of 900 steps at seed 1337 survives its wall contacts and keeps moving (acceptance)", () => {
         const run = weaveInFreshProcess(DEFAULT_SEED, 900);
         assert.equal(run.screen, "playing", "the run is still going");
-        assert.equal(run.lastChanceUsed, false, "no last chance needed");
         assert.ok(run.health > 0);
         assert.ok(run.distance > 60, `drove ${run.distance.toFixed(0)} m in steps 300-900`);
         // The weave holds full throttle the whole time, so standing still means stuck.
@@ -3930,23 +4438,6 @@ describe("light set, fades and shadow snap (Phase 3: GPU-R3, GPU-R5, GPU-R8)", (
             assert.ok(puddles, "the puddle layer exists");
             assert.equal(puddles.material.visible, false, "dry puddles are not drawn");
 
-            // Scanner cores glow only near the player: far away they fade out and are not drawn.
-            const zones = game.world.scannerZones;
-            const player = game.state.player;
-            player.x = 0;
-            player.z = 0;
-            game.step(180);
-            for (const zone of zones) {
-                if (Math.hypot(player.x - zone.x, player.z - zone.z) > zone.radius + 30) assert.equal(zone.core.material.visible, false, `${zone.label}: far core hidden`);
-            }
-            const zone = zones[0];
-            for (let i = 0; i < 90; i += 1) {
-                player.x = zone.x;
-                player.z = zone.z;
-                game.step(1, idle());
-            }
-            assert.equal(zone.core.material.visible, true, "the core glows with the player inside");
-            assert.ok(zone.core.material.opacity > 0.03);
         }));
 
     it("the shadow focus snaps to whole texels in light space for every map size", () => {
@@ -5360,7 +5851,7 @@ describe("props (Phase 4a: world/props.js, GPU-R10, GPU-R15, BUG-RESET1)", () =>
         assert.equal(batches.filter((mesh) => mesh.userData.propPart === "lampPole").length, lampChunks.size, "one pole batch per chunk");
         let plain = 0;
         scene.traverse((object) => { if (object.isMesh && !object.isInstancedMesh && !object.parent?.name?.startsWith("city")) plain += 1; });
-        assert.ok(plain <= 6, `${plain} single meshes outside the city mesh and the props (scanner rings and cores)`);
+        assert.ok(plain <= 6, `${plain} single meshes outside the city mesh and the props (POI markers aside)`);
         // Every destructible prop owns its instances; every handle points into a batch.
         for (const obstacle of world.obstacles.filter((entry) => entry.destructible)) {
             assert.ok(obstacle.instances?.length > 0, `${obstacle.type} has instances`);
@@ -5879,14 +6370,6 @@ describe("city generator (Phase 4b: world/cityGen.js)", () => {
         });
     });
 
-    it("scanner zones keep off the perimeter roads", () => {
-        for (const seed of [cityGen.CITY_SEED, 2, 99]) {
-            for (const scanner of cityGen.generateCity({ seed, pois: POIS }).scanners) {
-                assert.ok(Math.max(Math.abs(scanner.x), Math.abs(scanner.z)) < 280, `${scanner.label} at (${scanner.x}, ${scanner.z})`);
-            }
-        }
-    });
-
     it("the runtime spawns police, pickups and traffic on the city's roads and in the asked district", async () => {
         await withGame((game) => {
             assert.equal(game.runtime.roadGraph.nodes.length, game.world.city.nodes.length, "police route over the city graph");
@@ -5907,7 +6390,7 @@ describe("city generator (Phase 4b: world/cityGen.js)", () => {
 });
 
 // ---------------------------------------------------------------------------------------------------
-// Phase 4b anchors: world/anchors.js (places with stable ids, legacy remap) and a mission bot on the road graph.
+// Phase 4b anchors: world/anchors.js (places with stable ids) and a job bot on the road graph.
 
 const anchorsModule = await import("../src/world/anchors.js");
 const missionModule = await import("../src/systems/missions.js");
@@ -5959,12 +6442,11 @@ function planRoadRoute(city, graph, from, to) {
 }
 
 /**
- * Headless mission bot: the real mission system (systems/missions.js) on the city anchors, with a point car that
- * steers by nextWaypoint (like cops and racers) at `speed` m/s. Pickups are collected like game/pickups.js does. A
- * pursuit has no place (its progress comes from close calls with the police, systems/police.js), so the bot
- * gets one close call every CLOSE_CALL_EVERY s.
+ * Headless job bot: the real job system (systems/missions.js) on the city anchors, with a point car that follows
+ * the road route (findPath) at `speed` m/s and stops where a job asks for a stop. It rams a convoy,
+ * backs off and rams again; a getaway is spotted for a moment and then out of sight.
  */
-function runMissionBot({ citySeed = cityGen.CITY_SEED, randomSeed = DEFAULT_SEED, missions = 21, speed = 15, dt = 1 / 20 } = {}) {
+function runJobBot({ citySeed = cityGen.CITY_SEED, randomSeed = DEFAULT_SEED, count = 21, speed = 15, dt = 1 / 20 } = {}) {
     installSeededRandom(randomSeed);
     try {
         const city = cityGen.getCity(citySeed, POIS);
@@ -5977,7 +6459,6 @@ function runMissionBot({ citySeed = cityGen.CITY_SEED, randomSeed = DEFAULT_SEED
         const player = state.player;
         player.x = anchors.playerSpawn.x;
         player.z = anchors.playerSpawn.z;
-        const pickups = [];
         const roadblocks = [];
         const log = [];
         const distanceTo = (x, z) => Math.hypot(player.x - x, player.z - z);
@@ -5996,12 +6477,7 @@ function runMissionBot({ citySeed = cityGen.CITY_SEED, randomSeed = DEFAULT_SEED
             refreshProgress() {},
             getPoi: (id) => anchors.pois.find((poi) => poi.id === id),
             anchors,
-            pickups,
-            createPickupAt: (type, x, z, district) => {
-                const pickup = { type, x, z, districtId: district.id };
-                pickups.push(pickup);
-                return pickup;
-            },
+            roadGraph: graph,
             sharedMaterials: builderMaterials,
             scene: { add() {}, remove() {} },
             createRoadblockMesh: () => ({ position: { set() {} } }),
@@ -6011,77 +6487,68 @@ function runMissionBot({ citySeed = cityGen.CITY_SEED, randomSeed = DEFAULT_SEED
         });
         const pressE = { consume: (key) => key === "e" };
         const offRoad = [];
-        const detours = [];
-        const waypoint = { x: 0, z: 0 };
-        // The current leg to a fixed target: metres driven against the planned A* route (cross-check).
-        let leg = null;
-        let closeCall = 0;
         let current = null;
+        // The route being driven; planned again for a new target, and once a second behind a moving one.
+        let route = [];
+        let goal = null;
+        let age = 0;
         system.start();
-        // Runs until mission `missions + 1` starts (the last one in the log is then finished).
+        // Runs until job `count + 1` starts (the last one in the log is then finished).
         for (;;) {
             const mission = state.mission;
-            const key = `${mission.stage}:${mission.chainName}`;
+            const key = `${mission.stage}:${mission.jobId}`;
             if (!current || current.key !== key) {
-                if (log.length === missions) break;
-                current = { key, title: mission.chainName, type: mission.type, timer: mission.timer, time: 0, failed: false };
+                if (log.length === count) break;
+                current = { key, id: mission.jobId, timer: mission.timer, time: 0, failed: false };
                 log.push(current);
-                leg = null;
-                closeCall = 0;
             }
-            if (mission.type === "pursuit") {
-                current.time += dt;
-                closeCall += dt;
-                system.update(dt);
-                if (state.mission.failed) {
-                    current.failed = true;
-                    break;
-                }
-                if (closeCall >= CLOSE_CALL_EVERY && state.mission === mission) {
-                    closeCall = 0;
-                    mission.progress += 1;
-                    if (mission.progress >= mission.target) system.complete();
-                }
-                continue;
-            }
-            const target = botTarget(state, pickups);
-            const moving = mission.type === "bossArmored" && !mission.cargo;
-            if (target && !moving && target !== leg?.target) {
-                const route = planRoadRoute(city, graph, player, target);
-                leg = { target, title: current.title, planned: gridDistance(route), driven: 0 };
+            const car = system.mover();
+            const backOff = mission.phase === "hit" && car.touching;
+            const target = backOff ? null : mission.from ?? mission.to;
+            const x = player.x;
+            const z = player.z;
+            age += dt;
+            const moving = car && !car.parked && target === mission.from;
+            if (target && (target !== goal || ((moving || !route.length) && age > 1))) {
+                route = planRoadRoute(city, graph, player, target).slice(1);
+                goal = target;
+                age = 0;
             }
             let budget = target ? speed * dt : 0;
-            for (let hop = 0; hop < 4 && budget > 1e-6; hop += 1) {
-                const aim = botSteer(city, graph, player, target, waypoint);
+            while (budget > 1e-6 && route.length) {
+                const aim = route[0];
                 const d = Math.hypot(aim.x - player.x, aim.z - player.z);
-                if (d < 1e-6) break;
                 const step = Math.min(d, budget);
-                player.x += ((aim.x - player.x) / d) * step;
-                player.z += ((aim.z - player.z) / d) * step;
+                if (d > 1e-9) {
+                    player.x += ((aim.x - player.x) / d) * step;
+                    player.z += ((aim.z - player.z) / d) * step;
+                }
                 budget -= step;
-                if (leg && target === leg.target) leg.driven += step;
+                if (step >= d - 1e-9) route.shift();
             }
-            if (leg && leg.driven > leg.planned * 1.3 + 30) {
-                detours.push(`${leg.title}: ${leg.driven.toFixed(0)} m for a ${leg.planned.toFixed(0)} m route`);
-                leg.driven = -Infinity;
-            }
-            if (!carFitsAt(city, collision, player.x, player.z, 1.0)) offRoad.push(`${current.title} at (${player.x.toFixed(1)}, ${player.z.toFixed(1)})`);
+            // The car's speed is what it covered; a takedown's slow-down is undone by the next step.
+            const moved = Math.hypot(player.x - x, player.z - z) / dt;
+            const arrived = target && Math.hypot(player.x - target.x, player.z - target.z) < 1;
+            player.speedMag = arrived && mission.phase !== "breach" && mission.phase !== "hit" ? 0 : moved > 1 ? speed : 0;
+            player.speed = player.speedMag;
+            player.vx = moved > 0 ? (player.x - x) / dt : 0;
+            player.vz = moved > 0 ? (player.z - z) / dt : 0;
+            // Barriers, a convoy and a transporter stand or drive on the road itself.
+            if (!carFitsAt(city, collision, player.x, player.z, 1.0)) offRoad.push(`${current.id} at (${player.x.toFixed(1)}, ${player.z.toFixed(1)})`);
             current.time += dt;
+            state.wanted.status = current.time < 1 ? "CHASE" : "SEARCH";
             system.update(dt);
             if (state.mission.failed) {
                 current.failed = true;
                 break;
             }
-            collectBotPickups(state, pickups, system);
-            if (state.mission === mission && `${mission.stage}:${mission.chainName}` === key) system.interact(pressE);
+            if (state.mission === mission && `${mission.stage}:${mission.jobId}` === key) system.interact(pressE);
         }
-        return { log, offRoad, detours, anchors, city };
+        return { log, offRoad, anchors, city };
     } finally {
         restoreRandom();
     }
 }
-
-const CLOSE_CALL_EVERY = 3;
 
 /** Length of a polyline (straight legs). */
 function gridDistance(points) {
@@ -6090,56 +6557,7 @@ function gridDistance(points) {
     return sum;
 }
 
-function segmentDistance(p, a, b) {
-    const dx = b.x - a.x;
-    const dz = b.z - a.z;
-    const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.z - a.z) * dz) / (dx * dx + dz * dz || 1)));
-    return Math.hypot(p.x - a.x - dx * t, p.z - a.z - dz * t);
-}
-
-/**
- * The point the bot heads for: nextWaypoint on the graph; the off-graph legs at both ends go through
- * roadAccess (the road point next to the player or the target).
- */
-function botSteer(city, graph, player, target, out) {
-    const exit = anchorsModule.roadAccess(city, target.x, target.z);
-    if (segmentDistance(player, exit, target) < 0.5) return target;
-    const entry = anchorsModule.roadAccess(city, player.x, player.z);
-    // Off every road surface (a POI lot, a pickup spot): back onto the road first.
-    if (cityGen.roadClearance(city.roads, player.x, player.z) > 0 && Math.hypot(entry.x - player.x, entry.z - player.z) > 0.5) return entry;
-    if (segmentDistance(player, graph.nodes[exit.edge[0]], graph.nodes[exit.edge[1]]) < 0.5) return exit;
-    return nextWaypoint(graph, player.x, player.z, exit.x, exit.z, 0.5, out);
-}
-
-/** Where the bot drives: the mission's next place (cargo first), the nearest mission pickup, the boss. */
-function botTarget(state, pickups) {
-    const mission = state.mission;
-    if (mission.type === "pickup") {
-        let best = null;
-        for (const pickup of pickups) {
-            if (pickup.districtId !== mission.districtId) continue;
-            if (!best || Math.hypot(pickup.x - state.player.x, pickup.z - state.player.z) < Math.hypot(best.x - state.player.x, best.z - state.player.z)) best = pickup;
-        }
-        return best;
-    }
-    if (mission.type === "checkpoint") return mission.route[mission.routeIndex] ?? null;
-    if ((mission.type === "delivery" || mission.type === "heist" || mission.type === "bossArmored") && !mission.cargo) return mission.from;
-    return mission.to;
-}
-
-/** game/pickups.js collectPickup for the bot: a pickup of the mission's district counts towards it. */
-function collectBotPickups(state, pickups, system) {
-    for (let i = pickups.length - 1; i >= 0; i -= 1) {
-        const pickup = pickups[i];
-        if (Math.hypot(pickup.x - state.player.x, pickup.z - state.player.z) > CONFIG.pickups.collectRadius) continue;
-        pickups.splice(i, 1);
-        if (state.mission.type !== "pickup" || pickup.districtId !== state.mission.districtId) continue;
-        state.mission.progress += 1;
-        if (state.mission.progress >= state.mission.target) system.complete();
-    }
-}
-
-describe("anchors (Phase 4b: world/anchors.js, legacy remap, mission bot)", () => {
+describe("anchors (Phase 4b: world/anchors.js and the job bot)", () => {
     const SEEDS = [cityGen.CITY_SEED, 2, 99];
 
     it("anchors have stable ids: the same seed gives the same anchors, every kind is filled", () => {
@@ -6147,7 +6565,7 @@ describe("anchors (Phase 4b: world/anchors.js, legacy remap, mission bot)", () =
             const a = anchorsModule.buildAnchors(cityGen.generateCity({ seed, pois: POIS }));
             const b = anchorsModule.buildAnchors(cityGen.generateCity({ seed, pois: POIS }));
             assert.deepEqual(a, b, `seed ${seed}: the anchors follow from the generator`);
-            const all = [...a.pois, ...Object.values(a.missionPoints).flat(), ...a.tagSpots, ...a.bossSites, ...a.eventSpots, ...a.scannerZones, ...a.spawnNodes];
+            const all = [...a.pois, ...Object.values(a.missionPoints).flat(), ...a.tagSpots, ...a.bossSites, ...a.eventSpots, ...a.spawnNodes];
             assert.equal(new Set(all.map((anchor) => anchor.id)).size, all.length, `seed ${seed}: every anchor id is unique`);
             for (const district of DISTRICTS) {
                 assert.equal(a.missionPoints[district.id].length, anchorsModule.MISSION_POINTS_PER_DISTRICT, `seed ${seed}: ${district.id} mission points`);
@@ -6157,7 +6575,6 @@ describe("anchors (Phase 4b: world/anchors.js, legacy remap, mission bot)", () =
             }
             assert.ok(a.bossSites.every((site) => site.axis === "x" || site.axis === "z"), "boss sites lie on straight roads");
             assert.equal(a.spawnNodes.length, cityGen.getCity(seed, POIS).nodes.length, "one spawn node per graph node");
-            assert.deepEqual(a.scannerZones.map((zone) => zone.id), ["core-scanner", "foundry-scanner", "docks-scanner"]);
             assert.deepEqual(a.pois.map((poi) => poi.id), POIS.map((poi) => poi.id));
         }
         const city = cityGen.getCity(cityGen.CITY_SEED, POIS);
@@ -6202,37 +6619,6 @@ describe("anchors (Phase 4b: world/anchors.js, legacy remap, mission bot)", () =
         }
     });
 
-    it("legacyPoint: every old mission point lands on a drivable anchor of its new district", () => {
-        const { legacyDistrictAt, legacyPoint, legacyPoints, legacyToCity } = anchorsModule;
-        assert.deepEqual([[10, 10], [-10, 10], [10, -10], [-10, -10]].map(([x, z]) => legacyToCity(x, z).district), ["core", "foundry", "hillside", "docks"]);
-        const oldPoints = [];
-        for (const chain of Object.values(MISSION_CHAINS)) {
-            for (const entry of chain) for (const place of [entry.from, entry.to]) if (place && typeof place === "object" && "x" in place) oldPoints.push({ ...place, kind: "missionPoint" });
-        }
-        for (const boss of BOSS_MISSIONS) if (boss.to && "x" in boss.to) oldPoints.push({ ...boss.to, kind: "missionPoint" });
-        for (const list of Object.values(missionModule.DISTRICT_MISSION_POINTS)) for (const point of list) oldPoints.push({ ...point, kind: "missionPoint" });
-        for (const point of missionModule.BLOCKADE_POINTS) oldPoints.push({ ...point, kind: "bossSite" });
-        assert.ok(oldPoints.some((point) => point.x === -47 && point.z === -26), "the boss blockade (-47, -26) is covered");
-        for (const seed of SEEDS) {
-            const city = cityGen.getCity(seed, POIS);
-            const anchors = anchorsModule.getAnchors(city);
-            const collision = cityCollision(city);
-            for (const point of oldPoints) {
-                const anchor = legacyPoint(anchors, point.x, point.z, point.kind);
-                const district = { downtown: "core", industrial: "foundry", park: "hillside", harbor: "docks" }[legacyDistrictAt(point.x, point.z)];
-                assert.equal(anchor.district, district, `seed ${seed}: ${point.name} (${point.x}, ${point.z}) -> ${district}`);
-                assert.ok(onRoadSurface(city, anchor.x, anchor.z) && carFitsAt(city, collision, anchor.x, anchor.z), `seed ${seed}: ${point.name} -> drivable (${anchor.x}, ${anchor.z})`);
-                assert.deepEqual(anchor.legacy, { x: point.x, z: point.z });
-            }
-            // A list keeps its points apart.
-            for (const list of Object.values(missionModule.DISTRICT_MISSION_POINTS)) {
-                const mapped = legacyPoints(anchors, list);
-                assert.equal(new Set(mapped.map((point) => point.id)).size, list.length, `seed ${seed}: distinct anchors`);
-                assert.deepEqual(mapped.map((point) => point.name), list.map((point) => point.name), "old names kept");
-            }
-        }
-    });
-
     it("race checkpoints lie on roads and follow the road graph from the start", () => {
         for (const seed of SEEDS) {
             const city = cityGen.getCity(seed, POIS);
@@ -6257,35 +6643,30 @@ describe("anchors (Phase 4b: world/anchors.js, legacy remap, mission bot)", () =
         }
     });
 
-    it("a headless bot on the road graph completes every mission chain and boss in time (seed 1337)", () => {
-        const { log, offRoad, detours } = runMissionBot();
-        assert.deepEqual(detours.slice(0, 5), [], "nextWaypoint drives no long way round");
-        const failed = log.filter((entry) => entry.failed);
-        assert.deepEqual(failed.map((entry) => entry.title), [], "no mission ran out of time");
-        assert.equal(log.length, 21, "4 chains of 3, twice through the first two, and the three bosses");
-        const titles = new Set(log.map((entry) => entry.title.replace(/ \[.*\]$/, "")));
-        for (const chain of Object.values(MISSION_CHAINS)) for (const entry of chain) assert.ok(titles.has(entry.title), `${entry.title} played`);
-        for (const boss of BOSS_MISSIONS) assert.ok(titles.has(boss.title), `${boss.title} played`);
-        for (const entry of log) assert.ok(entry.time <= entry.timer + 1e-6, `${entry.title}: ${entry.time.toFixed(1)} s of ${entry.timer} s`);
-        assert.deepEqual(offRoad.slice(0, 5), [], "the bot never stands in a building, the water or a container stack");
+    it("a headless bot on the road graph completes every job and boss in time (seeds 1337, 2, 99)", () => {
+        for (const randomSeed of [DEFAULT_SEED, 2, 99]) {
+            const { log, offRoad } = runJobBot({ randomSeed });
+            assert.deepEqual(log.filter((entry) => entry.failed).map((entry) => `${entry.key} after ${entry.time.toFixed(1)} of ${entry.timer} s`), [], `seed ${randomSeed}: no job ran out of time`);
+            assert.equal(log.length, 21);
+            assert.equal(new Set(log.map((entry) => entry.id)).size, JOBS.length + BOSS_JOBS.length, `seed ${randomSeed}: every job played`);
+            assert.deepEqual(offRoad.slice(0, 5), [], "the bot never stands in a building, the water or a container stack");
+        }
     });
 
-    it("the runtime uses the anchors: POIs, tags, scanner zones, player spawn, missions", async () => {
+    it("the runtime uses the anchors: POIs, tags, player spawn, jobs", async () => {
         await withGame((game) => {
             const anchors = game.world.anchors;
             assert.ok(anchors, "world.anchors is set");
             assert.equal(game.world.pointsOfInterest, anchors.pois);
             assert.deepEqual(game.world.tags.map((tag) => tag.id), anchors.tagSpots.map((tag) => tag.id), "tags come from the anchors");
-            assert.deepEqual(game.world.scannerZones.map((zone) => zone.id), anchors.scannerZones.map((zone) => zone.id));
-            assert.equal(game.world.legacyPoint(-47, -26, "bossSite").district, "docks");
             game.runtime.startRun?.();
             assert.deepEqual([game.state.player.x, game.state.player.z], [anchors.playerSpawn.x, anchors.playerSpawn.z], "the run starts on the spawn anchor");
             const mission = game.state.mission;
-            assert.equal(mission.chainName.replace(/ \[.*\]$/, ""), MISSION_CHAINS.downtown[0].title);
+            assert.equal(mission.jobId, "courier");
             const ids = new Set(Object.values(anchors.missionPoints).flat().map((point) => point.id));
             assert.ok(ids.has(mission.from.id) && ids.has(mission.to.id), "the first delivery runs between mission anchors");
             assert.notEqual(mission.from.id, mission.to.id);
-            assert.ok(mission.timer >= missionModule.gridLength([game.state.player, mission.from, mission.to]) / missionModule.MISSION_PACE, "the timer covers the drive");
+            assert.ok(mission.timer >= routeLength(game.runtime.roadGraph, [game.state.player, mission.from, mission.to]) / (jobs.JOB_PACE * jobs.JOB_VREF), "the timer covers the drive");
         });
     });
 });
@@ -7019,6 +7400,7 @@ describe("police contact, roles, driving and search (Phase 5: POL-R1, POL-R2, PO
 // Phase 5: hazards, helicopter, near miss and close call, giving way to sirens, the boxin scenario.
 
 const { CLOSE_CALL, createZoneVisit, stepZoneVisit, zoneCloseness } = await import("../src/scoring.js");
+const { createStyle } = await import("../src/game/style.js");
 const helicopterAi = await import("../src/ai/helicopter.js");
 const { setupBoxin } = await import("../src/core/scenario.js");
 const { createViewFrustum } = await import("../src/util/frustum.js");
@@ -7120,7 +7502,7 @@ describe("near miss and close call zones (TRAF-3, GP-NM1, SCORE-1)", () => {
             assert.equal(game.state.stats.closeCalls, before);
         }));
 
-    it("the pursuit mission stays completable with close calls on the real police", async () => {
+    it("three close calls within 40 s stay possible on the real police", async () => {
         // One seed says little: the driver is blind to all but the nearest cop. Most of five runs must succeed.
         const seeds = [1337, 1, 2, 3, 4];
         const drive = (seed) => withGame((game) => {
@@ -7129,15 +7511,13 @@ describe("near miss and close call zones (TRAF-3, GP-NM1, SCORE-1)", () => {
             let x = 3.5;
             let z = -range + 1;
             let direction = 1;
-            // Ten seconds for the cops to arrive, then the mission: 3 close calls in 40 s (stage 0 values).
-            const missions = () => game.state.stats.missions;
+            // Ten seconds for the cops to arrive, then 3 close calls in 40 s.
+            const closeCalls = () => game.state.stats.closeCalls;
             let before = 0;
             for (let i = 0; i < 50 * 60; i += 1) {
                 if (i === 600) {
-                    before = missions();
-                    Object.assign(game.state.mission, { type: "pursuit", progress: 0, target: 3, timer: 40, failed: false, turnInReady: false });
+                    before = closeCalls();
                 }
-                const mission = game.state.mission;
                 player.health = 100;
                 if (game.state.wanted.level !== 2) game.runtime.setHeat(2);
                 if (z > range) direction = -1;
@@ -7160,15 +7540,15 @@ describe("near miss and close call zones (TRAF-3, GP-NM1, SCORE-1)", () => {
                 game.runtime.placePlayer(x, z, direction > 0 ? 0 : Math.PI);
                 Object.assign(player, { vx: 0, vz: direction * 16, speed: 16, speedMag: 16 });
                 game.step(1, idle());
-                if (i > 600 && missions() > before) return (i - 600) / 60;
-                if (i === 600) assert.equal(mission.type, "pursuit");
+                if (i > 600 && closeCalls() >= before + 3) return (i - 600) / 60;
+                if (i >= 600 + 40 * 60) break;
             }
             return null;
         }, { seed });
         const seconds = [];
         for (const seed of seeds) seconds.push(await drive(seed));
-        console.log(`pursuit mission done after (s): ${seconds.map((s) => s?.toFixed(1) ?? "not").join(", ")}`);
-        assert.ok(seconds.filter((s) => s !== null).length >= 3, "three of five drivers complete the mission");
+        console.log(`three close calls after (s): ${seconds.map((s) => s?.toFixed(1) ?? "not").join(", ")}`);
+        assert.ok(seconds.filter((s) => s !== null).length >= 3, "three of five drivers make three close calls");
     });
 });
 
@@ -7433,12 +7813,15 @@ describe("?scenario=boxin", () => {
 // ---------------------------------------------------------------------------------------------------
 // Draw budgets of the plan for the main pass, estimated headless on the bench poses (countDrawables).
 describe("Phase 5 draw budget: bench poses with the cops near the player", () => {
-    // Mobile is above the plan's 110: all NPCs are already the 2-draw LOD there (it was 115 before Phase 5).
+    // Regression ceilings. The peak depends on where the cops and traffic of the seeded run happen to stand: six
+    // shifted bench seeds of the Phase 6b build gave low 155..177 and mobile 131..154. The plan's value for mobile
+    // (110) is reported below as TODO, never faked.
     const BUDGET = { high: 250, low: 160, mobile: 140 };
+    const PLAN = { high: 250, low: 160, mobile: 110 };
+    const peaks = {};
 
     it("core and docks poses stay within the draw budget on every tier", async () => {
         const bench = await import("../src/core/bench.js");
-        const peaks = {};
         for (const tier of quality.QUALITY_TIERS) {
             await withGame((game) => {
                 const { renderer, post } = stubPipeline(game);
@@ -7457,6 +7840,13 @@ describe("Phase 5 draw budget: bench poses with the cops near the player", () =>
         for (const [name, peak] of Object.entries(peaks)) {
             const tier = name.split(" ")[1];
             assert.ok(peak <= BUDGET[tier], `${name}: ${peak} draws (budget ${BUDGET[tier]})`);
+        }
+    });
+
+    it("core and docks poses stay within the plan's draw budget (plan target)", { todo: "mobile exceeds it (131 to 134 draws on the core poses)" }, () => {
+        for (const [name, peak] of Object.entries(peaks)) {
+            const limit = PLAN[name.split(" ")[1]];
+            assert.ok(peak <= limit, `${name}: ${peak} draws (plan ${limit})`);
         }
     });
 });
@@ -7590,15 +7980,33 @@ describe("Phase 5 acceptance: heat 5 for 120 s", () => {
     });
 });
 
+describe("getaway against the real police (Phase 6c: GP-ESCAPE-MISSION)", () => {
+    // A simple bot (lib/getawayBot.mjs): real physics and police, bust enabled, no health cheats. Most of its
+    // losses are wrecks, so the rate measures the bot's driving as much as the job; the floor only says the job
+    // can be done. Seeds are fixed in advance, none left out.
+    it("a headless bot shakes the cops off and hands in (seeds 1..5 and 1337)", async () => {
+        const { runGetaway } = await import("./lib/getawayBot.mjs");
+        const runs = [];
+        for (const seed of [1, 2, 3, 4, 5, 1337]) runs.push(await runGetaway(seed));
+        const done = runs.filter((run) => run.result === "done");
+        console.log(`getaway bot: ${done.length}/${runs.length} ${JSON.stringify(runs)}`);
+        assert.ok(done.length >= 2, `${done.length} of ${runs.length} getaways completed`);
+        for (const run of done) assert.ok(run.lostAt !== null && run.heat >= 2, `seed ${run.seed}: cops shaken off at heat 2 or more`);
+    });
+});
+
 // Re-recorded with Phase 6b (run loop, then exploits, witnesses and balancing; first: b42a4fb, before the 6a
-// split). A refactoring must reproduce them; only a phase that changes the game on purpose may record new ones.
+// split). Re-recorded with Phase 6c (jobs replace the old missions, convoys need three hits;
+// then races on E with an entry fee, job pay, start district and prices; then the style system and the removal of
+// scanner zones, last chance and the in-run garage key; upgrade prices back to the pre-6c values). A refactoring must
+// reproduce them; only a phase that changes the game on purpose may record new ones.
 const GOLDEN_HASHES = {
-    1337: { final: "3f319995", checkpoints: "dc18d05b a5e0d724 ddc0265a e528d44d 726dc00b ac8bb78d 5a92f3bb e4b2e4cf 60f87d3e 3d02235b 819d0617 7a272805 8ef734bb 3fcce2ab f61c12c3 3d81bc71 6d128ac2 fa5fcc78 4a34169b 19ec3746" },
-    42: { final: "8ecea2c5", checkpoints: "a9723052 6e884732 b446c6c7 8bad540f e3903f39 590eba6f a69d5ebf 1ac16add 3a9fcac9 be9886ca 5374e869 4dae3587 2b1bc700 71eae444 426425be ca3f247a 86252cad 5cc8a48a 2c077043" },
-    7: { final: "c70695a2", checkpoints: "0f05a7a0 ccdfde1e 9cf79a60 ce259fd3 1cced6cf 3f474b5b a4a85ac2 b79f17ea 1362d7f2 ddb49407 83d7be36 a7a6f67f eda7e74f 5ff7e373 3c5c8e5e 2bd0f389 44a4d01e b5e520c8 bbbc1b95 947ed580" },
+    1337: { final: "550c6ba6", checkpoints: "232178bb ef70732d c335cbdf ab4c9256 759f8fe7 558eca3f 524fdbdc f6d5e97e 43f7550b 32d7cc61 01e3ffca f7bf9fc9 da25974f ab73685e 7ac9268c e21765d2 fac63427 b825f328 3cff2f33 9535e5dc 4e3f6b3d 91796b4c 8a322483 11170ed0 43b97555 eb34dbcf b7e0b848 6c8ac547 b9e1499c" },
+    42: { final: "4bbfc25c", checkpoints: "38bfe22f d083ac84 90886b3a e3ac65d1 d663caa5 3ee09ac5 012a1efe 40f068bc 095892df e50ea2d0 39160785 d82156b4 03eb5d2c 6b32481c d5d75b9c c4cd7d3d 6d5c1c8c 9d7b0848 0e3974f3 625bc9d2 eb89fcc7 5855a3eb 00d7cc6c b011945f d33409e8 596957db 6230e9d7 dcf6273f 920a433e 014e223b 72481def fdeab14b 0d5e837d" },
+    7: { final: "53b532e2", checkpoints: "67e3233e 2ff620c2 0880b236 a1dbd24d 685d0c5f a1b941b7 a518b4de 6d9c766e abeaa3d9 613acfc9 cdaf4656 ef0af1e8 589608c2 cf8afdc3 4d35e675 4f74374c 40874ff9 9fecc55a 68ee1293 24d629ad 132e3ea5 e6ed52ef c8393aa2 48043188 686a5f9f 62d99784 c02349e6 6a0e2d40 aa739c68" },
 };
-const GOLDEN_PATHS = ["pickup", "tag", "garageOpen", "repair", "turnIn", "fail", "retry", "roadblock", "spike", "helicopter", "emp", "safehouse", "scanner",
-    "destroy:crate", "destroy:lamp", "hazard", "closure", "race", "pause", "gameOver", "restart", "bank", "bust"];
+const GOLDEN_PATHS = ["pickup", "tag", "garageOpen", "repair", "turnIn", "fail", "retry", "roadblock", "spike", "helicopter", "emp", "safehouse", "slipstream", "driftNitro",
+    "destroy:crate", "destroy:lamp", "hazard", "closure", "raceStart", "race", "pause", "gameOver", "restart", "bank", "bust"];
 
 describe("golden run (Phase 6a: the split changes no behaviour)", () => {
     const script = fileURLToPath(new URL("./lib/goldenRun.mjs", import.meta.url));
@@ -7624,7 +8032,7 @@ describe("golden run (Phase 6a: the split changes no behaviour)", () => {
 
 describe("screens (Phase 6a: FLOW-P, BUG-R4, BUG-UI1)", () => {
     const fresh = (screen = "playing") => {
-        const state = { screen, running: true, atGarage: false };
+        const state = { screen, running: true };
         const bus = createEventBus();
         const changes = [];
         bus.on("screen", ({ from, to }) => changes.push(`${from}>${to}`));
@@ -7660,11 +8068,9 @@ describe("screens (Phase 6a: FLOW-P, BUG-R4, BUG-UI1)", () => {
         }
     });
 
-    it("garage keys: menu and garage always, a run only in the garage ring, results never", () => {
-        const allowed = (screen, atGarage) => garageKeysAllowed({ screen, atGarage });
-        assert.deepEqual([allowed("menu", false), allowed("garage", false)], [true, true]);
-        assert.deepEqual([allowed("playing", false), allowed("playing", true), allowed("paused", true)], [false, true, true]);
-        assert.equal(allowed("results", true), false);
+    it("garage keys: menu and garage only, never in a run or on the results", () => {
+        const allowed = (screen) => garageKeysAllowed({ screen });
+        assert.deepEqual(SCREENS.filter(allowed), ["menu", "garage"]);
     });
 
     it("each screen shows its own overlay and makes the others inert", () => {
@@ -7694,7 +8100,7 @@ describe("screens (Phase 6a: FLOW-P, BUG-R4, BUG-UI1)", () => {
                 const garage = poi("garage");
                 runtime.placePlayer(garage.x, garage.z, 0);
                 game.step(1, idle());
-                game.step(1, idle().press("g"));
+                game.step(1, idle().press("e"));
                 assert.deepEqual([state.screen, ui.garagePanel.inert], ["garage", false]);
                 document.activeElement = button;
                 game.step(1, idle().press("g"));
@@ -7844,7 +8250,7 @@ describe("architecture (Phase 6a: HEALTH-1)", () => {
         const { resetRunState } = await import("../src/game/runReset.js");
         const spawn = { x: 0, z: 0, rotation: 0 };
         const used = createInitialState();
-        Object.assign(used.player, { speed: 30, vx: 5, health: 1, lastChanceUsed: true });
+        Object.assign(used.player, { speed: 30, vx: 5, health: 1 });
         used.wanted.level = 4;
         used.combo.chain = 7;
         used.stats.pickups = 9;
@@ -7892,4 +8298,149 @@ describe("architecture (Phase 6a: HEALTH-1)", () => {
             }
         }
     });
+});
+
+describe("style system (Phase 6c: nitro from drift, passes, slipstream and chains)", () => {
+    const empty = (game) => {
+        game.runtime.entities.police.length = 0;
+        game.runtime.entities.traffic.length = 0;
+        game.runtime.entities.pickups.length = 0;
+        game.state.spawnsFrozen = true;
+        game.state.player.nitro = 0;
+    };
+
+    /** Metres paid for driving `laps` circles of `radius` m (0: straight ahead for `laps` * 100 m). */
+    function paidMetres(radius, laps) {
+        const trail = createStyleState().trail;
+        const body = { x: 0, z: 0, speedMag: 20 };
+        const length = radius ? laps * 2 * Math.PI * radius : laps * 100;
+        let paid = 0;
+        for (let driven = 0; driven < length; driven += 20 / 60) {
+            body.x = radius ? radius * Math.cos(driven / radius) : 0;
+            body.z = radius ? radius * Math.sin(driven / radius) : driven;
+            paid += stepDriftTrail(trail, body, 1 / 60);
+        }
+        return paid;
+    }
+
+    it("drift pays by the metre over new ground: a straight slide pays, circling stops paying", () => {
+        assert.ok(paidMetres(0, 3) > 270, `straight: ${paidMetres(0, 3)}`);
+        for (const radius of [3, 6, 9, 12]) {
+            const paid = paidMetres(radius, 20);
+            assert.ok(paid <= 2 * Math.PI * radius + 2 * DRIFT_SEGMENT, `radius ${radius}: ${paid.toFixed(0)} m paid in 20 laps`);
+        }
+    });
+
+    it("the wake of a car pays only close behind it, same way, at speed, and not from a slower one", () => {
+        const player = { x: 0, z: 0, vx: 0, vz: 12 };
+        const body = (x, z, rotation = 0, speed = 12) => ({ x, z, rotation, speed });
+        assert.equal(inWake(player, body(0, 6)), true);
+        assert.equal(inWake(player, body(0, 6, 0, 20)), true, "a faster car");
+        assert.equal(inWake(player, body(0, -6)), false, "behind the player");
+        assert.equal(inWake(player, body(4, 6)), false, "beside");
+        assert.equal(inWake(player, body(0, 20)), false, "too far");
+        assert.equal(inWake(player, body(0, 6, Math.PI)), false, "oncoming");
+        assert.equal(inWake(player, body(0, 6, 0, 5)), false, "slower");
+        assert.equal(inWake({ ...player, vz: 4 }, body(0, 6, 0, 8)), false, "too slow to count");
+    });
+
+    it("linked moves add a chain bonus that lapses", () => {
+        const style = createStyleState();
+        assert.deepEqual([linkStyle(style), linkStyle(style), linkStyle(style)], [0, STYLE.chainStep, 2 * STYLE.chainStep]);
+        for (let i = 0; i < 9; i += 1) linkStyle(style);
+        assert.equal(linkStyle(style), STYLE.chainMaxLinks * STYLE.chainStep, "capped");
+        style.chainTimer = 0;
+        assert.equal(linkStyle(style), 0, "a new chain");
+    });
+
+    it("no nitro regenerates by itself; the fuel station and a clean pass fill an empty tank", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            empty(game);
+            game.step(10 * 60, createFakeInput({ throttle: true }));
+            assert.equal(state.player.nitro, 0, "10 s of plain driving");
+            const fuel = poi("fuel");
+            runtime.placePlayer(fuel.x, fuel.z, 0);
+            game.step(60, idle());
+            assert.ok(state.player.nitro > 10, `fuel station: ${state.player.nitro}`);
+        }));
+
+    it("a long handbrake donut hardly fills the tank", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            empty(game);
+            runtime.placePlayer(0, 0, 0);
+            Object.assign(state.player, { vx: 0, vz: 16, speed: 16, speedMag: 16 });
+            const input = createFakeInput({ throttle: true, steer: 1 });
+            input.keys[" "] = true;
+            let drifting = 0;
+            for (let i = 0; i < 30 * 60; i += 1) {
+                state.player.health = 100;
+                game.step(1, input);
+                if (state.player.drift > 0.1) drifting += 1;
+            }
+            assert.ok(drifting > 10 * 60, `the car did slide (${drifting} steps)`);
+            assert.ok(state.player.nitro < 40, `${state.player.nitro.toFixed(1)} nitro from 30 s of donuts`);
+        }));
+
+    it("a near miss and riding a wake fill the tank; the wake shows one popup and keeps the previous one", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            state.spawnsFrozen = true;
+            runtime.entities.police.length = 0;
+            const car = runtime.entities.traffic[0];
+            runtime.entities.traffic.length = 1;
+            state.popups[0] = { text: "VORHER", timer: 1.6, type: "normal" };
+            state.player.nitro = 0;
+            for (let i = 0; i < 60; i += 1) {
+                car.speed = 12;
+                runtime.placePlayer(car.x - Math.sin(car.rotation) * 6, car.z - Math.cos(car.rotation) * 6, car.rotation);
+                Object.assign(state.player, { vx: Math.sin(car.rotation) * 11, vz: Math.cos(car.rotation) * 11, speed: 11, speedMag: 11 });
+                game.step(1, idle());
+            }
+            assert.equal(state.style.slipstream, true);
+            assert.ok(state.player.nitro > 3, `${state.player.nitro} nitro from the wake`);
+            assert.equal(state.popups.length, 2);
+            assert.deepEqual(state.popups.map((popup) => popup.text), ["WINDSCHATTEN", "VORHER"]);
+        }));
+
+    it("a finished race rival leaves no wake, although it keeps its cruise speed", () =>
+        withGame((game) => {
+            const { state, runtime } = game;
+            const style = createStyle({
+                state,
+                systems: { economy: { getNitroMax: () => 100 }, feedback: { spawnPopup: () => {} } },
+                entities: { traffic: [], police: [] },
+            });
+            const racer = { x: 0, z: 6, rotation: 0, speed: 12, finished: false };
+            state.race = { active: true, racers: [racer] };
+            const follow = () => {
+                Object.assign(state.style, { wake: 0, slipstream: false });
+                Object.assign(state.player, { x: 0, z: 0, rotation: 0, vx: 0, vz: 11, speed: 11, speedMag: 11 });
+                for (let i = 0; i < 90; i += 1) style.step(1 / 60);
+                return state.style.slipstream;
+            };
+            assert.equal(follow(), true);
+            racer.finished = true;
+            assert.equal(follow(), false);
+            state.race = null;
+        }));
+});
+
+describe("removed with Phase 6c", () => {
+    it("no last chance: the hit that empties the car ends the run", () =>
+        withGame((game) => {
+            game.runtime.damagePlayer(1000, "crash");
+            assert.deepEqual([game.state.screen, game.state.run.result, game.state.player.health], ["results", "wrecked", 0]);
+        }));
+
+    it("no scanner zones and no second popup slot field; a stored profile with removed fields still loads", () =>
+        withGame((game) => {
+            assert.equal(game.world.scannerZones, undefined);
+            assert.equal("popup" in game.state, false);
+            assert.equal("lastChanceUsed" in game.state.player, false);
+            const profile = save.sanitizeProfile({ version: 5, cash: 120, lastChanceUsed: true, scannerCharge: 0.5, popup: {} }, CAR_MODELS, UPGRADES);
+            assert.equal(profile.cash, 120);
+            assert.equal("scannerCharge" in profile, false);
+        }));
 });

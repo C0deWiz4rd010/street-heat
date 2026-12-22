@@ -1,3 +1,4 @@
+import { CASH_REWARDS } from "../config.js";
 import { savePose } from "../core/loop.js";
 import { profiler } from "../core/profiler.js";
 
@@ -29,11 +30,11 @@ export function createSimStep(ctx) {
         profiler.begin("physics");
         systems.player.update(dt, input);
         systems.player.passiveRegen(dt);
+        systems.style.step(dt);
         // The witnesses judge how the player just drove.
         systems.wanted.step(dt);
         systems.missions.update(dt);
         systems.environment.updateDistrict();
-        systems.scanner.updateScannerZones(dt);
         systems.environment.updateTimeOfDay(dt);
         systems.environment.updateWeather(dt);
         systems.events.updateWorldEvents(dt);
@@ -45,6 +46,8 @@ export function createSimStep(ctx) {
         systems.helicopter.updateHelicopter(dt);
         systems.missions.interact(input);
         systems.pois.updatePoiEffects(dt, input);
+        // After the job and the POIs: a race only gets E (and the prompt) when neither wants it.
+        systems.events.offerRace(input);
         // Last: the arrest and the dawn see the step's final positions.
         systems.run.step(dt);
         profiler.end("physics");
@@ -52,7 +55,10 @@ export function createSimStep(ctx) {
 
     function tickTimers(dt) {
         systems.economy.updateCombo(dt);
-        if (state.popup?.timer > 0) state.popup.timer = Math.max(0, state.popup.timer - dt);
+        for (let i = 0; i < state.popups.length; i += 1) {
+            const popup = state.popups[i];
+            if (popup.timer > 0) popup.timer = Math.max(0, popup.timer - dt);
+        }
         if (state.nearMiss?.streakTimer > 0) {
             state.nearMiss.streakTimer -= dt;
             if (state.nearMiss.streakTimer <= 0) state.nearMiss.streak = 0;
@@ -78,7 +84,7 @@ export function createSimStep(ctx) {
         }
         if (state.wanted.level === 0) {
             if (escape.active) {
-                const cash = systems.economy.addCash(500);
+                const cash = systems.economy.addCash(CASH_REWARDS.cleanEscape);
                 systems.economy.addScore(700, true, "escape");
                 systems.feedback.spawnPopup(`CLEAN ESCAPE +$${cash}`, "bounty");
                 notify(`Saubere Flucht: Heat 4 -> 0 ohne Crash. +$${cash}.`, { duration: 2.6, key: "escape" });

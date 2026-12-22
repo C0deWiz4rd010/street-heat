@@ -6,6 +6,8 @@ import { NIGHT_SECONDS, nightLabel } from "./systems/night.js";
 import { normalizeLook, resolveLook } from "./data/looks.js";
 import { random } from "./core/rng.js";
 import { newRun } from "./game/run.js";
+import { newPopups } from "./game/feedback.js";
+import { createStyleState } from "./scoring.js";
 
 /** Id of the car the player drives (falls back to the first car for an out-of-range index). */
 export function selectedCarId(state) {
@@ -116,6 +118,8 @@ export function createInitialState() {
         // Bench/tests: freezes police, pickup, roadblock and event spawns (steady-state allocation scenario).
         spawnsFrozen: false,
         race: null,
+        // District the player wants new runs to start in; null = lowest reputation (jobs: startDistrictFor).
+        startDistrict: null,
         player: {
             x: 0,
             z: 0,
@@ -139,7 +143,6 @@ export function createInitialState() {
             // Walls and props crash at most once per 0.35 s (DRIVE-4).
             wallHitCooldown: 0,
             inShortcut: false,
-            lastChanceUsed: false,
             regenCooldown: 0,
         },
         // The player's drawn pose between the last two physics steps (game/presentation.js syncVisuals):
@@ -170,34 +173,43 @@ export function createInitialState() {
             failTimer: 0,
             failCost: 0,
             stage: 1,
-            type: "pickup",
-            target: 4,
+            // Set up by systems/missions.js set() (jobs: src/data/jobs.js).
+            jobId: "courier",
+            type: "courier",
+            phase: "pickup",
+            target: 1,
             progress: 0,
-            timer: 68,
-            startTimer: 68,
+            timer: 60,
+            startTimer: 60,
             from: null,
             to: null,
             cargo: false,
-            route: [],
-            routeIndex: 0,
+            // Phase progress in seconds (cracking, hacking, surviving) and the getaway's unseen time.
+            elapsed: 0,
+            unseen: 0,
+            spotted: false,
             districtId: DISTRICTS[0].id,
             districtName: DISTRICTS[0].name,
-            chainName: "Downtown Warm-up",
+            chainName: "Kurier",
             chainStep: 1,
             chainLength: 3,
-            description: "Sammle Beute und bleib in Bewegung.",
+            description: "Hol das Paket und liefere es ab.",
             collisionCount: 0,
             repairCount: 0,
-            shortcutEntries: 0,
             turnInReady: false,
             cashoutMultiplier: 1,
             riskLevel: 0,
             maxRiskLevel: 2,
             isBoss: false,
-            bossType: null,
-            // Schedule: regular missions and bosses already left this run (see missionSlot in systems/missions.js).
+            // Schedule: regular jobs and bosses already left this run (jobSlot in data/jobs.js).
             chainIndex: 0,
             bossCounter: 0,
+            slotBoss: false,
+            // District this run's schedule starts in.
+            startDistrict: DISTRICTS[0].id,
+            // A failed job forfeits the chain bonus; the first retry of a stage is free.
+            chainFailed: false,
+            retryUsed: false,
             bonus: {
                 id: "quickFinish",
                 label: "Tempo-Bonus",
@@ -234,6 +246,7 @@ export function createInitialState() {
             events: 0,
             driftScore: 0,
             tagsRun: 0,
+            tagsByDistrict: {},
             cashEarned: 0,
             newRecord: false,
             unlocked: [],
@@ -287,7 +300,9 @@ export function createInitialState() {
         // Radial closing speed of the nearest cop (m/s, + = closer) and its id, both from the fixed step (AUD-3).
         nearestPoliceClosing: 0,
         nearestPoliceId: null,
-        popup: { text: "", timer: 0, type: "normal" },
+        popups: newPopups(),
+        // Nitro style system (scoring.js): drift trail, move chain and slipstream.
+        style: createStyleState(),
         // Phase 6.1: Provoke mechanic
         provoke: {
             cooldown: 0,

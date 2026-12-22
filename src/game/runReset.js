@@ -7,6 +7,8 @@ import { currentLook } from "../state.js";
 import { replaceCarModel } from "../vehicles.js";
 import { getDistrictAt } from "./queries.js";
 import { newRun } from "./run.js";
+import { newPopups } from "./feedback.js";
+import { createStyleState } from "../scoring.js";
 import { RIDE_HEIGHT } from "./presentation.js";
 
 /**
@@ -36,13 +38,13 @@ export function resetRunState(state, spawn) {
     state.player.wallHitCooldown = 0;
     state.player.analogSteer = 0;
     state.player.inShortcut = false;
-    state.player.lastChanceUsed = false;
     state.player.regenCooldown = 0;
     state.player.damageTimer = 0;
     state.player.skidX = Infinity;
     state.player.skidZ = Infinity;
     state.lastTurnInput = 0;
-    state.popup = { text: "", timer: 0, type: "normal" };
+    state.popups = newPopups();
+    state.style = createStyleState();
     state.nearMiss = { count: 0, timer: 0, streak: 0, streakTimer: 0 };
     state.nearestPoliceDistance = Infinity;
     state.nearestPoliceClosing = 0;
@@ -88,9 +90,9 @@ export function resetRunState(state, spawn) {
     state.stats.unlocked = [];
     state.stats.breakdown = { drift: 0, nearMiss: 0, pickups: 0, props: 0, missions: 0, events: 0, escape: 0, other: 0 };
     state.stats.tagsRun = 0;
+    state.stats.tagsByDistrict = {};
     state.garageCooldown = 0;
     state.safehouseBribeCooldown = 0;
-    state.atGarage = false;
     state.roadblockCooldown = 0;
     state.actionPrompt = "";
     state.cameraShake = 0;
@@ -122,14 +124,14 @@ export function createRunReset(ctx) {
         state.bestScore = Math.max(state.bestScore, Math.round(state.score));
         resetRunState(state, spawn);
         screens.set(options.showMenu ? "menu" : "playing");
-        systems.economy.rollContract();
+        const expired = systems.economy.rollContract();
         modes.stop();
         systems.helicopter.reset();
         currentLook(state);
-        systems.scanner.reset();
         // Toasts of the last run are gone; the greeting is the first one.
         notifier.clear();
         notify(options.showMenu ? "Wähle einen Run oder prüfe die Garage." : "Direkt im Spiel. Fahre los.", { duration: 2.8, key: "run" });
+        if (expired) notify(`Contract verfallen: ${expired}. Dafür sind nicht mehr genug Tags übrig.`, { priority: "critical", duration: 3, key: "contract" });
         if (forfeited > 0) notify(`Neustart: $${forfeited} Beute verfallen.`, { priority: "critical", duration: 3, key: "forfeit" });
         systems.missions.clearBoss();
 

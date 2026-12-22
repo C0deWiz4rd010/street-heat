@@ -9,6 +9,7 @@ import { profiler } from "./core/profiler.js";
 import { setAttr, setClass, setClassName, setHTML, setHidden, setNumber, setOpacity, setScaleX, setText } from "./ui/dom.js";
 import { inRun, syncScreenDom } from "./core/screens.js";
 import { RUN_RULES } from "./game/run.js";
+import { GETAWAY_LOSE_SECONDS } from "./data/jobs.js";
 
 // Colours come from the CSS tokens (:root) so the HUD canvas and the stylesheet stay in sync.
 const palette = {};
@@ -116,6 +117,7 @@ export function mountHud(root) {
         <button id="muteBtn" class="mute-btn" aria-label="Ton an/aus" title="Ton an/aus">&#128266;</button>
 
         <div id="popup" role="status" aria-live="polite"></div>
+        <div id="popupPrev" aria-hidden="true"></div>
         <div id="actionPrompt"></div>
         <div id="restartHint" role="status"></div>
         <div id="status" role="status" aria-live="polite">Direkt im Spiel. Fahre los.</div>
@@ -131,6 +133,7 @@ export function mountHud(root) {
                 <button data-key=" " aria-label="Drift">DR</button>
                 <button data-key="q" aria-label="Provoke">PRO</button>
                 <button data-key="e" aria-label="Interagieren">E</button>
+                <button data-key="f" aria-label="Weiterziehen" class="touch-push" hidden>x+</button>
             </div>
         </div>
 
@@ -253,13 +256,14 @@ export function mountHud(root) {
                     <dt>Leertaste</dt><dd>Handbremse und Drift</dd>
                     <dt>Shift</dt><dd>Nitro</dd>
                     <dt>Q</dt><dd>Provoke (Heat +1, mehr Punkte und Cash)</dd>
-                    <dt>E</dt><dd>Interagieren (Garage, Abgabe)</dd>
-                    <dt>G</dt><dd>Garage</dd>
+                    <dt>E</dt><dd>Interagieren (Garage, Abgabe, neuer Versuch)</dd>
+                    <dt>F</dt><dd>Hot Drop: mit der Fracht weiterziehen</dd>
+                    <dt>G</dt><dd>Garage (nur im Menü)</dd>
                     <dt>C</dt><dd>Kamera wechseln</dd>
                     <dt>P / Esc</dt><dd>Pause</dd>
                     <dt>R (halten)</dt><dd>Run neu starten, ungesicherte Beute verfällt</dd>
                     <dt>F3 / F4</dt><dd>Debug / Grafikstufe</dd>
-                    <dt>Controller</dt><dd>RT Gas, LT Bremse, Stick lenken, A Nitro, B Handbremse, X Interagieren, Y Provoke, Back Kamera, L3 Garage, Start Pause. D-Pad bedient die Menüs, A bestätigt, B geht zurück.</dd>
+                    <dt>Controller</dt><dd>RT Gas, LT Bremse, Stick lenken, A Nitro, B Handbremse, X Interagieren, Y Provoke, Back Kamera, L3 Garage, R3 Weiterziehen, Start Pause. D-Pad bedient die Menüs, A bestätigt, B geht zurück.</dd>
                 </dl>
                 <div class="modal-actions"><button id="controlsCloseBtn">Schließen</button></div>
             </div>
@@ -291,6 +295,7 @@ export function mountHud(root) {
         missionTarget: document.getElementById("missionTarget"),
         missionBonus: document.getElementById("missionBonus"),
         missionFill: document.getElementById("missionFill"),
+        touchPush: document.querySelector(".touch-push"),
         tacho,
         tachoCtx: tacho.getContext("2d"),
         stars: document.getElementById("stars"),
@@ -320,6 +325,7 @@ export function mountHud(root) {
         minimap,
         mapContext: minimap.getContext("2d"),
         popup: document.getElementById("popup"),
+        popupPrev: document.getElementById("popupPrev"),
         muteBtn: document.getElementById("muteBtn"),
         actionPrompt: document.getElementById("actionPrompt"),
         status: document.getElementById("status"),
@@ -510,7 +516,8 @@ export function renderHud(ui, state, view, dt) {
             profiler.begin("hud");
         }
     }
-    renderPopup(ui, state);
+    renderPopup(ui.popup, state.popups[0]);
+    renderPopup(ui.popupPrev, state.popups[1]);
     renderRestartHint(ui, state);
     renderDebug(ui, state);
     setClass(ui.tip, "show", Boolean(state.tip) && state.screen === "playing");
@@ -613,15 +620,14 @@ function renderHeatStars(ui, level, hud) {
 }
 
 /** Popup flash (near-miss, drift, ...): opacity fades at frame rate, class and text only change with the popup. */
-function renderPopup(ui, state) {
-    const popup = state.popup;
-    if (popup && popup.timer > 0) {
-        setText(ui.popup, popup.text);
-        setClassName(ui.popup, POPUP_CLASSES[popup.type] ?? (POPUP_CLASSES[popup.type] = `popup-show popup-${popup.type}`));
-        setOpacity(ui.popup, Math.min(1, popup.timer * 2));
+function renderPopup(element, popup) {
+    if (popup.timer > 0) {
+        setText(element, popup.text);
+        setClassName(element, POPUP_CLASSES[popup.type] ?? (POPUP_CLASSES[popup.type] = `popup-show popup-${popup.type}`));
+        setOpacity(element, Math.min(1, popup.timer * 2));
     } else {
-        setClassName(ui.popup, "");
-        setText(ui.popup, "");
+        setClassName(element, "");
+        setText(element, "");
     }
 }
 
@@ -782,55 +788,28 @@ function renderTacho(ui, state, carModel, hud) {
 }
 
 function missionFillRatio(mission) {
-    switch (mission.type) {
-        case "pickup":
-        case "checkpoint":
-        case "pursuit":
-            return mission.progress / mission.target;
-        case "delivery":
-            return mission.cargo ? 0.55 : 0.2;
-        case "heist":
-            return mission.cargo ? 0.62 : 0.22;
-        case "bossArmored":
-        case "bossHeli":
-        case "bossBlockade":
-            return mission.progress / Math.max(1, mission.target);
-        default:
-            return 1 - mission.timer / (34 + mission.stage * 4);
-    }
+    if (mission.phase === "lose") return mission.unseen / GETAWAY_LOSE_SECONDS;
+    if (mission.phase === "pickup") return 0.22;
+    if (mission.phase === "deliver") return 0.62;
+    return mission.progress / Math.max(1, mission.target);
 }
 
 function missionTitleText(mission) {
-    if (mission.type === "bossArmored" || mission.type === "bossHeli" || mission.type === "bossBlockade") return mission.chainName;
+    if (mission.isBoss) return mission.chainName;
     return `${mission.chainName} ${mission.chainStep}/${mission.chainLength}`;
 }
 
 function missionBodyText(mission, timer) {
-    switch (mission.type) {
-        case "pickup":
-            return `${mission.description} Fortschritt ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        case "delivery":
-            return mission.cargo
-                ? `${mission.description} Ziel ${mission.to.name}. Zeit ${timer}s.`
-                : `${mission.description} Treffpunkt ${mission.from.name}. Zeit ${timer}s.`;
-        case "checkpoint":
-        case "pursuit":
-            return `${mission.description} ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        case "heist":
-            return mission.cargo
-                ? `${mission.description} Ziel ${mission.to.name}. Zeit ${timer}s.`
-                : `${mission.description} Einstieg ${mission.from.name}. Zeit ${timer}s.`;
-        case "bossArmored":
-            return mission.cargo
-                ? `${mission.description} Drop ${mission.to.name}. Zeit ${timer}s.`
-                : `${mission.description} Hackfortschritt ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        case "bossHeli":
-            return `${mission.description} Fortschritt ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        case "bossBlockade":
-            return `${mission.description} Durchbrüche ${mission.progress}/${mission.target}. Zeit ${timer}s.`;
-        default:
-            return `${mission.description} Ziel ${mission.to.name}. Zeit ${timer}s.`;
-    }
+    if (mission.failed) return mission.description;
+    const count = `${mission.progress}/${mission.target}`;
+    let detail = "";
+    if (mission.phase === "pickup") detail = ` Treffpunkt ${mission.from.name}.`;
+    else if (mission.phase === "deliver") detail = ` Ziel ${mission.to.name}.`;
+    else if (mission.phase === "crack") detail = ` Tresor ${mission.progress} %.`;
+    else if (mission.phase === "hack") detail = ` Aufbruch ${mission.progress} %.`;
+    else if (mission.phase === "hit") detail = ` Treffer ${count}.`;
+    else if (mission.phase === "breach") detail = ` Durchbrüche ${count}.`;
+    return `${mission.description}${detail} Zeit ${timer}s.`;
 }
 
 /** Mission panel: every text is rebuilt only when one of the values it shows changed. */
@@ -849,10 +828,12 @@ function renderMissionHud(ui, state, keys) {
     if (keyChanged(keys.title, mission.type, mission.chainName, mission.chainStep, mission.chainLength)) {
         setText(ui.missionTitle, missionTitleText(mission));
     }
-    const place = mission.cargo ? mission.to : mission.from;
-    if (keyChanged(keys.text, mission.type, mission.description, mission.progress, mission.target, timer * 2 + (mission.cargo ? 1 : 0), place)) {
+    const place = mission.from ?? mission.to;
+    if (keyChanged(keys.text, mission.phase, mission.description, mission.progress, mission.target, timer * 2 + (mission.failed ? 1 : 0), place)) {
         setText(ui.missionText, missionBodyText(mission, timer));
     }
+    // Touch has no F key: the push button shows only while a hot drop is on offer.
+    setHidden(ui.touchPush, !(mission.turnInReady && !mission.failed && mission.riskLevel < mission.maxRiskLevel));
     setScaleX(ui.missionFill, missionFillRatio(mission));
 }
 
@@ -1172,8 +1153,6 @@ function renderMinimap(ui, state, view) {
     // The city (district tints, water, parks, roads, buildings) from the cached base layer: one drawImage.
     drawMinimapBase(ctx, world, width, height);
 
-    const zones = world.scannerZones ?? [];
-    for (let i = 0; i < zones.length; i += 1) drawMapScannerZone(ctx, zones[i]);
     const pois = world.pointsOfInterest;
     for (let i = 0; i < pois.length; i += 1) fillDot(ctx, pois[i].x, pois[i].z, pois[i].color, 4.5);
     fillDots(ctx, traffic, tok("traffic", "#e8e2ce"), 2);
@@ -1327,19 +1306,6 @@ function drawMapRing(ctx, x, z, color) {
     ctx.stroke();
 }
 
-function drawMapScannerZone(ctx, zone) {
-    projectMapPoint(zone.x, zone.z);
-    const radius = zone.radius * mapFrame.scale;
-    if (!onMap(radius)) return;
-    ctx.strokeStyle = zone.color ?? tok("blue", "#63c8ff");
-    ctx.globalAlpha = 0.24;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(mapPoint.x, mapPoint.y, Math.max(4, radius), 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-}
-
 function formatMissionBonus(mission) {
     const bonus = mission.bonus;
     if (!bonus) return "Bonusziel: offline";
@@ -1349,14 +1315,7 @@ function formatMissionBonus(mission) {
 }
 
 function currentMissionTarget(state) {
-    const mission = state.mission;
-    if (mission.type === "pickup") return mission.to;
-    if (mission.type === "bossArmored") return mission.cargo ? mission.to : mission.from;
-    if (mission.type === "bossHeli" || mission.type === "bossBlockade") return mission.to;
-    if (mission.type === "delivery" || mission.type === "heist") return mission.cargo ? mission.to : mission.from;
-    if (mission.type === "escape") return mission.to;
-    if (mission.type === "checkpoint") return mission.route[mission.routeIndex] ?? null;
-    return null;
+    return state.mission.from ?? state.mission.to ?? null;
 }
 
 function distanceTo(player, target) {

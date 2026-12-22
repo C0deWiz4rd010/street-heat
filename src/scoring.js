@@ -105,3 +105,98 @@ export function stepZoneVisit(visit, zone, player, dx, dz, vx, vz, touched) {
 export function zoneCloseness(closest, contact, enter) {
     return clamp(1 - (closest - contact) / Math.max(0.1, enter - contact), 0, 1);
 }
+
+/**
+ * Style system (Phase 6c): the only ways driving fills the nitro tank; there is no passive regeneration. Drifting,
+ * clean passes, riding in a wake and chaining these moves pay. Nitro units (the tank holds 100 and up).
+ */
+export const STYLE = Object.freeze({
+    driftPerMetre: 0.7,
+    passBase: 6,
+    passClose: 8,
+    slipstreamPerSecond: 9,
+    // Seconds in a wake before it pays.
+    slipstreamDelay: 0.35,
+    // Every style move within this window of the last one adds a chain bonus of `chainStep` per link.
+    chainSeconds: 5,
+    chainStep: 2,
+    chainMaxLinks: 4,
+    // Share added per nitro upgrade level.
+    upgradeGain: 0.1,
+});
+
+// Drift pays per segment of this length (m), and only when it ends on new ground: farther than DRIFT_FRESH_RADIUS
+// from the ends of the last DRIFT_TRAIL_LENGTH segments, the DRIFT_TRAIL_SKIP newest aside (those are just behind
+// on a straight slide too). A donut stays within reach of its own older segments and stops paying.
+export const DRIFT_SEGMENT = 10;
+const DRIFT_FRESH_RADIUS = 20;
+const DRIFT_TRAIL_LENGTH = 12;
+const DRIFT_TRAIL_SKIP = 2;
+
+/** Wake of a vehicle: distances along and across its heading (m), minimum speed (m/s) and speed tolerance. */
+export const SLIPSTREAM = Object.freeze({ near: 2.5, far: 13, halfWidth: 2.2, minSpeed: 7, tolerance: 2, align: 0.92 });
+
+export function createStyleState() {
+    return {
+        trail: { travel: 0, count: 0, next: 0, x: new Array(DRIFT_TRAIL_LENGTH).fill(0.5), z: new Array(DRIFT_TRAIL_LENGTH).fill(0.5) },
+        chain: 0,
+        chainTimer: 0,
+        // The running drift session has been counted as a chain link.
+        driftLinked: false,
+        // Seconds spent in a wake (drains twice as fast outside one) and whether it pays already.
+        wake: 0,
+        slipstream: false,
+    };
+}
+
+/**
+ * One step of drifting by `body` ({x, z, speedMag}). Returns the metres that pay: a whole segment when it ends on
+ * new ground, else 0.
+ */
+export function stepDriftTrail(trail, body, dt) {
+    trail.travel += body.speedMag * dt;
+    if (trail.travel < DRIFT_SEGMENT) return 0;
+    const travel = trail.travel;
+    trail.travel = 0;
+    let fresh = true;
+    for (let back = DRIFT_TRAIL_SKIP + 1; back <= trail.count; back += 1) {
+        const i = (trail.next - back + DRIFT_TRAIL_LENGTH) % DRIFT_TRAIL_LENGTH;
+        const dx = body.x - trail.x[i];
+        const dz = body.z - trail.z[i];
+        if (dx * dx + dz * dz < DRIFT_FRESH_RADIUS * DRIFT_FRESH_RADIUS) {
+            fresh = false;
+            break;
+        }
+    }
+    trail.x[trail.next] = body.x;
+    trail.z[trail.next] = body.z;
+    trail.next = (trail.next + 1) % DRIFT_TRAIL_LENGTH;
+    trail.count = Math.min(DRIFT_TRAIL_LENGTH, trail.count + 1);
+    return fresh ? travel : 0;
+}
+
+/** Links one style move to the chain and returns the chain bonus (nitro); the first move of a chain has none. */
+export function linkStyle(style) {
+    style.chain = style.chainTimer > 0 ? style.chain + 1 : 1;
+    style.chainTimer = STYLE.chainSeconds;
+    return Math.min(style.chain - 1, STYLE.chainMaxLinks) * STYLE.chainStep;
+}
+
+/**
+ * Whether `player` rides in the wake of `body` ({x, z, rotation, speed}): close behind it, both heading the same
+ * way at speed, the body no slower than the player (within the tolerance).
+ */
+export function inWake(player, body) {
+    const vx = player.vx;
+    const vz = player.vz;
+    const own = Math.sqrt(vx * vx + vz * vz);
+    const speed = body.speed;
+    if (own < SLIPSTREAM.minSpeed || speed < SLIPSTREAM.minSpeed || speed < own - SLIPSTREAM.tolerance) return false;
+    const hx = Math.sin(body.rotation);
+    const hz = Math.cos(body.rotation);
+    const dx = body.x - player.x;
+    const dz = body.z - player.z;
+    const along = dx * hx + dz * hz;
+    if (along < SLIPSTREAM.near || along > SLIPSTREAM.far || Math.abs(dx * hz - dz * hx) > SLIPSTREAM.halfWidth) return false;
+    return (vx * hx + vz * hz) / own >= SLIPSTREAM.align;
+}

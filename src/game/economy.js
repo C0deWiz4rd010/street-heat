@@ -10,20 +10,26 @@ import { random } from "../core/rng.js";
 export function createEconomy(ctx) {
     const { state, audio, systems, notify } = ctx;
 
-    /** New run: an unclaimed contract carries its progress into it (and across reloads), else a new one is drawn. */
+    /**
+     * New run: an unclaimed contract carries its progress into it (and across reloads), else a new one is drawn.
+     * Returns the label of a contract that expired because it can no longer be fulfilled, else null.
+     */
     function rollContract() {
         const previousContract = CONTRACTS.find((item) => item.id === state.contract.id);
-        const stillValid = previousContract && !state.contract.claimed && isContractAvailable(previousContract);
+        const open = previousContract && !state.contract.claimed;
+        const expired = open && !hasEnoughTags(previousContract, state.contract.progress) ? previousContract.label : null;
+        const stillValid = open && isContractAvailable(previousContract, state.contract.progress);
         if (stillValid) {
             state.contract.base = state.contract.progress;
         } else {
-            const pool = CONTRACTS.filter(isContractAvailable);
+            const pool = CONTRACTS.filter((contract) => isContractAvailable(contract));
             state.contract.id = pool[Math.floor(random() * pool.length)].id;
             state.contract.base = 0;
             state.contract.progress = 0;
             state.contract.claimed = false;
         }
         state.contract.completed = false;
+        return expired;
     }
 
     function addScore(amount, missionReward = false, category = missionReward ? "missions" : "other") {
@@ -114,13 +120,22 @@ export function createEconomy(ctx) {
         return HEAT_TIERS[clamp(state.wanted.level, 0, HEAT_TIERS.length - 1)];
     }
 
-    function isContractAvailable(contract) {
-        return !contract.district || reputationTier(state.reputation[contract.district] ?? 0).index >= 2;
+    function isContractAvailable(contract, done = 0) {
+        if (!contract.district) return true;
+        return reputationTier(state.reputation[contract.district] ?? 0).index >= 2 && hasEnoughTags(contract, done);
+    }
+
+    /** False for a district tag contract with fewer uncollected tags left than it still needs. */
+    function hasEnoughTags(contract, done) {
+        const tags = ctx.world?.tags;
+        if (!contract.district || !tags) return true;
+        const left = tags.filter((tag) => tag.districtId === contract.district && !tag.collected).length;
+        return left >= contract.target - done;
     }
 
     function refreshProgress() {
         const contract = CONTRACTS.find((item) => item.id === state.contract.id) ?? CONTRACTS[0];
-        state.contract.progress = Math.min(contract.target, (state.contract.base ?? 0) + getRunMetric(contract.metric));
+        state.contract.progress = Math.min(contract.target, (state.contract.base ?? 0) + getRunMetric(contract));
         if (!state.contract.claimed && state.contract.progress >= contract.target) {
             state.contract.completed = true;
             state.contract.claimed = true;
@@ -141,7 +156,8 @@ export function createEconomy(ctx) {
         }
     }
 
-    function getRunMetric(metric) {
+    function getRunMetric({ metric, district }) {
+        if (metric === "districtTags") return state.stats.tagsByDistrict?.[district] ?? 0;
         return state.stats[metric] ?? 0;
     }
 

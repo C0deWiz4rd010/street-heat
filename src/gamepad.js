@@ -14,6 +14,7 @@ export const PAD_TO_LOGICAL = {
     y: "q",
     back: "c",
     ls: "g",
+    rs: "f",
     start: "p",
 };
 

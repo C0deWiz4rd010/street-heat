@@ -28,7 +28,6 @@ if (mode === "weave") {
     }
     process.stdout.write(JSON.stringify({
         screen: game.state.screen,
-        lastChanceUsed: player.lastChanceUsed,
         health: player.health,
         distance,
         longestSlowSeconds: longestSlow / 60,

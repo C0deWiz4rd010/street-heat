@@ -12,7 +12,6 @@ export const CONFIG = {
         radius: 1.25,
         maxHealth: 100,
         nitroMax: 100,
-        nitroRegen: 5,
         nitroBurn: 24,
         nitroBonus: 8,
         reverseFactor: 0.45,
@@ -146,12 +145,26 @@ export const RACE = {
     timeLimit: 85,
     rivals: 2,
     rivalSpeed: 12,
+    // A race starts on E, standing (below startSpeed m/s) within startRadius m of its marker, against an entry
+    // fee from the bank (GP-OVERLAP-RACE).
+    startRadius: 7,
+    startSpeed: 5,
+    entryFee: 200,
+    // Places 1 and 2 only; further back pays nothing (BAL-RACE-LAST).
     payouts: [
         { cash: 600, score: 900, rep: 70 },
         { cash: 300, score: 450, rep: 35 },
-        { cash: 100, score: 150, rep: 10 },
     ],
 };
+
+/**
+ * World events in the permanent night. `payoutBonus` (score and cash) is fixed at about the mean of the old
+ * day (1.0) and night (1.22) values; spawnRate and convoySpeed keep the old night values.
+ */
+export const EVENT_TUNING = { payoutBonus: 1.1, spawnRate: 1.15, convoySpeed: 1.08 };
+
+/** Fixed cash rewards outside jobs and events (also read by the balancing model in economy.js). */
+export const CASH_REWARDS = { tag: 40, tagSet: 500, cleanEscape: 500 };
 
 export const POLICE_UNITS = {
     patrol: { turnRate: 2.35, mass: 1.1, damageFactor: 0.9, wallSpeedFactor: 0.7, hitSpeedFactor: 0.42, chaseSpeed: 11.5, chaseSpeedPerHeat: 1.4, nightBonus: 0.8, idleSpeed: 8 },
@@ -243,7 +256,6 @@ export const DISTRICTS = [
         traffic: 1.55,
         cashMultiplier: 1.28,
         healMultiplier: 1,
-        nitroRegenBonus: 0,
         shortcutBoost: 0,
         eventRate: 1.04,
         eventCashMultiplier: 1.08,
@@ -261,7 +273,6 @@ export const DISTRICTS = [
         traffic: 0.9,
         cashMultiplier: 1,
         healMultiplier: 1,
-        nitroRegenBonus: 0,
         shortcutBoost: 0,
         eventRate: 1.35,
         eventCashMultiplier: 1.18,
@@ -279,7 +290,6 @@ export const DISTRICTS = [
         traffic: 1.1,
         cashMultiplier: 1,
         healMultiplier: 1.35,
-        nitroRegenBonus: 0,
         shortcutBoost: 0,
         eventRate: 1,
         eventCashMultiplier: 1,
@@ -297,7 +307,6 @@ export const DISTRICTS = [
         traffic: 0.8,
         cashMultiplier: 1.1,
         healMultiplier: 1,
-        nitroRegenBonus: 0,
         shortcutBoost: 0,
         eventRate: 1.1,
         eventCashMultiplier: 1.05,
@@ -315,7 +324,6 @@ export const DISTRICTS = [
         traffic: 0.45,
         cashMultiplier: 1,
         healMultiplier: 1,
-        nitroRegenBonus: 1.8,
         shortcutBoost: 2.1,
         eventRate: 0.92,
         eventCashMultiplier: 1,
@@ -344,13 +352,14 @@ export function districtById(id) {
     return null;
 }
 
-// Extra contracts that unlock with a district's reputation tier 2.
+// Extra contracts that unlock with a district's reputation tier 2. They count that district's tags only and
+// expire once too few of its tags are left (BUG-CONTRACT-TAGS). The ids are saved in the profile: keep them.
 export const DISTRICT_CONTRACTS = [
-    { id: "tagsDowntown", district: "core", label: "Neon-Writer", description: "Sprühe 3 Graffiti-Tags in Neon Core.", metric: "tagsRun", target: 3, reward: 520 },
-    { id: "tagsIndustrial", district: "foundry", label: "Rost-Writer", description: "Sprühe 3 Graffiti-Tags in der Foundry.", metric: "tagsRun", target: 3, reward: 520 },
-    { id: "tagsPark", district: "hillside", label: "Park-Writer", description: "Sprühe 3 Graffiti-Tags im Hillside Park.", metric: "tagsRun", target: 3, reward: 520 },
-    { id: "tagsHarbor", district: "docks", label: "Hafen-Writer", description: "Sprühe 3 Graffiti-Tags in den Docks.", metric: "tagsRun", target: 3, reward: 520 },
-    { id: "tagsOldtown", district: "oldtown", label: "Gassen-Writer", description: "Sprühe 3 Graffiti-Tags in der Old Town.", metric: "tagsRun", target: 3, reward: 520 },
+    { id: "tagsDowntown", district: "core", label: "Neon-Writer", description: "Sprühe 3 Graffiti-Tags in Neon Core.", metric: "districtTags", target: 3, reward: 520 },
+    { id: "tagsIndustrial", district: "foundry", label: "Rost-Writer", description: "Sprühe 3 Graffiti-Tags in der Foundry.", metric: "districtTags", target: 3, reward: 520 },
+    { id: "tagsPark", district: "hillside", label: "Park-Writer", description: "Sprühe 3 Graffiti-Tags im Hillside Park.", metric: "districtTags", target: 3, reward: 520 },
+    { id: "tagsHarbor", district: "docks", label: "Hafen-Writer", description: "Sprühe 3 Graffiti-Tags in den Docks.", metric: "districtTags", target: 3, reward: 520 },
+    { id: "tagsOldtown", district: "oldtown", label: "Gassen-Writer", description: "Sprühe 3 Graffiti-Tags in der Old Town.", metric: "districtTags", target: 3, reward: 520 },
 ];
 
 export const WEATHER_MODES = {
@@ -366,7 +375,7 @@ export const WORLD_EVENTS = [
     { id: "hotVan", label: "Geldtransporter", color: "#ff6a4f", score: 760, cash: 420, heat: 2, kind: "convoy", speed: 5.4 },
     { id: "roadClosure", label: "Straßensperrung", color: "#ff9c45", score: 560, cash: 280, heat: 2, kind: "closure" },
     { id: "vipConvoy", label: "VIP-Konvoi", color: "#7fd6ff", score: 920, cash: 520, heat: 3, kind: "convoy", speed: 6.2 },
-    { id: "streetRace", label: "Illegales Rennen", color: "#79ffb3", score: 700, cash: 340, heat: 2, kind: "race", speed: 8.1 },
+    { id: "streetRace", label: "Illegales Rennen", color: "#79ffb3", score: 700, kind: "race" },
     { id: "hiddenCache", label: "Versteckte Teilekiste", color: "#b988ff", score: 460, cash: 150, heal: 18, heat: 0, kind: "stash" },
 ];
 

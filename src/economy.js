@@ -1,4 +1,5 @@
-import { CAR_MODELS, CONFIG, UPGRADES } from "./config.js";
+import { CAR_MODELS, CASH_REWARDS, CONFIG, CONTRACTS, DISTRICTS, EVENT_TUNING, PICKUP_TYPES, RACE, UPGRADES, WORLD_EVENTS } from "./config.js";
+import { JOB_CASH_FACTOR, findJob, jobChainCash, jobPay, jobSlot } from "./data/jobs.js";
 
 /** Nitro capacity grows 18 per upgrade level. One formula for the game and the HUD. */
 export const UPGRADE_CAPACITY_STEP = 18;
@@ -15,30 +16,85 @@ export const armorDamageFactor = (armorLevel) => 1 - (armorLevel ?? 0) * ARMOR_M
 /** Effective HP relative to a stock car: max health over the damage share, divided by the base health. */
 export const effectiveHealthMultiplier = (armorLevel) => maxHealth({ armor: armorLevel }) / armorDamageFactor(armorLevel) / CONFIG.player.maxHealth;
 
-// Balancing assumptions for a "typical" run. The formulas mirror completeMission(), the pickup table
-// and the district cash multiplier, so changing a reward in the game shows up here.
+// The balancing model of one 12-minute night of a decent player. It uses the game's own reward functions and
+// tables, so changing a reward there shows up here (scripts/economyTable.mjs prints it).
 export const RUN_ASSUMPTIONS = {
-    missions: 3,
-    stage: 3,
+    // Finished jobs, played in the order of the schedule (stages 1..jobs).
+    jobs: 5,
     bonusChance: 0.5,
-    bonusReward: 240,
+    bonusReward: 260,
     cashPickups: 6,
-    cashPerPickup: 60,
     partsPickups: 3,
-    cashPerPart: 35,
-    events: 1,
-    eventCash: 260,
+    events: 2,
+    races: 1,
+    raceWinChance: 0.5,
+    raceSecondChance: 0.25,
+    tags: 3,
+    contractChance: 0.5,
+    cleanEscapeChance: 0.25,
     districtCashMultiplier: 1.1,
+    // Share of the loot that reaches the bank over many nights: busts and wrecks against safehouse and dawn.
+    bankedShare: 0.75,
 };
 
-/** Expected cash from one run under the given assumptions. */
-export function estimateRunCash(assumptions = RUN_ASSUMPTIONS) {
+/** Expected prize of one race under the given odds (the entry fee not subtracted). */
+function racePrize(a) {
+    return a.raceWinChance * RACE.payouts[0].cash + a.raceSecondChance * RACE.payouts[1].cash;
+}
+
+/** Expected cash of one world event: the districts' spawn weights and multipliers; races count net of the fee. */
+export function averageEventCash(a = RUN_ASSUMPTIONS) {
+    let total = 0;
+    let weights = 0;
+    for (const district of DISTRICTS) {
+        for (const event of WORLD_EVENTS) {
+            const weight = district.eventWeights[event.id] ?? 0;
+            const cash = event.kind === "race"
+                ? racePrize(a) - RACE.entryFee
+                : (event.cash ?? 0) * (district.eventCashMultiplier ?? 1) * EVENT_TUNING.payoutBonus;
+            total += weight * cash;
+            weights += weight;
+        }
+    }
+    return total / weights;
+}
+
+/** The night's income by source: loot (at risk until banked), secured money, fees and what ends up in the bank. */
+export function nightIncome(assumptions = RUN_ASSUMPTIONS) {
     const a = { ...RUN_ASSUMPTIONS, ...assumptions };
-    const missionReward = 850 + a.stage * 230;
-    const perMission = Math.floor(missionReward * 0.34) + a.bonusChance * Math.round(a.bonusReward * 0.72);
-    const chain = Math.floor(a.missions / 3) * (180 + a.stage * 35);
-    const raw = a.missions * perMission + chain + a.cashPickups * a.cashPerPickup + a.partsPickups * a.cashPerPart + a.events * a.eventCash;
-    return Math.round(raw * a.districtCashMultiplier);
+    let jobs = 0;
+    let chains = 0;
+    for (let index = 0; index < a.jobs; index += 1) {
+        const stage = index + 1;
+        const slot = jobSlot(index, 0);
+        jobs += Math.floor(jobPay(stage, findJob(slot.jobId)) * JOB_CASH_FACTOR);
+        if (slot.chainStage === 2) chains += jobChainCash(stage);
+    }
+    const plainEvents = WORLD_EVENTS.filter((event) => event.kind !== "race");
+    const eventCash = plainEvents.reduce((sum, event) => sum + event.cash, 0) / plainEvents.length * EVENT_TUNING.payoutBonus;
+    const loot = {
+        jobs,
+        bonuses: Math.round(a.jobs * a.bonusChance * a.bonusReward * JOB_CASH_FACTOR),
+        chains,
+        pickups: a.cashPickups * PICKUP_TYPES.cash.cash + a.partsPickups * PICKUP_TYPES.parts.cash,
+        events: Math.round(a.events * eventCash),
+        races: Math.round(a.races * racePrize(a)),
+        cleanEscape: Math.round(a.cleanEscapeChance * CASH_REWARDS.cleanEscape),
+    };
+    for (const key of Object.keys(loot)) loot[key] = Math.round(loot[key] * a.districtCashMultiplier);
+    const secured = {
+        tags: a.tags * CASH_REWARDS.tag,
+        contract: Math.round(a.contractChance * CONTRACTS.reduce((sum, contract) => sum + contract.reward, 0) / CONTRACTS.length),
+    };
+    const fees = a.races * RACE.entryFee;
+    const sum = (parts) => Object.values(parts).reduce((total, value) => total + value, 0);
+    const banked = Math.round(sum(loot) * a.bankedShare + sum(secured) - fees);
+    return { loot, secured, fees, banked };
+}
+
+/** Expected banked cash from one night under the given assumptions. */
+export function estimateRunCash(assumptions = RUN_ASSUMPTIONS) {
+    return nightIncome(assumptions).banked;
 }
 
 export function upgradeCost(id, level) {

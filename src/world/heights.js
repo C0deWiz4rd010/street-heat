@@ -54,7 +54,6 @@ export const OVERLAYS = Object.freeze({
     raisedMarking: { parent: "block", top: overlayTop(HEIGHTS.block) },
     // The roofed garage bays: their concrete floor over the lot.
     garageFloor: { parent: "block", top: overlayTop(HEIGHTS.block, 0.5) },
-    scannerCore: { parent: "sidewalk", top: overlayTop(HEIGHTS.sidewalk) },
     lampPool: { parent: "sidewalk", top: HEIGHTS.lampPool },
 });
 

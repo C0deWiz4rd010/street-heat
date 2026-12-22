@@ -63,7 +63,7 @@ const runtime = createGameRuntime({
     keepRunningHidden: overrides.audiotest || Boolean(overrides.bench) || Boolean(overrides.scenario),
 });
 // ?scenario: switched off before the first reset, so the profile is not written at all.
-if (overrides.scenario) runtime.disableSaving();
+if (overrides.scenario || overrides.bench) runtime.disableSaving();
 const settings = createSettings({
     prefersReducedMotion: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
     touchDevice,

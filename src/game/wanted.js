@@ -132,7 +132,6 @@ export function createWanted(ctx) {
         state.wanted.emp = CONFIG.police.empSlowSeconds;
         // An EMP shakes the cops off for you: no clean escape after it.
         if (state.cleanEscape) state.cleanEscape.active = false;
-        systems.scanner.reset();
         state.cameraShake = Math.max(state.cameraShake, 0.36);
         systems.feedback.spawnParticle(x, z, "#f7fbff", 42);
         notify(`EMP gezündet: ${stunned} Einheiten ${CONFIG.police.stunSeconds} s betäubt. Die Fahndung bleibt.`, { duration: 2.4, key: "emp" });

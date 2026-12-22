@@ -3,7 +3,7 @@ import { DISTRICTS, POIS } from "../config.js";
 import { markShared } from "../effects.js";
 import { mulberry32, skipRandom, withPrivateRandom } from "../core/rng.js";
 import { setFadeOpacity } from "../render/materials.js";
-import { getAnchors, legacyPoint } from "./anchors.js";
+import { getAnchors } from "./anchors.js";
 import { addDecor, build, flatSurface } from "./buildContext.js";
 import { addGarage, addGarageWall, createBuilding, flushBuildingEmitters } from "./buildings.js";
 import { BUILDING_PAD, CITY_EDGE, CITY_HALF, CITY_SEED, getCity } from "./cityGen.js";
@@ -14,7 +14,7 @@ import { HEIGHTS, OVERLAYS, setSurfaceCity, surfaceHeightAt } from "./heights.js
 import { createCityBuckets, createDistrictMaterials, createWaterMaterial } from "./materials.js";
 import { createProp, defineProps } from "./propKinds.js";
 import { createPropBuilder } from "./props.js";
-import { createContainerStack, addPipe, createLandmarkTower, createPoiMarker, createScannerZones, createShip, createSmokestack } from "./structures.js";
+import { createContainerStack, addPipe, createLandmarkTower, createPoiMarker, createShip, createSmokestack } from "./structures.js";
 import { addBlockSurfaces, addHazardStripe, addRoads } from "./surfaces.js";
 import { addWater } from "./water.js";
 
@@ -64,7 +64,6 @@ function buildWorld(scene, sharedMaterials) {
     // Container stacks: oriented boxes (DRIVE-7), checked like buildings by every car.
     const obbs = [];
     const objects = [];
-    const scannerZones = [];
     const districtMaterials = createDistrictMaterials(sharedMaterials);
     // Shared by many props and chunks: never disposed with one of them (GPU-R15).
     markShared(...Object.values(districtMaterials));
@@ -118,7 +117,6 @@ function buildWorld(scene, sharedMaterials) {
         else if (landmark.kind === "ship") build.mesh.addObject(createShip(landmark.x, landmark.z));
     }
     for (const poi of anchors.pois) build.mesh.addObject(createPoiMarker(poi));
-    createScannerZones(scene, scannerZones, anchors.scannerZones);
 
     const builtProps = build.props.build(scene);
     objects.push(builtProps.group);
@@ -182,10 +180,9 @@ function buildWorld(scene, sharedMaterials) {
     return {
         buildings, obstacles, obbs, lamps, objects, pointsOfInterest: anchors.pois, districts: DISTRICTS,
         // Park footpaths (Hillside Park shortcuts), the roofed garage bays (cover zones) and the generated city.
-        shortcutZones: city.paths, covers: city.garages, scannerZones, grid, city,
-        // Gameplay places (world/anchors.js) and the old-map remap for data that still holds pre-4b coordinates.
+        shortcutZones: city.paths, covers: city.garages, grid, city,
+        // Gameplay places (world/anchors.js).
         anchors,
-        legacyPoint: (x, z, kind) => legacyPoint(anchors, x, z, kind),
         updateVisuals, hideObstacle, restoreObstacles, cityMesh, props: builtProps,
     };
 }
