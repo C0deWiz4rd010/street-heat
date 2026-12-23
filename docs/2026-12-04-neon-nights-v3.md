@@ -1,5 +1,7 @@
 # Street Heat 2.0 „Neon Nights“: Umbau-Plan (Fassung 3, nach Audit und Kritik)
 
+> **Stand 23.12.2026:** Phasen 0 bis 8, 8b-1 und 8b-2 sind fertig. Der offene Rest und der Einstieg für eine neue Session stehen in [restplan/HANDOFF.md](restplan/HANDOFF.md). „Kein Push“ gilt nicht mehr.
+
 > Stand: 04.12.2026. Diese Fassung ersetzt den Plan vom 27.11. (`docs/2026-11-27-umbau-plan-neon-nights.md`). Sie übernimmt die verifizierten Audit-Befunde aus 8 Bereichen, ordnet sie neu nach dem Vorrang **Gameplay und Performance zuerst** und arbeitet die Kritik an Fassung 2 vollständig ein. Mit der Umsetzung wurde noch nicht begonnen.
 > **Ablauf:** Alle Phasen laufen in einem Durchgang, ohne Rückfragen unterwegs. Jede Phase und Teilphase bekommt genau einen Commit auf `develop`. Es wird **nicht gepusht**, denn ein Push auf `develop` deployt. Pro Phase laufen `npm test`, `npm run build` und ein Browser-Pane-Check. Am Ende steht ein ehrlicher Bericht. Der Spielstand wird auf Format v5 zurückgesetzt (neuer Key), das ist akzeptiert.
 > **Rahmen:** Vanilla JS, Three.js r170 und Browser-APIs. Kein TypeScript, keine Engine, keine neuen Laufzeit-Abhängigkeiten, rein statisches Hosting.

@@ -4,7 +4,7 @@ Autos, Personen, Gebäude und Straßenobjekte als echte Modelle. Stand 22.12.202
 
 Ergänzt `docs/2026-12-04-neon-nights-v3.md` und liegt zwischen Phase 8 (Neon-Noir-Look) und Phase 9 (Audio). Code-Angaben beziehen sich auf Commit `5fa103e`.
 
-**Status:** freigegeben am 22.12.2026, Beginn nach Abschluss von Phase 8. Zwei Prüfrunden mit je drei Prüfern haben den Plan gegen den Code gehalten; die 73 Funde sind hier eingearbeitet.
+**Status (23.12.2026):** 8b-1 und 8b-2 sind fertig und online, 8b-3 bis 8b-6 offen. Arbeitspakete für die nächste Session: [restplan/1-phase-8b-rest.md](restplan/1-phase-8b-rest.md). Freigegeben am 22.12.2026. Zwei Prüfrunden mit je drei Prüfern haben den Plan gegen den Code gehalten; die 73 Funde sind hier eingearbeitet.
 
 ## 1. Ziel
 
