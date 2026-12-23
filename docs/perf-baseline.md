@@ -886,3 +886,32 @@ Gemessen am 2026-12-22, Produktions-Build mit Comet, Limousine (auch Taxi und Pa
 - Dreiecke je Auto im Spiel mit Rädern und Quader-Anbauteilen: Spielerauto höchstens rund 3 300, NPC nah 1 840 bis 1 990, NPC fern 400 bis 500.
 
 - Nachtrag: Nach der Prüfung wurden Comet (Neonlinien auf der Schulterkante, Diffusor), Interceptor (Diffusor), alle Fernmodelle (höhere Stoßfänger, bei der Limousine Spiegel) und der Neonring (ohne Schattierung) geändert; Rennfahrer auf Spielerformen bauen aus Quadern. Die Bench-Werte oben stammen von davor und sind nicht neu gemessen. Geometriespeicher der Autos danach: 3 886 728 Bytes (headless).
+
+### 8b-2, alle Fahrzeuge aus Blender
+
+Gemessen am 2026-12-23, Produktions-Build, `vite preview` auf eigenem Port (frischer Ursprung), 1280×720, `?bench=…&mode=poses&seed=1337&dynres=0&audiotest&tier=…`, mit Modellen (beide Dateien `geladen`) und mit `?models=0`. Vergleich mit Phase 8 aus der Tabelle „8b-1, ein Geometrieformat“.
+
+| Szene / Tier | Haupt-Calls Ø / max (`?models=0` → Modelle) | Phase 8 | Schatten max | Dreiecke max (→) | Schatten-Dreiecke max (→) |
+|---|---|---|---|---|---|
+| menu high | 156,75 / 165 → 156,75 / 165 | 156,75 / 165 | 29 → 29 | 45 048 → 56 752 | 3 056 → 5 118 |
+| menu low | 142,75 / 151 → 142,75 / 151 | 142,75 / 151 | 8 → 8 | 42 348 → 49 006 | 368 → 1 702 |
+| menu mobile | 125,75 / 134 → 125,75 / 134 | 125,75 / 134 | 0 | 33 502 → 37 860 | 0 |
+| core high | 176,25 / 205 → 176 / 204 | 176,25 / 205 | 55 → 55 | 66 734 → 84 218 | 13 472 → 17 768 |
+| core low | 151,25 / 176 → 151 / 176 | 151,25 / 176 | 10 → 10 | 53 082 → 58 732 | 740 → 2 074 |
+| core mobile | 122,5 / 147 → 122,25 / 147 | 122,5 / 147 | 0 | 42 294 → 41 276 | 0 |
+| docks high | 133,75 / 162 → 133,5 / 162 | 133,75 / 162 | 33 → 33 | 44 442 → 63 200 | 8 148 → 11 970 |
+| docks low | 111 / 133 → 110,875 / 133 | 111 / 133 | 11 → 11 | 37 716 → 43 330 | 1 476 → 2 810 |
+| docks mobile | 87,125 / 106 → 87 / 106 | 87,125 / 106 | 0 | 26 930 → 25 822 | 0 |
+| oldtown high | 144,375 / 170 → 144 / 174 | 145 / 175 | 46 → 46 | 53 898 → 78 102 | 9 284 → 13 612 |
+| oldtown low | 125,875 / 159 → 124,875 / 153 | 125,375 / 155 | 10 → 10 | 48 572 → 57 002 | 2 292 → 3 626 |
+| oldtown mobile | 101,125 / 122 → 101,125 / 124 | 101,125 / 122 | 0 | 38 282 → 38 874 | 0 |
+
+- Haupt-Calls und Schatten-Draws liegen in allen Szenen bei Phase 8 (höchstens plus 1). Ausnahme ist nur die achte Pose von `oldtown`, die schon in 8b-1 von Lauf zu Lauf schwankte: in Wiederholungen mobil 119 und 122 mit Modellen, 122 und 126 ohne; high 174 mit, 170 und 176 ohne. Die Posen 1 bis 7 liegen mit Modellen gleich oder tiefer.
+- Dreiecke und Schatten-Dreiecke bleiben weit unter Abschnitt 5 (höchstens 84 218 / 58 732 / 41 276 bei Grenzen 300 000 / 180 000 / 110 000; Schatten 17 768 / 3 626 bei 150 000 / 40 000).
+- **Geometriespeicher** (headless, `node scripts/lib/geometryBytes.mjs models`): Autos 5 582 042 Bytes (Quader 3 843 240, Phase 8 3 220 932), zusammen mit den Straßenobjekten das 1,72-Fache von Phase 8 (Grenze 2). Stadt unverändert 11 981 236 Bytes.
+- **Lesezeit** (`parseModels`, Node, 9 Läufe): Median 167 ms mit dem bisherigen `DataView`-Leser, über der Grenze von 150 ms. Der Leser liest jetzt über typisierte Felder: Median 64 ms.
+- **Download:** `cars.glb` 1 973 kB (gzip 591), `traffic.glb` 1 532 kB (gzip 484), zusammen gzip 1 076 kB (Grenzen 650 je Datei, 1400 zusammen). `index-*.js` 510,81 kB (189,54), `three-*.js` 516,19 kB (131,41), `bench-*.js` 3,74 kB (1,67), `index-*.css` 29,84 kB (6,65). `dist` insgesamt 4 566 745 Bytes (vor der Leser-Änderung gemessen).
+- **Erstes Bild** (`street:ready`, lokaler Preview-Server, Tier high, je drei Läufe): mit Modellen 1310, 1887, 2678 ms, mit `?models=0` 2019, 2070, 1939 ms. Die Streuung ist größer als jeder Unterschied. **Nicht gemessen:** Fast 4G (Grenze 1,5 s Aufschlag); rein rechnerisch brauchen 1 076 kB bei 9 Mbit/s rund 1 s.
+
+Stabilität im Pane (High, Seed 1337): Stufenwechsel, 10 Neustarts, 20 Autowechsel, mehrfach wiederholt. Programme bleiben bei 102–103. Die Zahl der Geometrien steigt von 285 und flacht ab (nach fünf Runden 430), weil der Katalog sich nach und nach füllt; mit `?models=0` verläuft es genauso (277 → 422).
+

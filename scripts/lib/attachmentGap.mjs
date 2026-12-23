@@ -79,3 +79,90 @@ export function floatingPieces(THREE, bodyGeometries, pieces, limit = 0.05) {
     }
     return open.map(({ name, points }) => ({ name, gap: Number(distance(points, body).toFixed(3)) }));
 }
+
+/** The connected pieces of a geometry (vertices closer than 1 mm count as one), each as a non-indexed geometry. */
+export function looseParts(THREE, geometry) {
+    const position = geometry.getAttribute("position");
+    const index = geometry.index;
+    const count = index ? index.count : position.count;
+    const parent = [];
+    const find = (i) => {
+        while (parent[i] !== i) i = parent[i] = parent[parent[i]];
+        return i;
+    };
+    const ids = new Map();
+    const id = (i) => {
+        const key = [position.getX(i), position.getY(i), position.getZ(i)].map((v) => Math.round(v * 1000)).join();
+        if (!ids.has(key)) {
+            ids.set(key, parent.length);
+            parent.push(parent.length);
+        }
+        return ids.get(key);
+    };
+    const faces = [];
+    for (let i = 0; i < count; i += 3) {
+        const vertices = [0, 1, 2].map((k) => (index ? index.getX(i + k) : i + k));
+        const [a, b, c] = vertices.map(id);
+        parent[find(a)] = find(c);
+        parent[find(b)] = find(c);
+        faces.push({ vertices, root: a });
+    }
+    const loose = new Map();
+    for (const { vertices, root } of faces) {
+        const key = find(root);
+        if (!loose.has(key)) loose.set(key, []);
+        for (const i of vertices) loose.get(key).push(position.getX(i), position.getY(i), position.getZ(i));
+    }
+    return [...loose.values()].map((list) => new THREE.BufferGeometry().setAttribute("position", new THREE.Float32BufferAttribute(list, 3)));
+}
+
+/**
+ * The share of a part's surface that can be seen: from points on it, a ray to the sky or to the side gets past the
+ * body. 0 = the part is buried in the body.
+ */
+export function visibleShare(THREE, bodyGeometries, partGeometries) {
+    const body = bodyGeometries.flatMap((geometry) => triangles(THREE, geometry));
+    const directions = [[0, 1, 0], [1, 0.3, 0], [-1, 0.3, 0], [0, 0.3, 1], [0, 0.3, -1], [0.7, 0.7, 0], [-0.7, 0.7, 0], [0, 0.7, 0.7], [0, 0.7, -0.7]]
+        .map((d) => new THREE.Vector3(...d).normalize());
+    const ray = new THREE.Ray();
+    const hit = new THREE.Vector3();
+    const normal = new THREE.Vector3();
+    const escapes = (origin) => directions.some((direction) => {
+        ray.set(origin, direction);
+        return body.every((t) => !ray.intersectsBox(t.box) || !ray.intersectTriangle(t.a, t.b, t.c, false, hit));
+    });
+    let seen = 0;
+    let total = 0;
+    for (const surface of partGeometries.flatMap((geometry) => triangles(THREE, geometry))) {
+        surface.getNormal(normal);
+        // The middle and a point near each corner, a centimetre off the face.
+        for (const [u, v] of [[1 / 3, 1 / 3], [0.8, 0.1], [0.1, 0.8], [0.1, 0.1]]) {
+            const point = surface.a.clone().multiplyScalar(u).addScaledVector(surface.b, v).addScaledVector(surface.c, 1 - u - v);
+            total += 1;
+            if (escapes(point.addScaledVector(normal, 0.01))) seen += 1;
+        }
+    }
+    return total ? seen / total : 0;
+}
+
+/** How many faces of the part pass through a face of the glass (touching an edge does not count). */
+export function glassCuts(THREE, glass, partGeometries) {
+    const panes = triangles(THREE, glass);
+    const ray = new THREE.Ray();
+    const hit = new THREE.Vector3();
+    const direction = new THREE.Vector3();
+    // An edge of `a` passes through the inside of `b`, at least 1 cm from the edge's ends.
+    const pierces = (a, b) => [[a.a, a.b], [a.b, a.c], [a.c, a.a]].some(([from, to]) => {
+        const length = direction.subVectors(to, from).length();
+        if (length < 0.02) return false;
+        ray.set(from, direction.divideScalar(length));
+        if (!ray.intersectTriangle(b.a, b.b, b.c, false, hit)) return false;
+        const at = hit.distanceTo(from);
+        return at > 0.01 && at < length - 0.01;
+    });
+    let cuts = 0;
+    for (const face of partGeometries.flatMap((geometry) => triangles(THREE, geometry))) {
+        if (panes.some((pane) => pane.box.intersectsBox(face.box) && (pierces(face, pane) || pierces(pane, face)))) cuts += 1;
+    }
+    return cuts;
+}

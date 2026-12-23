@@ -8,10 +8,11 @@ import bake
 from mesh import cross, dot, norm, sub
 
 TOLERANCE = 0.05
-FILE_LIMIT = 450 * 1024
-TOTAL_LIMIT = 900 * 1024
+FENDER_REACH = 0.32  # around an axle, beyond the tyre radius, the flank may swell into a fender
+FILE_LIMIT = 650 * 1024
+TOTAL_LIMIT = 1400 * 1024
 # Triangles per car including its four wheels (section 5 of the plan).
-LIMITS = {"player": {"full": 4000, "lod": 500}, "npc": {"full": 2000, "lod": 500}}
+LIMITS = {"player": {"full": 5500, "lod": 650}, "npc": {"full": 3000, "lod": 650}}
 
 
 class CheckError(Exception):
@@ -36,12 +37,31 @@ def dimensions(name, mesh, shape):
     """Lower body, roof height and wheel arches as the game has them today, within 5 cm."""
     half_l, half_w, half_h = shape["length"] / 2, shape["width"] / 2, shape["height"] / 2
     low, high = bounds(mesh, ("paint",))
+    bike = len(shape["wheels"]) == 2
+    # The width of the body is measured beside the wheels; over them the fenders reach out to the tyre's face.
+    tyre_out = abs(shape["wheels"][0]["x"]) + shape["tyreWidth"] / 2
+    beside, fender = 0.0, 0.0
+    for part, tri, extra, _ in mesh.tris:
+        if part != "paint" or extra:
+            continue
+        for x, y, z in tri:
+            if y >= half_h - 0.1:
+                continue
+            if any(abs(z - w["z"]) < w["radius"] + FENDER_REACH for w in shape["wheels"]):
+                fender = max(fender, abs(x))
+            else:
+                beside = max(beside, abs(x))
     checks = [
         ("rear end", low[2], -half_l), ("front end", high[2], half_l),
-        ("left side", low[0], -half_w), ("right side", high[0], half_w),
+        ("side beside the wheels", beside, half_w),
         ("bottom", low[1], -half_h),
         ("roof", bounds(mesh, ("trim",))[1][1], shape["roofY"] + 0.035),
     ]
+    # A bike is open: it has no flanks to measure and no fenders that reach a tyre's face.
+    if bike:
+        checks = [c for c in checks if c[0] != "side beside the wheels"]
+    elif not tyre_out - 0.005 <= fender <= tyre_out + 0.03:
+        raise CheckError("%s: fender at %.3f, tyre face at %.3f" % (name, fender, tyre_out))
     for label, value, wanted in checks:
         if abs(value - wanted) > TOLERANCE:
             raise CheckError("%s: %s at %.3f, expected %.3f" % (name, label, value, wanted))
@@ -59,6 +79,13 @@ def wheel_size(name, mesh, radius, width):
     for label, value, wanted in (("radius", high[1], radius), ("radius", -low[1], radius), ("width", high[0] - low[0], width)):
         if abs(value - wanted) > TOLERANCE:
             raise CheckError("%s: %s %.3f, expected %.3f" % (name, label, value, wanted))
+
+
+def rim_size(name, mesh, radius, deepest):
+    """A rim has only its outer face (+x) and must not stick out."""
+    low, high = bounds(mesh)
+    if abs(high[1] - radius) > TOLERANCE or not 0.1 < high[0] <= deepest + 0.002 or low[0] < 0:
+        raise CheckError("%s: radius %.3f, depth %.3f..%.3f" % (name, high[1], low[0], high[0]))
 
 
 def facing(tri):

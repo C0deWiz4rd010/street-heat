@@ -1,92 +1,127 @@
-"""Wheels (axle along x, the same seen from both sides) and police beacons."""
+"""Wheels (axle along x, the outer face toward +x; the game turns the left ones round) and police beacons.
+
+Levels: "player" (the player's car, 20 segments, brake disc), "full" (NPC cars near, 16), "lod" (far, 10)."""
 import math
 
 from mesh import Mesh, box, hexa, revolve
 
-RIM_RADIUS = 0.268
-RIM_HALF = 0.175
+RIM_RADIUS = 0.285
+RIM_HALF = 0.175     # no rim reaches further out than this
+FACE = 0.155         # the outer edge of the rim lip
+SEGMENTS = {"player": 20, "full": 16, "lod": 10}
 
 
 def tire(spec, level):
+    """Tread, bevelled shoulder, sidewall with a step and the dark barrel the rim sits deep in. The inner side is
+    left out: nobody sees it."""
     r, half = spec["radius"], spec["width"] / 2
-    bevel = 0.055 if spec["width"] < 0.4 else 0.08
-    if level == "full":
-        profile = [(-half, 0.262), (-half, r - bevel), (-half + bevel, r), (half - bevel, r), (half, r - bevel), (half, 0.262)]
-        return revolve("tire", profile, 12)
-    profile = [(-half, 0.25), (-half, r), (half, r), (half, 0.25)]
-    return revolve("tire", profile, 8)
+    bevel = 0.06 if spec["width"] < 0.4 else 0.085
+    seat = RIM_RADIUS
+    segments = SEGMENTS[level]
+    if level == "lod":
+        return revolve("tire", [(-half, r), (half - bevel, r), (half, r - bevel), (half - 0.02, seat)], segments)
+    profile = [(-half, r), (half - bevel, r), (half, r - bevel), (half, seat + 0.062), (half - 0.022, seat + 0.028), (0.1, seat - 0.004)]
+    if level == "player":
+        # The inner shoulder, seen when the front wheels steer.
+        profile = [(-half, r - bevel), (-half + bevel, r)] + profile[1:]
+    else:
+        # NPC cars: the sidewall runs straight to the rim.
+        del profile[3]
+    # The barrel behind the rim is in shadow.
+    return revolve("tire", profile, segments, shade=lambda i, k: 0.35 if i == len(profile) - 2 else 1.0)
 
 
-def mirrored(mesh):
-    """The same detail on the other face of the wheel."""
-    out = Mesh()
-    out.tris = list(mesh.tris)
-    for part, points, extra, shade in mesh.tris:
-        a, b, c = [(-x, y, z) for x, y, z in points]
-        out.tris.append((part, (a, c, b), extra, shade))
-    return out
+def _at(depth, angle, radius, across=0.0):
+    c, s = math.cos(angle), math.sin(angle)
+    return (depth, c * radius - s * across, s * radius + c * across)
+
+
+def _spoke(mesh, angle, r0, r1, w0, w1, x0, x1, deep, swirl=0.0, flanks=True):
+    """A spoke from hub (radius r0, width w0, depth x0) to lip (r1, w1, x1) with both flanks down to `deep`."""
+    end = angle + swirl
+    front = [_at(x0, angle, r0, -w0 / 2), _at(x1, end, r1, -w1 / 2), _at(x1, end, r1, w1 / 2), _at(x0, angle, r0, w0 / 2)]
+    mesh.face("rim", front, out=(1, 0, 0))
+    if not flanks:
+        return
+    for a, b, sign in ((front[0], front[1], -1), (front[3], front[2], 1)):
+        mesh.face("rim", [a, b, (deep, b[1], b[2]), (deep, a[1], a[2])], out=(0.0, -math.sin(angle) * sign, math.cos(angle) * sign), shade=0.55)
+
+
+def _lip(mesh, segments, width):
+    """The bright outer ring of the rim (NPC wheels without its inner return)."""
+    r = RIM_RADIUS
+    profile = [(FACE, r - 0.004), (FACE, r - width), (FACE - 0.04, r - width - 0.012)]
+    mesh.merge(revolve("rim", profile if segments == SEGMENTS["player"] else profile[:2], segments))
+
+
+def _brake(mesh, segments):
+    """Brake disc and caliper behind open rims."""
+    mesh.merge(revolve("rim", [(0.062, 0.195), (0.072, 0.07), (0.072, 0.0)], max(10, segments // 2), shade=lambda i, k: 0.34))
+    arc = [math.radians(a) for a in (35, 60, 85)]
+    for a, b in zip(arc, arc[1:]):
+        mesh.face("rim", [_at(0.09, a, 0.14), _at(0.09, a, 0.215), _at(0.09, b, 0.215), _at(0.09, b, 0.14)], out=(1, 0, 0), shade=0.18)
 
 
 def rim(style, level):
-    """One face of the rim at +x, then mirrored."""
-    face = Mesh()
-    r, x = RIM_RADIUS, RIM_HALF
+    mesh = Mesh()
+    r = RIM_RADIUS
+    segments = SEGMENTS[level]
     if level == "lod":
         if style == "neonRing":
-            face.merge(revolve("rim", [(x, r), (x, r - 0.07)], 8))
+            mesh.merge(revolve("rim", [(FACE - 0.02, r), (FACE - 0.02, r - 0.08)], segments))
         else:
-            face.merge(revolve("rim", [(x - 0.03, r), (x, 0.0)], 8))
-        return mirrored(face)
+            # Flat disc with a lit or shaded middle, so the four still differ in tone.
+            tone = {"disc": 1.0, "turbine": 0.6, "fiveSpoke": 0.4}[style]
+            mesh.merge(revolve("rim", [(FACE - 0.03, r), (FACE - 0.02, 0.0)], segments, shade=lambda i, k: tone))
+        return mesh
+    player = level == "player"
     if style == "disc":
-        # Lip, recessed dish with five dark slots, hub cap.
-        face.merge(revolve("rim", [(x, r + 0.004), (x - 0.018, r - 0.055)], 10))
-        face.merge(revolve("rim", [(x - 0.018, r - 0.055), (x - 0.035, 0.085)], 10, shade=lambda i, k: 0.25 if k % 2 else 1.0))
-        face.merge(revolve("rim", [(x - 0.035, 0.085), (x + 0.004, 0.0)], 10))
+        # A closed, domed cover with a ring of dark holes and a big cap.
+        _lip(mesh, segments, 0.03)
+        holes = 3 if player else 2
+        mesh.merge(revolve("rim", [(0.115, 0.243), (0.14, 0.18)], segments,
+                           shade=lambda i, k: 0.14 if k % holes == 0 else 1.0))
+        mesh.merge(revolve("rim", [(0.14, 0.18), (0.148, 0.095), (0.168, 0.075), (0.172, 0.0)], segments // 2,
+                           shade=lambda i, k: 0.5 if i == 1 else 1.0))
     elif style == "turbine":
-        face.merge(revolve("rim", [(x, r + 0.004), (x - 0.02, r - 0.05)], 12))
-        # Swirled blades, each half a step further round at the hub.
-        for k in range(8):
-            def at(angle, radius, depth):
-                return (depth, math.cos(angle) * radius, math.sin(angle) * radius)
-
-            a = 2 * math.pi * k / 8
-            step = 2 * math.pi / 8
-            blade = [at(a, r - 0.05, x - 0.008), at(a + step * 0.62, r - 0.05, x - 0.032), at(a + step * 1.3, 0.08, x - 0.012), at(a + step * 0.55, 0.08, x + 0.006)]
-            face.face("rim", blade, out=(1, 0, 0))
-        face.merge(revolve("rim", [(x - 0.055, r - 0.05), (x - 0.055, 0.0)], 8, shade=lambda i, k: 0.22))
-        face.merge(revolve("rim", [(x - 0.01, 0.085), (x + 0.012, 0.0)], 8))
+        # Many swirled blades over a dark well.
+        _lip(mesh, segments, 0.034)
+        blades = 11 if player else 8
+        for k in range(blades):
+            a = 2 * math.pi * k / blades
+            _spoke(mesh, a, 0.07, 0.245, 0.05, 0.085, 0.158, 0.112, 0.09, swirl=0.75, flanks=player)
+        mesh.merge(revolve("rim", [(0.085, 0.245), (0.085, 0.0)], segments // 2, shade=lambda i, k: 0.16))
+        mesh.merge(revolve("rim", [(0.13, 0.085), (0.17, 0.05), (0.172, 0.0)], segments // 2))
     elif style == "fiveSpoke":
-        face.merge(revolve("rim", [(x, r + 0.004), (x - 0.02, r - 0.048)], 12))
+        # Five broad spokes that dive from the hub into a deep dish.
+        _lip(mesh, segments, 0.03)
         for k in range(5):
             a = 2 * math.pi * k / 5
-            c, s = math.cos(a), math.sin(a)
-
-            def at(along, across, depth):
-                return (depth, c * along - s * across, s * along + c * across)
-
-            front = [at(0.06, -0.048, x - 0.006), at(r - 0.045, -0.03, x - 0.016), at(r - 0.045, 0.03, x - 0.016), at(0.06, 0.048, x - 0.006)]
-            face.face("rim", front, out=(1, 0, 0))
-            # One flank in shadow gives the spoke its depth.
-            flank = [front[2], front[3], (x - 0.05, front[3][1], front[3][2]), (x - 0.05, front[2][1], front[2][2])]
-            face.face("rim", flank, out=(0.0, -s, c), shade=0.5)
-        face.merge(revolve("rim", [(x - 0.012, 0.08), (x + 0.012, 0.0)], 8))
-        # The brake disc behind the open spokes.
-        face.merge(revolve("rim", [(x - 0.09, r - 0.055), (x - 0.075, 0.0)], 10, shade=lambda i, k: 0.34))
+            _spoke(mesh, a, 0.06, 0.248, 0.11, 0.062, 0.162, 0.118, 0.08)
+        mesh.merge(revolve("rim", [(0.152, 0.082), (0.175, 0.045), (0.175, 0.0)], segments // 2))
+        if player:
+            for k in range(5):
+                a = 2 * math.pi * (k + 0.5) / 5
+                mesh.face("rim", [_at(0.176, a - 0.5, 0.05), _at(0.176, a, 0.066), _at(0.176, a + 0.5, 0.05)], out=(1, 0, 0), shade=0.3)
+        _brake(mesh, segments)
     elif style == "neonRing":
-        face.merge(revolve("rim", [(x, r + 0.004), (x, r - 0.05), (x - 0.04, r - 0.068)], 12))
+        # A broad ring and three thin spokes: the whole rim glows.
+        _lip(mesh, segments, 0.062)
+        mesh.merge(revolve("rim", [(FACE - 0.02, 0.165), (FACE - 0.02, 0.145)], segments))
         for k in range(3):
             a = 2 * math.pi * k / 3
-            c, s = math.cos(a), math.sin(a)
-            face.face("rim", [(x - 0.035, c * 0.05 + s * 0.018, s * 0.05 - c * 0.018), (x - 0.035, c * 0.21 + s * 0.012, s * 0.21 - c * 0.012),
-                              (x - 0.035, c * 0.21 - s * 0.012, s * 0.21 + c * 0.012), (x - 0.035, c * 0.05 - s * 0.018, s * 0.05 + c * 0.018)], out=(1, 0, 0))
-        face.merge(revolve("rim", [(x - 0.035, 0.065), (x - 0.005, 0.0)], 8))
+            _spoke(mesh, a, 0.05, 0.225, 0.034, 0.024, 0.15, 0.135, 0.11, flanks=player)
+        mesh.merge(revolve("rim", [(0.14, 0.07), (0.172, 0.0)], segments // 2))
+        if player:
+            # A plain disc behind the spokes. The rim is unlit and over-bright: shaded far down, only the ring glows.
+            mesh.merge(revolve("rim", [(0.062, 0.195), (0.072, 0.0)], 10, shade=lambda i, k: 0.02))
     else:
         raise ValueError("unknown rim style " + style)
-    return mirrored(face)
+    return mesh
 
 
 def beacons(style, body, level):
-    """Roof bar or grille strobes, built where they sit on this body."""
+    """Roof bar, tail domes or grille strobes, built where they sit on this body."""
     mesh = Mesh()
     W = body.W
     if style == "bar":
@@ -107,6 +142,28 @@ def beacons(style, body, level):
             top = [(x0 + inset * (side < 0), high, z - 0.13), (x1 - inset * (side > 0), high, z - 0.13),
                    (x1 - inset * (side > 0), high, z + 0.13), (x0 + inset * (side < 0), high, z + 0.13)]
             mesh.merge(hexa(part, bottom, top, skip=("bottom",)))
+    elif style == "dome":
+        # A motorcycle: two half domes on a mast behind the rider.
+        z, y = -0.98, 0.4
+        mesh.merge(box("base", (0, y - 0.1, z), (0.13, 0.18, 0.12), skip=("bottom",)))
+        mesh.merge(box("base", (0, y, z), (0.4, 0.05, 0.22)))
+        for part, side in (("blue", -1), ("red", 1)):
+            x = side * 0.115
+            bottom = [(x - 0.095, y + 0.02, z - 0.1), (x + 0.095, y + 0.02, z - 0.1), (x + 0.095, y + 0.02, z + 0.1), (x - 0.095, y + 0.02, z + 0.1)]
+            top = [(px * 0.95, y + 0.16, z + (pz - z) * 0.6) for px, _, pz in bottom]
+            mesh.merge(hexa(part, bottom, top, skip=("bottom",)))
+    elif style == "grille" and body.recipe.get("hiddenBeacons"):
+        # An unmarked car: lamps behind the grille slats and inside the glass, dark until the chase starts.
+        z = body.end_front + 0.013
+        for part, side in (("blue", -1), ("red", 1)):
+            mesh.merge(box(part, (side * 0.17, -0.06, z), (0.18, 0.05, 0.008), skip=("back",)))
+        for name, u0, v0, v1 in (("front", 0.2, 0.74, 0.9), ("rear", 0.26, 0.2, 0.42)):
+            face = body.cabin_faces()[name]
+            normal = body.face_normal(face)
+            for part, side in (("blue", -1), ("red", 1)):
+                u = 0.5 + side * u0 * (1 if name == "front" else -1)
+                points = [body.on_face(face, a, b) for a, b in ((u - 0.11, v0), (u + 0.11, v0), (u + 0.11, v1), (u - 0.11, v1))]
+                mesh.face(part, [tuple(p[k] + normal[k] * 0.012 for k in range(3)) for p in points], out=normal)
     elif style == "grille":
         # Strobes on the nose lid (seen from above) and on the outside of the rear window.
         face = body.cabin_faces()["rear"]

@@ -157,15 +157,17 @@ three.js zieht für jede neue Geometrie Zufallszahlen aus demselben Strom wie da
 
 | Modell | heute | Ziel | Grenze |
 |---|---|---|---|
-| Spielerauto mit Rädern | 534–1422 | 2800 | 4000 |
-| NPC nah mit Rädern | 382–1394 | 1500 | 2000 |
-| NPC fern mit Rädern | 380–1392 | 400 | 500 |
+| Spielerauto mit Rädern, auch als Renngegner | 534–1422 | 4000 | 5500 |
+| NPC nah mit Rädern | 382–1394 | 2200 | 3000 |
+| NPC fern mit Rädern | 380–1392 | 450 | 650 |
 | Person mit allen Kleidungsteilen | – | 700 | 900 |
 | Gebäudeteile je Haus in Old Town | – | 300 | 700 |
 | Gebäudeteile je Haus sonst | – | 500 | 1200 |
 | Gebäudeteile je 80-m-Block | – | – | 10 000, auf Mobil gezeichnet 3500 (dichtester Block: 31 Häuser) |
 | Straßenobjekt | 12–200 | wie heute | 300 |
 | Wahrzeichen | 40–150 | 1500 | 2500 |
+
+Die Werte für Autos sind nach 8b-1 angehoben: Mit den ersten Grenzen (2800, 1500, 400) blieben Räder und Lampen eckig, und das Gesamtbudget war nur zu einem Viertel genutzt.
 
 ### Gesamt
 
@@ -177,7 +179,7 @@ three.js zieht für jede neue Geometrie Zufallszahlen aus demselben Strom wie da
 | Dreiecke im Schattenpass | 150 000 / 40 000 / 0 |
 | Personen gleichzeitig | 90 / 60 / 30, verteilt auf das ganze Sichtfeld und den Rand darum |
 | Rechenzeit der Personen | 0,4 ms je Frame headless bei 90 Personen, keine Allokation |
-| Modelldateien gepackt | zusammen 900 KB, einzeln 450 KB; der Bau bricht darüber ab |
+| Modelldateien gepackt | zusammen 1400 KB, einzeln 650 KB (nach 8b-1 angehoben); der Bau bricht darüber ab |
 | Lesen und Umwandeln | 150 ms headless |
 | Geometriespeicher der Stadt | 24 MB (heute 11,9 MB) |
 | Geometriespeicher Autos und Objekte | doppelt so viel wie heute |
@@ -404,7 +406,7 @@ Commit: `docs(08b-6): Messwerte und Anleitung für die Blender-Modelle`
 | Personen lenken vom Fahren ab | dunkler als Autos, kein Leuchten, Zahl als eine Konstante |
 | Personen am Straßenrand sehen aus wie Ziele | sie weichen früh aus, bringen nie Punkte oder Strafe |
 | Gebäudeteile verdecken das Auto | Ausblenden erfasst den Überstand, Fahrt durch enge Gassen als Test |
-| Erster Start zu lang | Grenze 900 KB, Zeitgrenze mit Rückfall |
+| Erster Start zu lang | Grenze 1400 KB, Zeitgrenze mit Rückfall |
 | Schattierung macht die Nacht zu dunkel | Stärke als eine Zahl, Bildpaare gegen Phase 8 |
 | Mehr Dreiecke bremsen iGPU oder Handy | feste Grenzen je Stufe, Mobil zeichnet weniger |
 | Neue Blender-Version | Version im Manifest, Wechsel als eigener Commit |

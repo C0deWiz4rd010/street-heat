@@ -10,6 +10,18 @@ import numpy as np
 from mathutils import Vector
 
 NEON = "#2ff3ff"
+UPGRADES = ("skirtL", "skirtR", "wing", "postL", "postR", "scoop", "bumper")
+# Contact sheets of the attachments: (car, parts) per entry.
+PART_SHEETS = {
+    "parts-wings": [("needle", ["spoiler"]), ("interceptor", ["spoiler", "doorPanels"]), ("hornet", ["spoilerGT"]),
+                    ("comet", ["spoilerGT", "hoodScoop"]), ("mule", ["spoilerGT"])],
+    "parts-roof": [("comet", ["roofRack", "lightBar"]), ("wagon", ["surfboard"]), ("wagon", ["roofRack"]), ("serviceVan", ["roofBox"]),
+                   ("newsVan", ["newsDish"]), ("taxi", ["taxiSign"]), ("hatchback", ["roofBox"]), ("scarab", ["roofRack", "lightBar"]), ("tide", ["roofRack", "neonBars"])],
+    "parts-front": [("comet", ["bullBar"]), ("forge", ["exhaustStacks", "blower"]), ("needle", ["hoodScoop", "exhaustStacks"]),
+                    ("mule", ["snorkel", "sideSteps"]), ("wraith", ["bullBar", "hoodScoop"])],
+    "parts-sides": [("cruiser", ["doorPanels"]), ("interceptor", ["doorPanels", "spoiler"]), ("wraith", ["edgeGlow"]),
+                    ("tide", ["neonBars"]), ("comet", ["fins", "exhaustStacks"]), ("mule", ["fins"])],
+}
 
 
 def linear(hex_value):
@@ -23,7 +35,7 @@ def linear(hex_value):
 
 def looks(car):
     """part -> (colour, roughness, metalness, emission, alpha), close to the game's materials."""
-    head = linear("#fff6a8")
+    head = linear(car.get("head", "#fff6a8"))
     return {
         "paint": (linear(car["paint"]), 0.24, 0.36, 0, 1),
         "glass": (linear("#3f5f7a"), 0.08, 0.55, 0, 0.74),
@@ -115,20 +127,35 @@ class Assembled:
         self.spec = spec
         self.by_name = {entry[0]: entry for entries in models.values() for entry in entries}
 
-    def car(self, data, level, origin, heading, rim="disc"):
+    def car(self, data, level, origin, heading):
+        rim, tire = data.get("rim", "disc"), data.get("tire", "standard")
         shape = next(s for s in self.spec["shapes"] if s["name"] == data["shape"])
         look = looks(data)
         key = shape["key"]
-        style = "default" if "default" in shape["lights"] else shape["lights"][0]
+        style = data["lights"] if data.get("lights") in shape["lights"] else "default" if "default" in shape["lights"] else shape["lights"][0]
         add_model(self.by_name["body/%s/%s" % (key, level)], look, origin, heading)
         add_model(self.by_name["lights/%s/%s/%s" % (style, key, level)], look, origin, heading)
         if data.get("beacons"):
             add_model(self.by_name["beacons/%s/%s/%s" % (data["beacons"], key, level)], look, origin, heading)
-        add_flat(data["attach"], look, origin, heading)
+        for part in data.get("parts", []):
+            node = "part/%s/%s/%s" % (part, key, level)
+            if node in self.by_name:
+                add_model(self.by_name[node], look, origin, heading)
+        if data.get("upgrades"):
+            for part in UPGRADES:
+                add_model(self.by_name["upgrade/%s/%s/full" % (part, key)], look, origin, heading)
+        wheel_level = "player" if shape["group"] == "player" and level == "full" else level
         for w in shape["wheels"]:
             at = (w["x"], w["y"], w["z"])
-            add_model(self.by_name["tire/standard/%s" % level], look, origin, heading, at)
-            add_model(self.by_name["rim/%s/%s" % (rim, level)], look, origin, heading, at)
+            # A bike's wheels are the car wheels scaled down.
+            scale = w["radius"] / self.spec["tires"]["standard"]["radius"] if len(shape["wheels"]) == 2 else 1.0
+            for name in ("tire/%s/%s" % (tire, wheel_level), "rim/%s/%s" % (rim, wheel_level)):
+                entry = self.by_name[name]
+                if w["x"] < 0:
+                    entry = (entry[0], entry[1], entry[2].turned(), [[(-n[0], n[1], -n[2]) for n in c] for c in entry[3]], entry[4])
+                if scale != 1.0:
+                    entry = (entry[0], entry[1], entry[2].scaled(scale), entry[3], entry[4])
+                add_model(entry, look, origin, heading, at)
 
 
 def stage():
@@ -213,42 +240,156 @@ def game_view(path, position_y=24.0, back=12.8):
     return tile.repeat(2, axis=0).repeat(2, axis=1)
 
 
+def lineup(built, data, out, temp):
+    """All player cars side by side in two rows of five, straight from above and as the game camera sees them."""
+    players = [c for c in data["cars"] if next(s for s in built.spec["shapes"] if s["name"] == c["shape"])["group"] == "player"]
+    stage()
+    for i, car in enumerate(players):
+        built.car(car, "full", ((2 - i % 5) * 4.2, 0, 3.4 if i < 5 else -3.4), 0)
+    above = shot(temp, (0, 42, -0.05), (0, 0, 0), 20.5, 1600, 1100)
+    stage()
+    for i, car in enumerate(players):
+        built.car(car, "full", ((2 - i % 5) * 4.6, 0, 3.6 if i < 5 else -3.6), math.radians(35))
+    game = shot(temp, (0, 36, -19.2), (0, 0, 0), 20.5, 1600, 900)
+    save(os.path.join(out, "lineup-player.png"), [[above], [game]])
+    print("[art] sheet lineup-player.png")
+
+
+def lineup_traffic(built, data, out, temp):
+    """Sedan, taxi and every other traffic shape in two rows, from above and as the game camera sees them: no two
+    classes may be mistaken for each other."""
+    order = ["sedan", "taxi", "hatchback", "wagon", "limo", "pickup", "tow", "serviceVan", "iceCream", "minibus", "bus", "boxTruck", "dumpTruck", "scooter"]
+    by_name = {c["name"]: c for c in data["cars"]}
+    images = []
+    for heading, position, size, target in ((0, (0, 56, -0.05), (1600, 1000), (0, 0, 0)), (math.radians(40), (0, 44, -23.4), (1600, 900), (0, 0, 0))):
+        stage()
+        for i, name in enumerate(order):
+            built.car(by_name[name], "full", ((3 - i % 7) * 4.6, 0, 5.0 if i < 7 else -5.0), heading)
+        images.append([shot(temp, position, target, 21.5, *size)])
+    save(os.path.join(out, "lineup-traffic.png"), images)
+    print("[art] sheet lineup-traffic.png")
+
+
+def lineup_police(built, data, out, temp):
+    """The police shapes and the boss next to ordinary traffic, from above and from the game camera: police must
+    read as police, the unmarked car must not."""
+    order = ["cruiser", "interceptor", "pursuit", "swat", "bike", "sedan", "unmarked", "hatchback", "armored", "serviceVan"]
+    by_name = {c["name"]: c for c in data["cars"]}
+    images = []
+    for heading, position, size, target in ((0, (0, 44, -0.05), (1600, 1000), (0, 0, 0)), (math.radians(40), (0, 36, -19.2), (1600, 900), (0, 0, 0))):
+        stage()
+        for i, name in enumerate(order):
+            built.car(by_name[name], "full", ((2 - i % 5) * 4.6, 0, 3.8 if i < 5 else -3.8), heading)
+        images.append([shot(temp, position, target, 21.5, *size)])
+    save(os.path.join(out, "lineup-police.png"), images)
+    print("[art] sheet lineup-police.png")
+
+
+def part_sheet(built, data, out, temp, name, entries):
+    """Each entry from front left and rear right, then all of them from the game camera."""
+    by_name = {c["name"]: c for c in data["cars"]}
+    cars = [dict(by_name[car], parts=parts) for car, parts in entries]
+    rows = []
+    for car in cars:
+        far = max(1.0, car.get("length", 4.4) / 4.4)
+        stage()
+        built.car(car, "full", (0, 0, 0), 0)
+        front = shot(temp, (-4.4 * far, 2.8 * far, 5.0 * far), (0, 0.1, 0.0), 26, 640, 400)
+        rear = shot(temp, (4.4 * far, 2.8 * far, -5.0 * far), (0, 0.1, 0.0), 26, 640, 400)
+        rows.append([front, rear])
+    rows = [rows[i] + (rows[i + 1] if i + 1 < len(rows) else []) for i in range(0, len(rows), 2)]
+    stage()
+    for i, car in enumerate(cars):
+        built.car(car, "full", (((len(cars) - 1) / 2 - i) * 4.6, 0, 0), math.radians(35))
+    fov = math.degrees(2 * math.atan(math.tan(math.radians(28)) * 240 / 720))
+    game = shot(temp, (0, 24, -12.8), (0, 0, 0), fov, 260 * len(cars), 240)
+    rows.append([game.repeat(2, axis=0).repeat(2, axis=1)] if len(cars) <= 5 else [game])
+    stage()
+    for i, car in enumerate(cars):
+        built.car(car, "lod", (((len(cars) - 1) / 2 - i) * 4.6, 0, 0), math.radians(215))
+    game = shot(temp, (0, 24, -12.8), (0, 0, 0), fov, 260 * len(cars), 240)
+    rows.append([game.repeat(2, axis=0).repeat(2, axis=1)] if len(cars) <= 5 else [game])
+    save(os.path.join(out, "%s.png" % name), rows)
+    print("[art] sheet %s.png" % name)
+
+
+def upgraded(built, data, out, temp, names):
+    """Every player car with its own parts and all upgrades: two near shots each, five cars per sheet."""
+    by_name = {c["name"]: c for c in data["cars"]}
+    players = [s["name"] for s in built.spec["shapes"] if s["group"] == "player"]
+    for name in names:
+        chunk = players[:5] if name == "upgraded-1" else players[5:]
+        rows = []
+        for player in chunk:
+            car = dict(by_name[player], upgrades=True)
+            far = max(1.0, car.get("length", 4.4) / 4.4)
+            stage()
+            built.car(car, "full", (0, 0, 0), 0)
+            rows.append([shot(temp, (-4.4 * far, 2.8 * far, 5.0 * far), (0, 0.0, 0.0), 26, 720, 460),
+                         shot(temp, (4.4 * far, 2.8 * far, -5.0 * far), (0, 0.0, 0.0), 26, 720, 460)])
+        save(os.path.join(out, "%s.png" % name), rows)
+        print("[art] sheet %s.png" % name)
+
+
 def render(spec, models, out, data_file, only=None):
     with open(data_file, encoding="utf-8") as handle:
         data = json.load(handle)
     temp = os.path.join(out, "_tile.png")
     built = Assembled(spec, models)
-    cars = [c for c in data["cars"] if not only or only in (c["name"], c["shape"])]
+    wanted = only.split(",") if only else None
+    cars = [c for c in data["cars"] if not wanted or c["name"] in wanted or c["shape"] in wanted]
     for car in cars:
         rows = []
+        # Long cars are shot from a little further away.
+        far = max(1.0, car.get("length", 4.4) / 4.4)
+
+        def away(x, y, z):
+            return (x * far, y * far, z * far)
+
         stage()
         built.car(car, "full", (0, 0, 0), 0)
         # Game x < 0 is the car's left side.
-        front = shot(temp, (-4.6, 2.7, 5.4), (0, -0.1, 0.1), 26, 800, 520)
-        rear = shot(temp, (4.6, 2.7, -5.4), (0, -0.1, -0.1), 26, 800, 520)
-        top = shot(temp, (0, 9, -0.01), (0, 0, 0), 33, 320, 520)
+        front = shot(temp, away(-4.6, 2.7, 5.4), (0, -0.1, 0.1), 26, 800, 520)
+        rear = shot(temp, away(4.6, 2.7, -5.4), (0, -0.1, -0.1), 26, 800, 520)
+        top = shot(temp, away(0, 9, -0.01), (0, 0, 0), 33, 320, 520)
+        # Close-ups from about 4 m: front three-quarter and the flank with the front wheel.
+        near = max(0.75, car.get("length", 4.4) / 4.4)
+        close = shot(temp, (-3.0 * near, 1.35 * near + 0.3, 4.2 * near), (-0.35, 0.1, 1.25 * near), 34, 800, 520)
+        flank = shot(temp, (-4.4 * far, 0.75 * far, 1.0), (0, 0.1, 0.95 if far == 1.0 else 0.0), 30, 800, 520)
         stage()
         look = looks(car)
         add_flat(car["old"] + car["attach"], look, (0, 0, 0), 0)
-        old = shot(temp, (-4.6, 2.7, 5.4), (0, -0.1, 0.1), 26, 800, 520)
+        old = shot(temp, away(-4.6, 2.7, 5.4), (0, -0.1, 0.1), 26, 800, 520)
         rows.append([front, rear, top])
         stage()
-        built.car(car, "full", (8.4, 0, 0), math.radians(35))
-        built.car(car, "full", (2.8, 0, 0), math.radians(215))
-        built.car(car, "lod", (-2.8, 0, 0), math.radians(35))
-        add_flat(car["old"] + car["attach"], look, (-8.4, 0, 0), math.radians(35))
-        game = game_view(temp)
+        step = 5.6 * max(1.0, far * 0.82)
+        built.car(car, "full", (1.5 * step, 0, 0), math.radians(35))
+        built.car(car, "full", (0.5 * step, 0, 0), math.radians(215))
+        built.car(car, "lod", (-0.5 * step, 0, 0), math.radians(35))
+        add_flat(car["old"] + car["attach"], look, (-1.5 * step, 0, 0), math.radians(35))
+        game = game_view(temp, 24.0 * step / 5.6, 12.8 * step / 5.6)
         rows.append([game])
-        rows.append([old])
+        rows.append([old, close])
+        rows.append([flank])
         save(os.path.join(out, "%s.png" % car["name"]), rows)
         print("[art] sheet %s.png" % car["name"])
+    if not wanted or "lineup" in wanted:
+        lineup(built, data, out, temp)
+    if not wanted or "lineup-traffic" in wanted:
+        lineup_traffic(built, data, out, temp)
+    if not wanted or "lineup-police" in wanted:
+        lineup_police(built, data, out, temp)
+    for name, entries in PART_SHEETS.items():
+        if not wanted or name in wanted:
+            part_sheet(built, data, out, temp, name, entries)
+    upgraded(built, data, out, temp, [n for n in ("upgraded-1", "upgraded-2") if not wanted or n in wanted])
     if not only or only.startswith(("tire", "rim")):
         stage()
         look = looks({"paint": "#888888", "trim": "#222222", "accent": "#f7f1de"})
         for i, style in enumerate(spec["rims"]):
-            for level, y in (("full", 0.6), ("lod", -0.45)):
+            for level, y in (("player", 1.75), ("full", 0.78), ("lod", -0.19)):
                 at = ((i - 1.5) * 1.05, y, 0)
                 add_model(built.by_name["tire/%s/%s" % ("fat" if i == 2 else "standard", level)], look, at, math.radians(-62))
                 add_model(built.by_name["rim/%s/%s" % (style, level)], look, at, math.radians(-62))
-        save(os.path.join(out, "wheels.png"), [[shot(temp, (0, 0.8, 6.5), (0, 0.1, 0), 22, 1100, 520)]])
+        save(os.path.join(out, "wheels.png"), [[shot(temp, (0, 0.9, 7.0), (0, 0.75, 0), 26, 1100, 800)]])
         print("[art] sheet wheels.png")

@@ -47,11 +47,12 @@ export async function loadBytes({ fetch = globalThis.fetch, timeoutMs = LOAD_TIM
 }
 
 const GLB_MAGIC = 0x46546c67;
-// glTF component types: bytes per value and the DataView getter.
-const BYTE = [5120, 1, "getInt8"];
-const UNSIGNED_BYTE = [5121, 1, "getUint8"];
-const SHORT = [5122, 2, "getInt16"];
-const UNSIGNED_SHORT = [5123, 2, "getUint16"];
+// glTF component types and the array that reads them. Typed arrays read little-endian on every machine the game
+// runs on, and are far quicker than a DataView call per value.
+const BYTE = [5120, Int8Array];
+const UNSIGNED_BYTE = [5121, Uint8Array];
+const SHORT = [5122, Int16Array];
+const UNSIGNED_SHORT = [5123, Uint16Array];
 // Parts a node of a kind cannot do without; the others are left out when they have no triangles.
 const REQUIRED_PARTS = {
     body: ["paint", "glass", "trim", "dark"],
@@ -59,6 +60,9 @@ const REQUIRED_PARTS = {
     beacons: ["red", "blue"],
     tire: ["tire"],
     rim: ["rim"],
+    // Attachments carry whatever groups they need; upgrade parts are one dark mesh each.
+    part: [],
+    upgrade: ["dark"],
 };
 // Templates are shared by every car: in DEV (and in the tests) these methods throw, so a missing clone() shows up.
 const MUTATORS = ["setAttribute", "deleteAttribute", "setIndex", "addGroup", "clearGroups", "applyMatrix4", "applyQuaternion", "dispose"];
@@ -84,13 +88,17 @@ function readContainer(buffer) {
 }
 
 /** One accessor as an `Out` array, every value times `scale`. */
-function readAccessor({ json, view, binary }, index, [componentType, bytes, getter], components, Out, scale) {
+function readAccessor({ json, view, binary }, index, [componentType, Source], components, Out, scale) {
     const accessor = json.accessors[index];
     check(accessor?.componentType === componentType, "unexpected number format");
+    const bytes = Source.BYTES_PER_ELEMENT;
     const { byteOffset, byteStride = bytes * components } = json.bufferViews[accessor.bufferView];
-    const out = new Out(accessor.count * components);
-    for (let i = 0; i < accessor.count; i += 1) {
-        for (let c = 0; c < components; c += 1) out[i * components + c] = view[getter](binary + byteOffset + i * byteStride + c * bytes, true) * scale;
+    const step = byteStride / bytes;
+    const { count } = accessor;
+    const source = new Source(view.buffer, binary + byteOffset, count ? (count - 1) * step + components : 0);
+    const out = new Out(count * components);
+    for (let i = 0; i < count; i += 1) {
+        for (let c = 0; c < components; c += 1) out[i * components + c] = source[i * step + c] * scale;
     }
     return out;
 }
@@ -121,7 +129,7 @@ function readFile(data) {
     const file = readContainer(new Uint8Array(data).buffer);
     const nodes = new Map();
     for (const node of file.json.nodes) {
-        const { kind, anchors } = node.extras;
+        const { kind, anchors, builtIn } = node.extras;
         const entry = {};
         for (const primitive of file.json.meshes[node.mesh].primitives) entry[primitive.extras.part] = readGeometry(file, primitive, node.scale[0]);
         const missing = REQUIRED_PARTS[kind]?.find((part) => !entry[part]);
@@ -130,18 +138,22 @@ function readFile(data) {
             check(anchors, `${node.name}: missing anchors`);
             for (const point of Object.values(anchors)) Object.freeze(point);
             entry.anchors = Object.freeze(anchors);
+            // Parts of vehicleParts.js that this body brings itself.
+            if (builtIn) entry.builtIn = Object.freeze(builtIn);
         }
         nodes.set(node.name, Object.freeze(entry));
     }
     check(nodes.size > 0, "no models");
     for (const name of nodes.keys()) {
+        // Upgrade parts are only ever worn by the player's car, which has no far model.
+        if (name.startsWith("upgrade/")) continue;
         const stem = name.slice(0, name.lastIndexOf("/"));
         check(nodes.has(`${stem}/full`) && nodes.has(`${stem}/lod`), `${stem}: missing level`);
     }
     return nodes;
 }
 
-/** Accessors by body shape (`key` = body:length:width:height) and level ("full" | "lod"); null = not modelled. */
+/** Accessors by body shape (`key` = body:length:width:height) and level ("full" | "lod", wheels also "player"); null = not modelled. */
 function createStore(nodes, status) {
     const node = (name) => nodes.get(name) ?? null;
     return Object.freeze({
@@ -150,8 +162,13 @@ function createStore(nodes, status) {
         body: (key, level) => node(`body/${key}/${level}`),
         lights: (style, key, level) => node(`lights/${style}/${key}/${level}`),
         beacons: (style, key, level) => node(`beacons/${style}/${key}/${level}`),
-        tire: (style, level) => node(`tire/${style}/${level}`),
-        rim: (style, level) => node(`rim/${style}/${level}`),
+        /** An attachment (vehicleParts.js) fitted to this body: its material groups. */
+        part: (name, key, level) => node(`part/${name}/${key}/${level}`),
+        /** One upgrade part of the player's car (applyTuning). */
+        upgrade: (name, key) => node(`upgrade/${name}/${key}/full`),
+        // Wheels have a third level for the player's car; a file without it serves the full one.
+        tire: (style, level) => node(`tire/${style}/${level}`) ?? (level === "player" ? node(`tire/${style}/full`) : null),
+        rim: (style, level) => node(`rim/${style}/${level}`) ?? (level === "player" ? node(`rim/${style}/full`) : null),
     });
 }
 

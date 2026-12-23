@@ -172,7 +172,8 @@ export function createPlayerSystem({
 
         if (nitro) {
             player.nitro = Math.max(0, player.nitro - (dt * CONFIG.player.nitroBurn) / (model.perks?.nitroTime ?? 1));
-            spawnParticle(player.x - newFwdX * 2, player.z - newFwdZ * 2, currentLook(state).flame.color, 2);
+            const back = -playerCar.userData.parts.anchors.exhaustL[2];
+            spawnParticle(player.x - newFwdX * back, player.z - newFwdZ * back, currentLook(state).flame.color, 2);
         }
 
         // Drift scoring: only a real slide counts (slip above the drift angle at speed), proportional to the angle beyond it.
@@ -338,8 +339,8 @@ export function createPlayerSystem({
         if (!level || !state.running || !inRun(state.screen)) return;
         player.damageTimer = (player.damageTimer ?? 0) - dt;
         if (player.damageTimer > 0) return;
-        const model = CAR_MODELS[state.playerModelIndex];
-        const nose = model.length * 0.3;
+        // Over the hood of the car as built (its `hood` anchor).
+        const nose = playerCar.userData.parts.anchors.hood[2];
         const x = player.x + Math.sin(player.rotation) * nose;
         const z = player.z + Math.cos(player.rotation) * nose;
         if (level === 2) {

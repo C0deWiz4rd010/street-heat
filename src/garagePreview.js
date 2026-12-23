@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { mulberry32, withRandomSource } from "./core/rng.js";
-import { applyLook, createCar, replaceCarModel } from "./vehicles.js";
+import { applyLook, applyTuning, createCar, replaceCarModel } from "./vehicles.js";
 
 // Idle turning redraws the car at this rate; drag, stick and arrow keys redraw at once.
 const IDLE_STEP = 1 / 20;
@@ -142,7 +142,11 @@ function buildPreview({ renderer, element, sharedMaterials }, privately) {
         });
     }
 
+    /** Frames the bare car: the upgrade parts (the underglow hangs below the wheels) must not move it. */
     function frameCar() {
+        const tune = car.userData.parts.tune;
+        const holder = tune?.parent;
+        tune?.removeFromParent();
         car.rotation.y = 0;
         car.position.y = 0;
         const box = new THREE.Box3().setFromObject(car);
@@ -153,6 +157,7 @@ function buildPreview({ renderer, element, sharedMaterials }, privately) {
         const reach = Math.max((Math.max(size.x, size.z) * 1.05 + 1.5) * 1.4, 9.2) * Math.max(1, 1.3 / camera.aspect);
         camera.position.set(0, reach * 0.42 + size.y, reach * 0.9);
         camera.lookAt(0, size.y * 0.2, 0);
+        holder?.add(tune);
     }
 
     function setCar(model, look) {
@@ -173,6 +178,13 @@ function buildPreview({ renderer, element, sharedMaterials }, privately) {
         });
         if (changedModel) frameCar();
         dirty = true;
+    }
+
+    /** The bought upgrade parts, as the car carries them in the game (applyTuning is a no-op if unchanged). */
+    function setTuning(upgrades, neon) {
+        const before = car.userData.parts.tune;
+        privately(() => applyTuning(car, upgrades, neon));
+        if (car.userData.parts.tune !== before) dirty = true;
     }
 
     /** The element's box in CSS pixels, and the layer sized to it in device pixels. */
@@ -222,10 +234,12 @@ function buildPreview({ renderer, element, sharedMaterials }, privately) {
 
     /**
      * Called every frame while the garage is open: follows the selected model and look and redraws the layer if
-     * something changed. `spin` (-1..1) is the right stick; `still` (reduced motion) stops the idle turning.
+     * something changed. `spin` (-1..1) is the right stick; `still` (reduced motion) stops the idle turning;
+     * `upgrades` and `neon` are the player's upgrade levels and underglow unlock.
      */
-    function update(dt, model, look, { spin = 0, still = false } = {}) {
+    function update(dt, model, look, { spin = 0, still = false, upgrades = null, neon = false } = {}) {
         setCar(model, look);
+        if (upgrades) setTuning(upgrades, neon);
         if (spin) turn(spin * dt * STICK_SPEED);
         else idle += dt;
         if (!still && !dragging && idle > IDLE_DELAY) {

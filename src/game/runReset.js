@@ -4,7 +4,7 @@ import { maxHealth } from "../economy.js";
 import { renderHud } from "../ui.js";
 import { resetNight } from "../systems/night.js";
 import { currentLook } from "../state.js";
-import { replaceCarModel } from "../vehicles.js";
+import { releaseFarModels, replaceCarModel } from "../vehicles.js";
 import { getDistrictAt } from "./queries.js";
 import { newRun } from "./run.js";
 import { newPopups } from "./feedback.js";
@@ -154,6 +154,7 @@ export function createRunReset(ctx) {
         systems.meshes.clearEntities(roadblocks);
         systems.meshes.clearEntities(hazards);
         systems.meshes.clearEntities(eventPickups);
+        releaseFarModels();
         effects.clear();
         // Every prop destroyed in the last run stands again (BUG-RESET1).
         world.restoreObstacles?.();

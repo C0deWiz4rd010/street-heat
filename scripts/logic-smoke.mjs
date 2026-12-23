@@ -1733,6 +1733,21 @@ describe("jobs on the runtime (Phase 6c: GP-DEAD-MISSIONS, GP-FAIL-1, GP-HOTDROP
             assert.deepEqual([state.mission.jobId, state.mission.isBoss, state.wanted.level], ["courier", false, 0]);
         }));
 
+    it("a restart frees the far models of traffic: their number stays bounded over 10 restarts", () =>
+        withGame(async (game) => {
+            const { farModelCount } = await import("../src/vehicles.js");
+            const counts = [];
+            for (let run = 0; run < 10; run += 1) {
+                game.runtime.startRun();
+                game.step(30, idle());
+                counts.push(farModelCount());
+            }
+            assert.ok(counts[0] > 0, "a run draws cars in their far form");
+            // Without the release the cache holds every colour of every run; with it only the cars of this one.
+            const perRun = 2 * game.runtime.entityCounts().traffic + 60;
+            assert.ok(counts.every((count) => count <= perRun), `far models per run: ${counts.join(", ")}`);
+        }));
+
     it("picking the running job again changes nothing; a failed job cannot be swapped for free", () =>
         withGame((game) => {
             const { runtime, state } = game;
@@ -9609,6 +9624,40 @@ describe("garage screen (Phase 7: UX-GARAGE, UX-R2, GPU-R11, PERF-R14, GPU-M3)",
         assert.equal(disposed, new Set(clones).size);
     });
 
+    it("the turntable shows the bought upgrades and keeps its framing (Phase 8b-2)", async () => {
+        const { setModels, parseModels } = await import("../src/render/models.js");
+        const { readModelFiles } = await import("./lib/headlessRuntime.mjs");
+        const files = await readModelFiles();
+        try {
+            for (const store of [parseModels(), parseModels(files)]) {
+                setModels(store);
+                const { preview, layers } = previewRig();
+                const look = resolveLook(DEFAULT_LOOK, []);
+                const show = (upgrades, neon = false) => preview.update(1 / 60, CAR_MODELS[0], look, { still: true, upgrades, neon });
+                const parts = () => preview.car.userData.parts.tune?.children.length ?? 0;
+                show({ engine: 0, grip: 0, nitro: 0, armor: 0 });
+                const height = preview.car.position.y;
+                assert.equal(parts(), 0);
+                const bare = layers();
+                const top = { engine: 3, grip: 1, nitro: 1, armor: 2 };
+                const before = Math.random;
+                show(top, true);
+                assert.equal(Math.random, before);
+                assert.equal(parts(), 8, "skirts, wing, posts, scoop, underglow, bumper");
+                assert.equal(layers(), bare + 1, "redrawn once");
+                show(top, true);
+                assert.equal(layers(), bare + 1, "nothing changed");
+                preview.update(1 / 60, CAR_MODELS[1], look, { still: true, upgrades: top });
+                preview.update(1 / 60, CAR_MODELS[0], look, { still: true, upgrades: top, neon: true });
+                assert.equal(parts(), 8, "after a car change too");
+                assert.equal(preview.car.position.y, height, "the underglow does not lift the car");
+                preview.dispose();
+            }
+        } finally {
+            setModels(parseModels());
+        }
+    });
+
     it("behind the garage the world is drawn at 30 fps as a backdrop", () =>
         withGame((game) => {
             const { runtime, post } = game;
@@ -10705,11 +10754,23 @@ describe("Blender models (Phase 8b-1: tools/blender, no Blender needed)", () => 
         }
     });
 
-    it("the files stay within 450 KB each and 900 KB together, gzipped", async () => {
+    it("the files stay within 650 KB each and 1400 KB together, gzipped", async () => {
         const { gzipSync } = await import("node:zlib");
         const sizes = Object.keys(manifest.outputs).map((file) => gzipSync(readFileSync(modelFile(file)), { level: 9 }).length);
-        for (const size of sizes) assert.ok(size <= 450 * 1024, `${size} bytes`);
-        assert.ok(sizes.reduce((a, b) => a + b, 0) <= 900 * 1024);
+        for (const size of sizes) assert.ok(size <= 650 * 1024, `${size} bytes`);
+        assert.ok(sizes.reduce((a, b) => a + b, 0) <= 1400 * 1024);
+    });
+
+    it("every shape of the size list has full and lod, lights and beacons, without exceptions (Phase 8b-2)", () => {
+        for (const shape of spec.shapes) {
+            for (const level of LEVELS) {
+                node(`body/${shape.key}/${level}`);
+                assert.ok(shape.lights.length > 0, shape.name);
+                for (const style of shape.lights) node(`lights/${style}/${shape.key}/${level}`);
+                for (const style of shape.beacons) node(`beacons/${style}/${shape.key}/${level}`);
+            }
+        }
+        assert.equal(pilots.length, spec.shapes.length, "every shape has a recipe");
     });
 
     it("every pilot car has full and lod, its lights, beacons, wheels and all anchors", () => {
@@ -10719,12 +10780,16 @@ describe("Blender models (Phase 8b-1: tools/blender, no Blender needed)", () => 
                 const body = node(`body/${shape.key}/${level}`);
                 assert.deepEqual(Object.keys(body.extras.anchors).sort(), anchors, shape.name);
                 for (const part of ["paint", "glass", "trim", "dark"]) assert.ok(body.primitives[part], `${shape.name} ${level}: ${part}`);
-                for (const style of shape.lights) assert.deepEqual(Object.keys(node(`lights/${style}/${shape.key}/${level}`).primitives), ["head", "tail"]);
+                // The near lamps bring their dark housings, the far ones are two quads.
+                const lampParts = level === "full" ? ["dark", "head", "tail"] : ["head", "tail"];
+                for (const style of shape.lights) assert.deepEqual(Object.keys(node(`lights/${style}/${shape.key}/${level}`).primitives), lampParts);
                 for (const style of shape.beacons) {
                     const beacon = node(`beacons/${style}/${shape.key}/${level}`);
                     assert.ok(beacon.primitives.red && beacon.primitives.blue, `${style} flashes red and blue`);
                 }
             }
+        }
+        for (const level of ["player", ...LEVELS]) {
             for (const style of Object.keys(spec.tires)) node(`tire/${style}/${level}`);
             for (const style of spec.rims) node(`rim/${style}/${level}`);
         }
@@ -10750,11 +10815,18 @@ describe("Blender models (Phase 8b-1: tools/blender, no Blender needed)", () => 
             near(low[2], -shape.length / 2, `${shape.name} rear`);
             near(high[2], shape.length / 2, `${shape.name} front`);
             near(low[1], -shape.height / 2, `${shape.name} bottom`);
-            // Width below the mirrors.
-            const [left, right] = reader.nodeBounds(body, ["paint"], (x, y) => y < shape.height / 2 - 0.1);
+            near(reader.nodeBounds(body, ["trim"])[1][1], shape.roofY + 0.035, `${shape.name} roof`);
+            // A bike is open: no flanks to measure, no fenders.
+            if (shape.wheels.length === 2) continue;
+            // Width below the mirrors and beside the wheels; over them the fenders reach out to the tyre's face.
+            const flank = (y) => y < shape.height / 2 - 0.1;
+            const atWheel = (z) => shape.wheels.some((wheel) => Math.abs(z - wheel.z) < wheel.radius + 0.32);
+            const [left, right] = reader.nodeBounds(body, ["paint"], (x, y, z) => flank(y) && !atWheel(z));
             near(left[0], -shape.width / 2, `${shape.name} left`);
             near(right[0], shape.width / 2, `${shape.name} right`);
-            near(reader.nodeBounds(body, ["trim"])[1][1], shape.roofY + 0.035, `${shape.name} roof`);
+            const tyreFace = Math.abs(shape.wheels[0].x) + shape.tyreWidth / 2;
+            const [fenderLeft, fenderRight] = reader.nodeBounds(body, ["paint"], (x, y, z) => flank(y) && atWheel(z));
+            for (const reach of [-fenderLeft[0], fenderRight[0]]) assert.ok(reach >= tyreFace - 0.005 && reach <= tyreFace + 0.03, `${shape.name} fender ${reach}, tyre face ${tyreFace}`);
         }
         for (const level of LEVELS) {
             for (const [style, size] of Object.entries(spec.tires)) {
@@ -10765,18 +10837,19 @@ describe("Blender models (Phase 8b-1: tools/blender, no Blender needed)", () => 
         }
     });
 
-    it("triangles per car with wheels stay within the budget (player 4000, NPC 2000 near and 500 far)", () => {
+    it("triangles per car with wheels stay within the budget (player 5500, NPC 3000 near and 650 far)", () => {
         const count = (name) => reader.triangleCount(node(name));
         for (const shape of pilots) {
             const player = shape.group === "player";
             const rims = player ? spec.rims : ["disc", "turbine"];
             const tires = player ? Object.keys(spec.tires) : ["standard"];
             for (const level of LEVELS) {
+                const wheel = player && level === "full" ? "player" : level;
                 const worst = count(`body/${shape.key}/${level}`)
                     + Math.max(...shape.lights.map((style) => count(`lights/${style}/${shape.key}/${level}`)))
                     + Math.max(0, ...shape.beacons.map((style) => count(`beacons/${style}/${shape.key}/${level}`)))
-                    + 4 * (Math.max(...rims.map((style) => count(`rim/${style}/${level}`))) + Math.max(...tires.map((style) => count(`tire/${style}/${level}`))));
-                const limit = level === "lod" ? 500 : player ? 4000 : 2000;
+                    + 4 * (Math.max(...rims.map((style) => count(`rim/${style}/${wheel}`))) + Math.max(...tires.map((style) => count(`tire/${style}/${wheel}`))));
+                const limit = level === "lod" ? 650 : player ? 5500 : 3000;
                 assert.ok(worst <= limit, `${shape.name} ${level}: ${worst} of ${limit}`);
             }
         }
@@ -10858,10 +10931,22 @@ describe("Blender model loader (Phase 8b-1: render/models.js)", () => {
                 for (const style of shape.lights) same(`lights/${style}/${shape.key}/${level}`, store.lights(style, shape.key, level));
                 for (const style of shape.beacons) same(`beacons/${style}/${shape.key}/${level}`, store.beacons(style, shape.key, level));
             }
+        }
+        for (const level of ["player", "full", "lod"]) {
             for (const style of Object.keys(spec.tires)) same(`tire/${style}/${level}`, store.tire(style, level));
             for (const style of spec.rims) same(`rim/${style}/${level}`, store.rim(style, level));
         }
         assert.equal(store.body("coupe:9:9:9", "full"), null, "a shape without a model falls back");
+    });
+
+    it("a file without the player's wheel level serves the full wheels to the player", () => {
+        const renamed = Buffer.from(files.traffic).toString("latin1").replaceAll('/player","scale"', '/playex","scale"');
+        const { store } = parse({ ...files, traffic: Buffer.from(renamed, "latin1") });
+        assert.equal(store.status.traffic, models.MODEL_LOADED);
+        for (const style of Object.keys(spec.tires)) assert.equal(store.tire(style, "player"), store.tire(style, "full"));
+        for (const style of spec.rims) assert.equal(store.rim(style, "player"), store.rim(style, "full"));
+        const whole = parse(files).store;
+        assert.notEqual(whole.rim("disc", "player"), whole.rim("disc", "full"));
     });
 
     it("templates are immutable, their clones are not", () => {
@@ -11073,6 +11158,23 @@ describe("anchors and pilot models in the car builder (Phase 8b-1 steps 7 and 8)
         }
     });
 
+    it("model wheels sit further in with their outer face away from the car; box wheels stay where they were", () => {
+        const spots = data.wheelLayout(data.archetypeFor(CAR_MODELS[0]), CAR_MODELS[0].width, CAR_MODELS[0].length);
+        const modelled = createCar(CAR_MODELS[0], builderMaterials, { player: true }).userData.parts.wheels;
+        const boxed = createCar(CAR_MODELS[0], builderMaterials, { player: true, models: false }).userData.parts.wheels;
+        spots.forEach((spot, index) => {
+            const side = Math.sign(spot.x);
+            assert.ok(Math.abs(modelled[index].pivot.position.x - (spot.x - side * data.MODEL_WHEEL_INSET)) < 1e-9);
+            assert.equal(boxed[index].pivot.position.x, spot.x);
+            assert.equal(modelled[index].mesh.rotation.y, side < 0 ? Math.PI : 0);
+        });
+        // The NPCs' merged wheels: no rim vertex faces the middle of the car.
+        const npc = createCar(painted(data.POLICE_LOOKS.patrol[0]), builderMaterials, { police: true }).userData.parts.wheelsMesh.geometry;
+        const { start, count } = npc.groups[1];
+        const position = npc.getAttribute("position");
+        for (let i = start; i < start + count; i += 1) assert.ok(Math.abs(position.getX(npc.index.getX(i))) > 0.9);
+    });
+
     it("the baked shading reaches the car weakened by one constant, lights and glass stay white", () => {
         const car = createCar(CAR_MODELS[0], builderMaterials, { player: true });
         const { paint, glass, tail } = car.userData.parts.meshes;
@@ -11120,7 +11222,7 @@ describe("anchors and pilot models in the car builder (Phase 8b-1 steps 7 and 8)
             const car = createCar(painted(model), builderMaterials, { player: true });
             vehicles.applyTuning(car, { engine: 3, grip: 1, nitro: 1, armor: 2 }, true);
             // The underglow plane is light on the road, not a part.
-            const bars = car.userData.parts.tune.children.filter((node) => node.geometry.type === "BoxGeometry");
+            const bars = car.userData.parts.tune.children.filter((node) => node.geometry.type !== "PlaneGeometry");
             assert.equal(bars.length, 7);
             const pieces = bars.map((node, i) => (node.updateMatrix(), { name: `bar${i}`, geometry: node.geometry, matrix: node.matrix }));
             assert.deepEqual(gaps.floatingPieces(THREE_LIB, surfaces, pieces), [], `${model.name}: upgrades`);
@@ -11132,19 +11234,303 @@ describe("anchors and pilot models in the car builder (Phase 8b-1 steps 7 and 8)
         assert.equal(gaps.floatingPieces(THREE_LIB, [comet.paint, comet.dark], wing).length, 3);
     });
 
-    it("model cars in the game stay within the triangle budgets (player 4000, NPC 2000 near and 500 far)", () => {
+    it("every attachment and upgrade part has a model fitted to its body: no gap over 5 cm, not buried, no glass cut (Phase 8b-2)", async () => {
+        const { attachmentCases } = await import("./lib/attachmentCases.mjs");
+        const players = new Set(CAR_MODELS.map(keyOf));
+        const UPGRADES = ["skirtL", "skirtR", "wing", "postL", "postR", "scoop", "bumper"];
+        const problems = [];
+        let checked = 0;
+        const check = (label, body, node, supports = []) => {
+            if (!node) return problems.push(`${label}: no model part`);
+            checked += 1;
+            const surfaces = Object.entries(body).filter(([name]) => name !== "anchors" && name !== "builtIn").map(([, geometry]) => geometry);
+            const geometries = Object.values(node);
+            const loose = geometries.flatMap((geometry) => gaps.looseParts(THREE_LIB, geometry)).map((geometry, i) => ({ name: `piece${i}`, geometry }));
+            const floating = gaps.floatingPieces(THREE_LIB, [...surfaces, ...supports], loose);
+            if (floating.length) problems.push(`${label}: floats ${floating.map((piece) => piece.gap).join(", ")}`);
+            const seen = gaps.visibleShare(THREE_LIB, surfaces, geometries);
+            if (seen < 0.25) problems.push(`${label}: buried, ${seen.toFixed(2)} of it visible`);
+            const cuts = body.glass ? gaps.glassCuts(THREE_LIB, body.glass, geometries) : 0;
+            if (cuts) problems.push(`${label}: ${cuts} faces cut glass`);
+        };
+        for (const { key, parts: names, label } of attachmentCases(data, CAR_MODELS)) {
+            for (const level of ["full", "lod"]) {
+                const body = store.body(key, level);
+                for (const name of names) if (!body.builtIn?.includes(name)) check(`${label} ${name} ${level}`, body, store.part(name, key, level));
+            }
+            if (!players.has(key)) continue;
+            // The wing stands on its posts.
+            const posts = ["postL", "postR"].flatMap((name) => Object.values(store.upgrade(name, key) ?? {}));
+            for (const name of UPGRADES) check(`${label} upgrade ${name}`, store.body(key, "full"), store.upgrade(name, key), name === "wing" ? posts : []);
+        }
+        assert.deepEqual(problems, []);
+        assert.ok(checked > 200, `${checked} parts checked`);
+        // The measures themselves: a box inside the body is buried, one through the windscreen cuts it.
+        const comet = store.body(keyOf(CAR_MODELS[0]), "full");
+        const hidden = new THREE_LIB.BoxGeometry(0.2, 0.05, 0.2).translate(0, comet.anchors.hood[1] - 0.12, 0);
+        assert.ok(gaps.visibleShare(THREE_LIB, [comet.paint, comet.glass, comet.trim, comet.dark], [hidden]) < 0.25);
+        comet.glass.computeBoundingBox();
+        const pane = comet.glass.boundingBox;
+        const through = new THREE_LIB.BoxGeometry(0.1, pane.max.y - pane.min.y, pane.max.z - pane.min.z).translate(0, (pane.max.y + pane.min.y) / 2, (pane.max.z + pane.min.z) / 2);
+        assert.ok(gaps.glassCuts(THREE_LIB, comet.glass, [through]) > 0);
+    });
+
+    it("the game puts the fitted parts on the car: same meshes, draws and game random numbers as the box parts (Phase 8b-2)", () => {
+        // A feature adds exactly the model part's triangles.
+        const comet = { ...CAR_MODELS[0], features: ["roofRack"] };
+        const archetype = data.archetypeFor(comet);
+        const count = (entry, group) => (entry[group]?.index.count ?? 0);
+        for (const level of ["full", "lod"]) {
+            const dressed = vehicles.staticGeometry(comet, archetype, store, level);
+            const bare = vehicles.staticGeometry({ ...comet, features: [] }, archetype, store, level);
+            for (const [group, geometry] of Object.entries(store.part("roofRack", keyOf(comet), level))) {
+                assert.equal(count(dressed, group) - count(bare, group), geometry.index.count, `${level} ${group}`);
+            }
+        }
+        /** Calls of the game's random stream while `run` works. */
+        const draws = (run) => {
+            const original = Math.random;
+            let calls = 0;
+            Math.random = () => (calls += 1, original());
+            try {
+                run();
+            } finally {
+                Math.random = original;
+            }
+            return calls;
+        };
+        for (const model of CAR_MODELS) {
+            for (const level of [0, 1, 2, 3, 4]) {
+                const upgrades = { engine: level, grip: level, nitro: level, armor: level };
+                const boxed = createCar(model, builderMaterials, { player: true, models: false });
+                const modelled = createCar(model, builderMaterials, { player: true });
+                const boxDraws = draws(() => vehicles.applyTuning(boxed, upgrades, false));
+                const modelDraws = draws(() => vehicles.applyTuning(modelled, upgrades, false));
+                const label = `${model.name} at level ${level}`;
+                assert.equal(modelDraws, boxDraws, label);
+                assert.equal(modelled.userData.parts.tune.children.length, boxed.userData.parts.tune.children.length, label);
+                assert.equal(vehicles.countCarDraws(modelled), vehicles.countCarDraws(boxed), label);
+                for (const mesh of modelled.userData.parts.tune.children) {
+                    assert.notEqual(mesh.geometry.type, "BoxGeometry", label);
+                    if (mesh.material.vertexColors) assert.ok(mesh.geometry.getAttribute("color"), label);
+                }
+                assert.ok(triangles(modelled) <= 5500, `${label}: ${triangles(modelled)}`);
+            }
+        }
+    });
+
+    it("all ten player cars come from a model and carry their own features and upgrades without gaps (Phase 8b-2)", () => {
+        for (const model of CAR_MODELS) {
+            const body = store.body(keyOf(model), "full");
+            assert.ok(body && store.body(keyOf(model), "lod"), `${model.name}: full and lod`);
+            const surfaces = Object.entries(body).filter(([name]) => name !== "anchors" && name !== "builtIn").map(([, geometry]) => geometry);
+            const variants = data.SHOWCASE_OVERRIDES.filter((entry) => CAR_MODELS[entry.base] === model).flatMap((entry) => entry.model.features);
+            // Race rivals put their own features on any player body.
+            const rivals = data.RIVAL_STYLES.flatMap((style) => style.features);
+            for (const feature of new Set([...(model.features ?? []), ...variants, ...rivals])) {
+                if (body.builtIn?.includes(feature)) continue;
+                const pieces = Object.entries(store.part(feature, keyOf(model), "full")).map(([name, geometry]) => ({ name, geometry }))
+                    .flatMap(({ name, geometry }) => gaps.looseParts(THREE_LIB, geometry).map((piece, i) => ({ name: `${name}${i}`, geometry: piece })));
+                assert.deepEqual(gaps.floatingPieces(THREE_LIB, surfaces, pieces), [], `${model.name}: ${feature}`);
+            }
+            const car = createCar(model, builderMaterials, { player: true });
+            assert.ok(car.userData.parts.models, `${model.name}: from the model`);
+            vehicles.applyTuning(car, { engine: 3, grip: 1, nitro: 1, armor: 2 }, true);
+            const bars = car.userData.parts.tune.children.filter((node) => node.geometry.type !== "PlaneGeometry");
+            const pieces = bars.map((node, i) => (node.updateMatrix(), { name: `bar${i}`, geometry: node.geometry, matrix: node.matrix }));
+            assert.deepEqual(gaps.floatingPieces(THREE_LIB, surfaces, pieces), [], `${model.name}: upgrades`);
+            assert.ok(triangles(car) <= 5500, `${model.name}: ${triangles(car)} fully upgraded`);
+        }
+    });
+
+    it("every player car in every rival look stays within 5500 triangles (Phase 8b-2)", () => {
+        for (const model of CAR_MODELS) {
+            assert.ok(triangles(createCar(model, builderMaterials, { player: true })) <= 5500, model.name);
+            for (const style of data.RIVAL_STYLES) {
+                const rival = createCar(painted({ ...model, ...style }), builderMaterials, {});
+                assert.ok(triangles(rival) <= 5500, `${model.name} as ${style.name}: ${triangles(rival)}`);
+            }
+        }
+    });
+
+    it("every traffic type comes from a model, within budget, with no more draws than its box car (Phase 8b-2)", () => {
+        const draws = (car) => vehicles.countCarDraws(car);
+        for (const [type, entry] of Object.entries(data.CIVILIAN_TYPES)) {
+            const dressings = [null, ...entry.accessories].flatMap((accessory) => (entry.lights ?? ["default"]).map((lights) => [accessory, lights]));
+            for (const [accessory, lights] of dressings) {
+                const model = painted({ ...entry, lights, features: [...(entry.features ?? []), ...(accessory ? [accessory] : [])] });
+                const label = `${type} ${accessory ?? ""} ${lights}`;
+                const near = createCar(model, builderMaterials, {});
+                const far = createCar(model, builderMaterials, { lod: "low" });
+                assert.ok(near.userData.parts.models && far.userData.parts.models, `${label}: from the model`);
+                assert.ok(triangles(near) <= 3000, `${label}: ${triangles(near)} near`);
+                assert.ok(triangles(far) <= 650, `${label}: ${triangles(far)} far`);
+                assert.ok(draws(near) <= draws(createCar(model, builderMaterials, { models: false })), `${label}: draws near`);
+                assert.ok(draws(far) <= draws(createCar(model, builderMaterials, { models: false, lod: "low" })), `${label}: draws far`);
+            }
+        }
+    });
+
+    it("the upgrade wing keeps clear of the stock wing on every player car (Phase 8b-2)", () => {
+        let checked = 0;
+        const bounds = (geometry) => (geometry.computeBoundingBox(), geometry.boundingBox);
+        for (const model of CAR_MODELS) {
+            const archetype = data.archetypeFor(model);
+            const stock = [...archetype.features, ...(model.features ?? [])].filter((name) => name === "spoiler" || name === "spoilerGT");
+            for (const name of stock) {
+                const blade = bounds(store.upgrade("wing", keyOf(model)).dark.clone());
+                for (const geometry of Object.values(store.part(name, keyOf(model), "full"))) {
+                    for (const piece of gaps.looseParts(THREE_LIB, geometry)) assert.ok(!blade.intersectsBox(bounds(piece)), `${model.name}: ${name}`);
+                }
+                checked += 1;
+            }
+        }
+        assert.ok(checked >= 2, `${checked} stock wings checked`);
+    });
+
+    it("every shape with every attachment, light and police look yields coloured geometry from the models (Phase 8b-2)", async () => {
+        const { attachmentCases } = await import("./lib/attachmentCases.mjs");
+        const errors = [];
+        const original = console.error;
+        console.error = (...args) => errors.push(args.join(" "));
+        const inspect = (car, label) => {
+            assert.ok(car.userData.parts.models, `${label}: from the model`);
+            car.traverse((node) => {
+                if (!node.isMesh) return;
+                assert.ok(node.geometry.getAttribute("position")?.count > 0, `${label}: empty geometry`);
+                if ([node.material].flat().some((material) => material.vertexColors)) assert.ok(node.geometry.getAttribute("color"), `${label}: colour`);
+            });
+        };
+        try {
+            for (const { model, archetype, parts: names, label } of attachmentCases(data, CAR_MODELS)) {
+                const features = [...names].filter((name) => !archetype.features.includes(name));
+                for (const lights of parts.LIGHT_STYLE_NAMES) {
+                    for (const name of [null, ...features]) {
+                        const dressed = painted({ ...model, lights, features: name ? [name] : [] });
+                        inspect(createCar(dressed, builderMaterials, {}), `${label} ${name} ${lights} full`);
+                        inspect(createCar(dressed, builderMaterials, { lod: "low" }), `${label} ${name} ${lights} low`);
+                    }
+                }
+            }
+            for (const look of Object.values(data.POLICE_LOOKS).flat()) {
+                const model = painted({ ...look, features: look.features ?? [] });
+                const options = { police: true, lightbar: look.lightbar, hidden: look.hidden };
+                inspect(createCar(model, builderMaterials, options), `${look.name} full`);
+                inspect(createCar(model, builderMaterials, { ...options, lod: "low" }), `${look.name} low`);
+            }
+        } finally {
+            console.error = original;
+        }
+        assert.deepEqual(errors, []);
+    });
+
+    it("swapping the car disposes every upgrade geometry of the old one (Phase 8b-2)", () => {
+        const car = createCar(CAR_MODELS[0], builderMaterials, { player: true });
+        vehicles.applyTuning(car, { engine: 3, grip: 1, nitro: 1, armor: 2 }, true);
+        const meshes = car.userData.parts.tune.children;
+        let disposed = 0;
+        for (const mesh of meshes) mesh.geometry.addEventListener("dispose", () => (disposed += 1));
+        vehicles.replaceCarModel(car, CAR_MODELS[1], builderMaterials);
+        assert.equal(disposed, meshes.length);
+    });
+
+    it("parts a model brings itself are not added as boxes on top of it (Phase 8b-2)", () => {
+        let checked = 0;
+        for (const [type, entry] of Object.entries(data.CIVILIAN_TYPES)) {
+            const archetype = data.archetypeFor(entry);
+            const body = store.body(keyOf(entry), "full");
+            for (const name of body.builtIn ?? []) {
+                if (![...archetype.features, ...(entry.features ?? [])].includes(name)) continue;
+                checked += 1;
+                const model = { ...entry, lights: "default", features: entry.features ?? [] };
+                const built = vehicles.staticGeometry(model, archetype, store, "full");
+                // The same shape without the feature: the model's geometry is all there is.
+                const bare = vehicles.staticGeometry(model, { ...archetype, features: archetype.features.filter((f) => f !== name) }, store, "full");
+                for (const group of ["paint", "dark", "accent", "head"]) assert.equal(built[group]?.index.count, bare[group]?.index.count, `${type} ${name}: ${group}`);
+            }
+        }
+        assert.ok(checked >= 6, `${checked} built-in parts checked`);
+    });
+
+    it("no accessory of the traffic floats more than 5 cm over its model (Phase 8b-2)", () => {
+        for (const [type, entry] of Object.entries(data.CIVILIAN_TYPES)) {
+            const body = store.body(keyOf(entry), "full");
+            const surfaces = Object.entries(body).filter(([name]) => name !== "anchors" && name !== "builtIn").map(([, geometry]) => geometry);
+            const extras = [...entry.accessories, ...(entry.features ?? []).filter((name) => !body.builtIn?.includes(name))];
+            for (const feature of extras) {
+                const pieces = Object.entries(store.part(feature, keyOf(entry), "full")).map(([name, geometry]) => ({ name, geometry }))
+                    .flatMap(({ name, geometry }) => gaps.looseParts(THREE_LIB, geometry).map((piece, i) => ({ name: `${name}${i}`, geometry: piece })));
+                assert.deepEqual(gaps.floatingPieces(THREE_LIB, surfaces, pieces), [], `${type}: ${feature}`);
+            }
+        }
+    });
+
+    it("every police unit comes from a model, within budget, with no more draws than its box car (Phase 8b-2)", () => {
+        const draws = (car) => vehicles.countCarDraws(car);
+        for (const look of Object.values(data.POLICE_LOOKS).flat()) {
+            const model = painted({ ...look, features: look.features ?? [] });
+            const options = { police: true, lightbar: look.lightbar, hidden: look.hidden };
+            const near = createCar(model, builderMaterials, options);
+            const far = createCar(model, builderMaterials, { ...options, lod: "low" });
+            assert.ok(near.userData.parts.models && far.userData.parts.models, `${look.name}: from the model`);
+            assert.ok(triangles(near) <= 3000, `${look.name}: ${triangles(near)} near`);
+            assert.ok(triangles(far) <= 650, `${look.name}: ${triangles(far)} far`);
+            assert.ok(draws(near) <= draws(createCar(model, builderMaterials, { ...options, models: false })), `${look.name}: draws near`);
+            assert.ok(draws(far) <= draws(createCar(model, builderMaterials, { ...options, models: false, lod: "low" })), `${look.name}: draws far`);
+            // Push bar, roof rack, armour, steps and rider belong to the body; the patrol cars' door panels and the
+            // Interceptor's wing are still added by the game.
+            const body = store.body(keyOf(look), "full");
+            const added = [...data.archetypeFor(look).features, ...(look.features ?? [])].filter((name) => !body.builtIn?.includes(name));
+            assert.deepEqual(added.filter((name) => !["doorPanels", "spoiler"].includes(name)), [], look.name);
+        }
+    });
+
+    it("the unmarked car gives nothing away: no higher than the sedan, its lamps inside the body (Phase 8b-2)", () => {
+        const look = data.POLICE_LOOKS.unmarked[0];
+        const sedan = data.CIVILIAN_TYPES.sedan;
+        const top = (key, names) => Math.max(...names.map((name) => {
+            const geometry = store.body(key, "full")[name];
+            geometry.computeBoundingBox();
+            return geometry.boundingBox.max.y;
+        }));
+        // Roof and paint: nothing on top of it that a sedan does not have (heights differ by 2 cm).
+        for (const part of ["trim", "paint"]) assert.ok(top(keyOf(look), [part]) <= top(keyOf(sedan), [part]) + 0.01, part);
+        const roof = top(keyOf(look), ["trim"]);
+        const beacons = store.beacons("grille", keyOf(look), "full");
+        for (const geometry of [beacons.red, beacons.blue]) {
+            geometry.computeBoundingBox();
+            const { min, max } = geometry.boundingBox;
+            assert.ok(max.y < roof - 0.05 && max.z <= look.length / 2 + 0.05 && min.z >= -look.length / 2, "lamps inside the outline");
+        }
+        const car = createCar(painted(look), builderMaterials, { police: true, lightbar: "grille", hidden: true });
+        assert.ok(car.userData.parts.beacons.every((mesh) => !mesh.visible), "dark until the chase");
+    });
+
+    it("every job and boss vehicle is built from a modelled shape (Phase 8b-2)", () => {
+        for (const [name, model] of Object.entries(data.MISSION_VEHICLES)) {
+            const near = createCar(model, builderMaterials, { bodyColor: model.color, trimColor: model.trim });
+            const far = createCar(model, builderMaterials, { bodyColor: model.color, trimColor: model.trim, lod: "low" });
+            assert.ok(near.userData.parts.models && far.userData.parts.models, `${name}: from the model`);
+            const player = CAR_MODELS.some((entry) => keyOf(entry) === keyOf(model));
+            assert.ok(triangles(near) <= (player ? 5500 : 3000), `${name}: ${triangles(near)} near`);
+            assert.ok(triangles(far) <= 650, `${name}: ${triangles(far)} far`);
+        }
+    });
+
+    it("model cars in the game stay within the triangle budgets (player and rival 5500, NPC 3000 near and 650 far)", () => {
         const player = createCar({ ...CAR_MODELS[0], ...data.RIVAL_STYLES[0] }, builderMaterials, { player: true });
-        assert.ok(triangles(player) <= 4000, `player ${triangles(player)}`);
-        // Race rivals are NPCs on a player shape: box bodies until 8b-2 brings NPC models of those shapes.
+        assert.ok(triangles(player) <= 5500, `player ${triangles(player)}`);
+        // Race rivals are NPCs on a player shape: they wear the player's model, with the NPC wheels.
         for (const style of data.RIVAL_STYLES) {
             const rival = createCar(painted({ ...CAR_MODELS[0], ...style }), builderMaterials, {});
-            assert.ok(triangles(rival) <= 2000, `${style.name}: ${triangles(rival)} near`);
+            assert.ok(rival.userData.parts.models, `${style.name}: from the model`);
+            assert.ok(triangles(rival) <= 5500, `${style.name}: ${triangles(rival)} near`);
         }
         for (const { model, options } of cars.slice(1)) {
             const near = triangles(createCar(painted(model), builderMaterials, options));
             const far = triangles(createCar(painted(model), builderMaterials, { ...options, lod: "low" }));
-            assert.ok(near > 1000 && near <= 2000, `${model.name}: ${near} near`);
-            assert.ok(far <= 500, `${model.name}: ${far} far`);
+            assert.ok(near > 1000 && near <= 3000, `${model.name}: ${near} near`);
+            assert.ok(far <= 650, `${model.name}: ${far} far`);
         }
     });
 

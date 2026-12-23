@@ -8,6 +8,7 @@ import { createInitialState, currentLook } from "./state.js";
 import { inRun } from "./core/screens.js";
 import { installSafeCompile } from "./core/safeCompile.js";
 import { createGameRuntime } from "./systems.js";
+import { NEON_UNLOCK } from "./game/vehicleVisuals.js";
 import { closeModal, closeTopModal, createResultsPress, isCounting, mountHud, openModal, renderControls, skipCount, topModalPanel } from "./ui.js";
 import { setInputDevice } from "./inputGlyphs.js";
 import { fullscreenSupported, soundHintVisible, toggleFullscreen, watchTouchMode } from "./ui/shell.js";
@@ -381,6 +382,7 @@ async function boot() {
     if (import.meta.env.DEV && new URLSearchParams(location.search).has("gallery")) {
         import("./gallery.js").then(({ createGallery }) => {
             gallery = createGallery({ renderer, sharedMaterials });
+            window.__street.gallery = gallery;
             document.getElementById("app").style.display = "none";
         });
     }
@@ -413,7 +415,8 @@ async function boot() {
         state.tip = onboarding.update(state, dt);
         // Before the world frame, which copies the preview layer into the canvas.
         if (state.screen === "garage") {
-            garagePreview.update(dt, CAR_MODELS[state.playerModelIndex], currentLook(state), { spin: input.lookX, still: settings.values.reducedMotion });
+            const neon = state.unlocks.includes(NEON_UNLOCK);
+            garagePreview.update(dt, CAR_MODELS[state.playerModelIndex], currentLook(state), { spin: input.lookX, still: settings.values.reducedMotion, upgrades: state.upgrades, neon });
         } else garagePreview.release();
         runtime.update(dt, activeInput);
         setHidden(ui.soundHint, !soundHintVisible(state.screen, audio.state, settings.values.muted));

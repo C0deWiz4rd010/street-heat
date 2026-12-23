@@ -75,13 +75,24 @@ class Mesh:
             self.tris = [(part, (p[0], p[2], p[1]), extra, shade) for part, p, extra, shade in self.tris]
         return self
 
+    def turned(self):
+        """Half a turn about the y axis (a left-hand wheel: the outer face toward -x)."""
+        out = Mesh()
+        out.tris = [(part, tuple((-q[0], q[1], -q[2]) for q in p), extra, shade) for part, p, extra, shade in self.tris]
+        return out
+
+    def scaled(self, factor):
+        out = Mesh()
+        out.tris = [(part, tuple(mul(q, factor) for q in p), extra, shade) for part, p, extra, shade in self.tris]
+        return out
+
     def moved(self, offset):
         out = Mesh()
         out.tris = [(part, tuple(add(q, offset) for q in p), extra, shade) for part, p, extra, shade in self.tris]
         return out
 
     def corner_normals(self):
-        """One normal per triangle corner."""
+        """One normal per triangle corner, weighted towards the biggest faces around it."""
         faces = [cross(sub(p[1], p[0]), sub(p[2], p[0])) for _, p, _, _ in self.tris]
         units = [norm(n) for n in faces]
         at = {}
@@ -95,7 +106,8 @@ class Mesh:
                 total = (0.0, 0.0, 0.0)
                 for j in at[(part, round(q[0], 4), round(q[1], 4), round(q[2], 4))]:
                     if dot(units[i], units[j]) > SMOOTH_COS:
-                        total = add(total, faces[j])
+                        # By area squared: big panels stay flat like sheet metal, the narrow faces roll off.
+                        total = add(total, mul(faces[j], length(faces[j])))
                 corners.append(norm(total))
             out.append(corners)
         return out
@@ -110,8 +122,14 @@ def loft(rings, part_of, cap_part, closed_ends=True):
         for i in range(count):
             j = (i + 1) % count
             name, shade = part_of(g, i)
-            mesh.tri(name, a[i], a[j], b[j], shade=shade)
-            mesh.tri(name, a[i], b[j], b[i], shade=shade)
+            # Split a bent quad along its shorter diagonal: fewer creases where the body swells. The tolerance
+            # keeps flat quads (and so the two sides of a car) on one choice.
+            if length(sub(b[j], a[i])) <= length(sub(b[i], a[j])) + 1e-6:
+                mesh.tri(name, a[i], a[j], b[j], shade=shade)
+                mesh.tri(name, a[i], b[j], b[i], shade=shade)
+            else:
+                mesh.tri(name, a[i], a[j], b[i], shade=shade)
+                mesh.tri(name, a[j], b[j], b[i], shade=shade)
     if closed_ends:
         for ring, flip in ((rings[0], True), (rings[-1], False)):
             centre = mul((sum(p[0] for p in ring), sum(p[1] for p in ring), sum(p[2] for p in ring)), 1 / count)
@@ -137,7 +155,7 @@ def hexa(part, bottom, top, extra=False, shade=1.0, skip=()):
     if skip:
         keep = Mesh()
         centre = mul(tuple(sum(p[k] for p in bottom + top) for k in range(3)), 1 / 8)
-        directions = {"bottom": (0, -1, 0), "top": (0, 1, 0), "back": (0, 0, -1), "front": (0, 0, 1)}
+        directions = {"bottom": (0, -1, 0), "top": (0, 1, 0), "back": (0, 0, -1), "front": (0, 0, 1), "left": (-1, 0, 0), "right": (1, 0, 0)}
         for tri in mesh.tris:
             a, b, c = tri[1]
             n = norm(cross(sub(b, a), sub(c, a)))

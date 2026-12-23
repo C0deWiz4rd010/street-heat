@@ -7,13 +7,22 @@ THE CONTRACT between Blender and the game (the reader in the game and scripts/li
   version   asset.extras.contract = CONTRACT
   nodes     one node with one mesh per model and level, all listed in scene 0, placed at the origin:
               body/<shape key>/<level>              parts paint glass trim dark accent glow strip
-              lights/<style>/<shape key>/<level>    parts head tail (with the thin light strips of Phase 8)
+              lights/<style>/<shape key>/<level>    parts head tail (with the thin light strips of Phase 8) and dark
+                                                    (the lamp housings, near level only)
               beacons/<style>/<shape key>/<level>   parts base red blue
-              tire/<style>/<level>                  part tire, axle along x, centred (also the brake disc)
-              rim/<style>/<level>                   part rim, axle along x, centred, same on both sides
-            <shape key> = body:length:width:height as in the game data; <level> = full | lod.
+              part/<name>/<shape key>/<level>       an attachment of vehicleParts.js, fitted to that body, in the body's
+                                                    coordinates; parts paint trim dark accent head glow
+              upgrade/<name>/<shape key>/full       one upgrade part of the player's car (applyTuning), part dark:
+                                                    skirtL skirtR wing postL postR scoop bumper
+              tire/<style>/<level>                  part tire, axle along x, centred; no inner side
+              rim/<style>/<level>                   part rim, axle along x, centred: only the outer face, toward +x
+                                                    (with the brake disc). The game turns left wheels round.
+            <shape key> = body:length:width:height as in the game data; <level> = full | lod; wheels also have "player" (optional for the
+            reader, which falls back to full).
             A part without triangles is left out.
-  extras    node.extras = {kind, level, name, key?, style?, anchors?}; anchors (body nodes, metres, not scaled):
+            (upgrade nodes have no lod.)
+  extras    node.extras = {kind, level, name, key?, style?, anchors?, builtIn?}; builtIn (body nodes) names the parts
+            of vehicleParts.js the body already has, so the game adds no boxes for them; anchors (body nodes, metres, not scaled):
             roof hood tail frontBumper rearBumper sideL sideR lightbar exhaustL exhaustR trailL trailR -> [x, y, z]
             primitive.extras = {part}
   vertices  POSITION   int16 x3, not normalised, stride 8; node.scale = 1 / 2048 turns it into metres

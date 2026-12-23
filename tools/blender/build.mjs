@@ -82,6 +82,13 @@ function parseArgs(argv) {
 /** The files to build: all of them, or the one that holds `only` (a shape name; wheels live in traffic.glb). */
 export function filesFor(spec, only) {
     if (!only) return ["cars", "traffic"];
+    // Several names at once build every file one of them is in (contact sheets of a batch).
+    if (only.includes(",")) return [...new Set(only.split(",").flatMap((name) => filesFor(spec, name)))].sort();
+    // The line-ups of all player cars and of the traffic (sheets of their own).
+    if (only === "lineup") return ["cars"];
+    if (only === "lineup-traffic" || only === "lineup-police") return ["traffic"];
+    // Sheet variants of a shape that carries other parts.
+    if (only === "newsVan" || only === "taxi" || only === "cruiser") return ["traffic"];
     const pilots = spec.shapes.filter((entry) => PILOTS.includes(entry.name));
     const shape = pilots.find((entry) => entry.name === only);
     if (shape) return [shape.file];
@@ -89,6 +96,8 @@ export function filesFor(spec, only) {
     const lamps = pilots.find((entry) => only.startsWith("lights-") && only.endsWith(`-${entry.name}`));
     if (lamps) return [lamps.file];
     if (/^(tire|rim|beacons)-/.test(only)) return ["traffic"];
+    // Sheets of the attachment groups and of the fully upgraded player cars.
+    if (only.startsWith("parts-") || only.startsWith("upgraded")) return ["cars", "traffic"];
     fail(`unknown model "${only}" (built so far: ${PILOTS.join(", ")}, tire-*, rim-*, beacons-*, lights-*)`);
 }
 
@@ -108,7 +117,7 @@ async function main() {
         if (args.sheet && !args.check) {
             const { writeSheetData } = await import("./lib/sheetData.mjs");
             const sheetData = path.join(temp, "sheet.json");
-            writeSheetData(sheetData);
+            await writeSheetData(sheetData);
             const sheetDir = path.join(TOOL_DIR, "out");
             mkdirSync(sheetDir, { recursive: true });
             script.push("--sheet", sheetDir, "--sheet-data", sheetData);

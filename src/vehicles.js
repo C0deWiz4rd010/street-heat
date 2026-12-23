@@ -1,8 +1,7 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
-import { CAR_MODELS } from "./config.js";
 import { FINISHES, lookKey } from "./data/looks.js";
-import { GLASS_COLOR, archetypeFor, archetypeId, sideContour, wheelLayout } from "./data/vehicles.js";
+import { GLASS_COLOR, archetypeFor, archetypeId, modelWheelLayout, sideContour, wheelLayout } from "./data/vehicles.js";
 import { LIGHT_STYLES, PARTS, RIM_STYLES, TIRE_STYLES, box, noseZ, partContext } from "./vehicleParts.js";
 import { markReflective, setFadeOpacity } from "./render/materials.js";
 import { getModels } from "./render/models.js";
@@ -289,6 +288,26 @@ function cached(key, build) {
     return entry;
 }
 
+const isFarKey = (key) => key.startsWith("lod:") || key.startsWith("lodLights:");
+
+/**
+ * Frees the far (LOD) geometries, which are cached per paint colour and so grow with every run. Called on restart.
+ * A pooled car that still holds one stays valid: three.js uploads a disposed geometry again when it is drawn.
+ */
+export function releaseFarModels() {
+    for (const [key, geometry] of geometryCache) {
+        if (!isFarKey(key)) continue;
+        geometry.dispose();
+        geometryCache.delete(key);
+    }
+}
+
+export function farModelCount() {
+    let count = 0;
+    for (const key of geometryCache.keys()) if (isFarKey(key)) count += 1;
+    return count;
+}
+
 /** Extrudes a side profile (x = along the car, y = up) across the car's width. */
 function extrudeProfile(points, width, bevel = 0.05) {
     const shape = new THREE.Shape();
@@ -458,19 +477,14 @@ function shapeKey(model, archetype) {
     return `${archetype.id}:${model.length}:${model.width}:${model.height}`;
 }
 
-// The models of the player shapes are built to the player's triangle budget (4000). Until 8b-2 brings NPC versions,
-// an NPC on such a shape (race rivals, NPC limit 2000) is built from boxes.
-const PLAYER_SHAPES = new Set(CAR_MODELS.map((model) => shapeKey(model, archetypeFor(model))));
-
 /**
- * The store a car is built from, or null for box shapes: no body model, an NPC on a player shape, or
- * options.models === false.
+ * The store a car is built from, or null for box shapes: no body model or options.models === false. A race rival
+ * on a player shape uses the player's model (same budget), with the NPC wheels.
  */
 function modelStore(model, archetype, options) {
     if (options.models === false) return null;
     const store = getModels();
     const key = shapeKey(model, archetype);
-    if (!options.player && !options.headlightSpot && PLAYER_SHAPES.has(key)) return null;
     return store.body(key, "full") && store.body(key, "lod") ? store : null;
 }
 
@@ -495,6 +509,8 @@ function sourced(store, build) {
 function fromTemplate(template) {
     if (!template) return undefined;
     const geometry = template.clone();
+    // three copies userData by reference: without its own, the clone counts as shared and is never disposed.
+    geometry.userData = {};
     const shade = geometry.attributes.color.array;
     for (let i = 0; i < shade.length; i += 1) shade[i] = 1 - (1 - shade[i]) * AO_STRENGTH;
     return geometry;
@@ -544,6 +560,12 @@ function modelGroups(store, shape, level, ctx, lightStyle) {
         const part = fromTemplate(name === "head" || name === "tail" ? lights?.[name] : body[name]);
         if (part) groups[name].push(part);
     }
+    // Lit things that belong to the body (amber bar, serving hatch, route display) glow like head lamps.
+    const lit = fromTemplate(body.head);
+    if (lit) groups.head.push(lit);
+    // The lamp housings come with their light layout.
+    const housing = fromTemplate(lights?.dark);
+    if (housing) groups.dark.push(housing);
     if (!lights) addBoxLights(groups, ctx, lightStyle);
     return { groups, glass: fromTemplate(body.glass) };
 }
@@ -564,9 +586,17 @@ export function staticGeometry(model, archetype, store = null, level = "full") {
     if (entry) return entry;
     const ctx = partContext(model, archetype, store ? store.body(shape, level).anchors : null);
     const { groups, glass } = store ? modelGroups(store, shape, level, ctx, lightStyle) : boxGroups(model, archetype, ctx, lightStyle);
+    const builtIn = store?.body(shape, level).builtIn;
     for (const name of features) {
-        const built = PARTS[name]?.(ctx);
-        if (built) addGroups(groups, built);
+        if (builtIn?.includes(name)) continue;
+        // The attachment fitted to this body; a file without it keeps the boxes.
+        const fitted = store?.part(name, shape, level);
+        if (fitted) {
+            for (const [group, geometry] of Object.entries(fitted)) groups[group].push(fromTemplate(geometry));
+        } else {
+            const built = PARTS[name]?.(ctx);
+            if (built) addGroups(groups, built);
+        }
     }
 
     entry = { glass };
@@ -715,7 +745,7 @@ function wheelSources(tireStyle, rimStyle, store = null, level = "full") {
  */
 function solidWheelGeometry(tireStyle, rimStyle, tireColor, store = null) {
     return cached(`wheelSolid:${sourceKey(store)}:${tireStyle}:${rimStyle}:${tireColor.getHexString()}`, () => {
-        const { tire, rim } = wheelSources(tireStyle, rimStyle, store);
+        const { tire, rim } = wheelSources(tireStyle, rimStyle, store, "player");
         const rimColor = rimStyle === "neonRing" ? LOD_RIM_NEON : LOD_RIM;
         const geometry = packGeometries([{ geometry: tire, color: tireColor }, { geometry: rim, color: rimColor }]);
         tire.dispose();
@@ -738,14 +768,29 @@ function wheelMatrix(spot) {
     return new THREE.Matrix4().makeScale(scale, scale, scale).setPosition(spot.x, spot.y, spot.z);
 }
 
+/** The wheel positions of a car: model wheels sit a little further in. */
+function wheelSpots(archetype, width, length, store) {
+    return (store ? modelWheelLayout : wheelLayout)(archetype, width, length);
+}
+
+/**
+ * The matrices one wheel is drawn with. A model wheel has only its outer face (+x): left wheels are turned round,
+ * a wheel on the centre line (bikes) is drawn from both sides.
+ */
+function wheelMatrices(spot, store) {
+    if (!store) return [wheelMatrix(spot)];
+    const turned = () => wheelMatrix(spot).multiply(new THREE.Matrix4().makeRotationY(Math.PI));
+    if (spot.x < 0) return [turned()];
+    return spot.x > 0 ? [wheelMatrix(spot)] : [wheelMatrix(spot), turned()];
+}
+
 /** All wheels of an NPC merged in place (they do not spin or steer): 2 groups, tyres and rims. */
 function staticWheelsGeometry(archetype, W, L, tireStyle, rimStyle, store = null) {
     return cached(`wheels:${sourceKey(store)}:${archetype.id}:${W}:${L}:${tireStyle}:${rimStyle}`, () => {
         const { tire, rim } = wheelSources(tireStyle, rimStyle, store);
         const entries = [];
-        for (const spot of wheelLayout(archetype, W, L)) {
-            const matrix = wheelMatrix(spot);
-            entries.push({ geometry: tire, matrix, group: 0 }, { geometry: rim, matrix, group: 1 });
+        for (const spot of wheelSpots(archetype, W, L, store)) {
+            for (const matrix of wheelMatrices(spot, store)) entries.push({ geometry: tire, matrix, group: 0 }, { geometry: rim, matrix, group: 1 });
         }
         const geometry = packGeometries(entries, { groups: true });
         tire.dispose();
@@ -815,9 +860,10 @@ function lodBodyGeometry(model, archetype, options, colors, beacons, rimStyle, t
         ];
         const { tire, rim } = wheelSources(tireStyle, rimStyle, store, "lod");
         const rimColor = rimStyle === "neonRing" ? LOD_RIM_NEON : LOD_RIM;
-        for (const spot of wheelLayout(archetype, model.width, model.length)) {
-            const matrix = wheelMatrix(spot);
-            entries.push({ geometry: tire, matrix, color: colors.tire }, { geometry: rim, matrix, color: rimColor });
+        for (const spot of wheelSpots(archetype, model.width, model.length, store)) {
+            for (const matrix of wheelMatrices(spot, store)) {
+                entries.push({ geometry: tire, matrix, color: colors.tire }, { geometry: rim, matrix, color: rimColor });
+            }
         }
         const geometry = packGeometries(entries);
         tire.dispose();
@@ -937,7 +983,7 @@ function buildPlayerFull(car, parts) {
     const material = solidWheelMaterial(rimStyle);
     const wheels = [];
     const objects = [chassis];
-    const spots = wheelLayout(archetype, model.width, model.length);
+    const spots = wheelSpots(archetype, model.width, model.length, models);
     for (const spot of spots) {
         const pivot = new THREE.Group();
         pivot.position.set(spot.x, spot.y, spot.z);
@@ -945,6 +991,8 @@ function buildPlayerFull(car, parts) {
         const spin = new THREE.Group();
         pivot.add(spin);
         const mesh = new THREE.Mesh(geometry, material);
+        // Model wheels have only their outer face: turn the left ones round (the spin stays on the parent).
+        if (models && spot.x < 0) mesh.rotation.y = Math.PI;
         spin.add(mesh);
         car.add(pivot);
         objects.push(pivot);
@@ -1222,25 +1270,35 @@ export function applyTuning(car, upgrades = {}, neon = Boolean(upgrades.neon)) {
     const tune = new THREE.Group();
     const ctx = partContext(model, archetypeFor(model), parts.models ? parts.anchors : null);
     const { L, W, hoodY, tailY, sill, side: half, front, sink, foot } = ctx;
-    const dark = createMaterial("#0c1016", { roughness: 0.4, metalness: 0.4 });
+    // Vertex colours carry the models' baked shading; the boxes are white.
+    const dark = createMaterial("#0c1016", { roughness: 0.4, metalness: 0.4, vertexColors: true });
     // Model bodies taper to the nose and drop to the tail: some upgrade parts sit differently on them.
     const modelled = Boolean(parts.models);
     // Every bar is one BoxGeometry, as before: the same draws from the game's stream with and without models.
-    const bar = (size, position) => toVehicleFormat(addBox(tune, size, position, dark, false).geometry);
+    const bar = (part, size, position) => {
+        const mesh = addBox(tune, size, position, dark, false);
+        toVehicleFormat(mesh.geometry);
+        const fitted = parts.models?.upgrade(part, shapeKey(model, archetypeFor(model)));
+        if (!fitted) return;
+        // The part fitted to this body, in its own coordinates; on the models' random stream (Phase 8b).
+        mesh.geometry.dispose();
+        mesh.geometry = withRandomSource(modelRandom, () => fromTemplate(fitted.dark));
+        mesh.position.set(0, 0, 0);
+    };
     if (grip >= 1) {
-        for (const side of [-1, 1]) bar({ x: 0.1 + sink, y: 0.1, z: L * 0.42 }, { x: side * (half + 0.04 - sink / 2), y: sill + 0.1, z: 0 });
+        for (const side of [-1, 1]) bar(side < 0 ? "skirtL" : "skirtR", { x: 0.1 + sink, y: 0.1, z: L * 0.42 }, { x: side * (half + 0.04 - sink / 2), y: sill + 0.1, z: 0 });
     }
     if (engine >= 2) {
         const wingY = tailY + (modelled ? 0.3 : 0.52);
-        bar({ x: W * 1.0, y: 0.07, z: 0.4 }, { x: 0, y: wingY, z: -L * 0.5 });
+        bar("wing", { x: W * 1.0, y: 0.07, z: 0.4 }, { x: 0, y: wingY, z: -L * 0.5 });
         const bottom = foot(tailY + 0.1);
         const top = wingY - 0.02;
-        for (const side of [-1, 1]) bar({ x: 0.07, y: top - bottom, z: 0.3 }, { x: side * W * 0.42, y: (bottom + top) / 2, z: -L * 0.5 });
+        for (const side of [-1, 1]) bar(side < 0 ? "postL" : "postR", { x: 0.07, y: top - bottom, z: 0.3 }, { x: side * W * 0.42, y: (bottom + top) / 2, z: -L * 0.5 });
     }
     if (engine >= 3) {
         // On a model lower and smaller than the box scoop, so the modelled hood stays visible around it.
         const [width, height, length] = modelled ? [W * 0.2, 0.08, L * 0.11] : [W * 0.3, 0.14, L * 0.2];
-        bar({ x: width, y: height + sink, z: length }, { x: 0, y: hoodY + height / 2 - sink / 2, z: L * 0.24 });
+        bar("scoop", { x: width, y: height + sink, z: length }, { x: 0, y: hoodY + height / 2 - sink / 2, z: L * 0.24 });
     }
     if (nitro >= 1 || glow) {
         const underglow = new THREE.Mesh(
@@ -1252,7 +1310,7 @@ export function applyTuning(car, upgrades = {}, neon = Boolean(upgrades.neon)) {
     }
     if (armor >= 2) {
         const [width, depth, z] = modelled ? [W * 0.9, 0.16, parts.anchors.frontBumper[2]] : [W * 1.06, 0.3, front + 0.1];
-        bar({ x: width, y: 0.24, z: depth }, { x: 0, y: sill + 0.16, z });
+        bar("bumper", { x: width, y: 0.24, z: depth }, { x: 0, y: sill + 0.16, z });
     }
     parts.tune = tune;
     parts.chassis.add(tune);

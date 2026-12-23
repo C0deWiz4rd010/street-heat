@@ -1,16 +1,16 @@
 import * as THREE from "three";
 import { CAR_MODELS } from "./config.js";
-import { CIVILIAN_TYPES, POLICE_LOOKS, RIVAL_STYLES, SHOWCASE_OVERRIDES, buildCivilian } from "./data/vehicles.js";
+import { CIVILIAN_TYPES, MISSION_VEHICLES, POLICE_LOOKS, RIVAL_STYLES, SHOWCASE_OVERRIDES, buildCivilian } from "./data/vehicles.js";
 import { applyTuning, createCar, setCarLod, setHeadlightBeamLevel, updateCarVisuals, updateSirenMaterials } from "./vehicles.js";
 
 /**
  * Dev-only vehicle gallery (open the game with `?gallery`). Shows every model in a grid so shapes, paints and
  * parts can be reviewed without driving around. Drag to orbit, wheel to zoom, N night, T top-down, Space spin.
  * With Blender models loaded it opens on the comparison (V switches): every shape that has a model, the box car in
- * front and the model behind it, near (upper half) and from the game camera (lower half). L shows the far models,
- * U the upgrade parts.
+ * front and the model behind it, near (upper half) and from the game camera (lower half), a page at a time
+ * (PageUp/PageDown or , and .). L shows the far models, U the upgrade parts. Pane scripts use show().
  */
-const GALLERY_VISUALS = Object.freeze({ speed: 4 });
+const GALLERY_VISUALS = { speed: 4, steer: 0 };
 
 export function createGallery({ renderer, sharedMaterials }) {
     const scene = new THREE.Scene();
@@ -75,7 +75,7 @@ export function createGallery({ renderer, sharedMaterials }) {
 
     const overlay = document.createElement("div");
     overlay.style.cssText = "position:fixed;left:12px;top:12px;z-index:200;font:12px/1.5 monospace;color:#dfe8f5;background:rgba(8,12,18,.78);padding:8px 10px;border-radius:6px;pointer-events:none";
-    overlay.innerHTML = "GALERIE<br>Ziehen: drehen · Rad: Zoom<br>N Nacht · T Draufsicht · Leertaste Drehung · [ ] Reihe wechseln<br>V Vergleich alt/neu · L Fernmodelle · U Upgrade-Teile";
+    overlay.innerHTML = "GALERIE<br>Ziehen: drehen · Rad: Zoom<br>N Nacht · T Draufsicht · Leertaste Drehung · [ ] Reihe wechseln<br>V Vergleich alt/neu · , . Seite · L Fernmodelle · U Upgrade-Teile";
     document.body.appendChild(overlay);
 
     const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.3, 400);
@@ -86,6 +86,8 @@ export function createGallery({ renderer, sharedMaterials }) {
     const view = { yaw: 0.6, pitch: 0.55, distance: 42, targetZ: 18 };
     let spin = true;
     let night = false;
+    // Depth the comparison cameras look at: between the rows, or the model row alone.
+    let focusZ = COMPARE_GAP / 2;
     let dragging = false;
 
     function applyNight() {
@@ -118,6 +120,10 @@ export function createGallery({ renderer, sharedMaterials }) {
         } else if (key === "v" && compare.count > 0) {
             comparing = !comparing;
             (comparing ? compareScene : scene).add(hemi, sun, floor, grid);
+        } else if (key === "pagedown" || key === ".") {
+            compare.setPage(compare.page + 1);
+        } else if (key === "pageup" || key === ",") {
+            compare.setPage(compare.page - 1);
         } else if (key === "l") {
             compare.toggleLod();
         } else if (key === "u") {
@@ -149,11 +155,11 @@ export function createGallery({ renderer, sharedMaterials }) {
         const yaw = view.yaw - 0.6;
         const pitch = Math.min(1.5, view.pitch + 0.15);
         camera.fov = 24;
-        camera.position.set(Math.sin(yaw) * Math.cos(pitch) * distance, Math.sin(pitch) * distance, COMPARE_GAP / 2 - Math.cos(yaw) * Math.cos(pitch) * distance);
-        camera.lookAt(0, 0, COMPARE_GAP / 2);
+        camera.position.set(Math.sin(yaw) * Math.cos(pitch) * distance, Math.sin(pitch) * distance, focusZ - Math.cos(yaw) * Math.cos(pitch) * distance);
+        camera.lookAt(0, 0, focusZ);
         const tilt = THREE.MathUtils.degToRad(62);
-        gameCamera.position.set(0, 24, COMPARE_GAP / 2 - 24 / Math.tan(tilt));
-        gameCamera.lookAt(0, 0, COMPARE_GAP / 2);
+        gameCamera.position.set(0, 24, focusZ - 24 / Math.tan(tilt));
+        gameCamera.lookAt(0, 0, focusZ);
         renderer.setScissorTest(true);
         for (const [view3d, bottom] of [[camera, window.innerHeight - half], [gameCamera, 0]]) {
             view3d.aspect = width / half;
@@ -186,19 +192,58 @@ export function createGallery({ renderer, sharedMaterials }) {
         renderer.render(scene, camera);
     }
 
-    return { render, labels };
+    /** Comparison view as given, for scripted screenshots: page, turn of the cars (rad), far models, upgrades. */
+    function show({ page = compare.page, angle = null, lod = false, tuned = false, distance = view.distance, pitch = view.pitch, dark = night, steer = 0, onlyNew = false } = {}) {
+        GALLERY_VISUALS.steer = steer;
+        focusZ = onlyNew ? COMPARE_GAP : COMPARE_GAP / 2;
+        compare.setPage(page);
+        compare.setLod(lod);
+        compare.setTuning(tuned);
+        compare.showOld(!onlyNew);
+        if (angle !== null) {
+            spin = false;
+            compare.turnTo(angle);
+        }
+        view.distance = distance;
+        view.pitch = pitch;
+        night = dark;
+        applyNight();
+        return { page: compare.page, pages: compare.pages, names: compare.names() };
+    }
+
+    return { render, labels, show };
 }
 
 const COMPARE_GAP = 6;
 const COMPARE_SPACING = 3.9;
-const COMPARE_CARS = [
-    ["Comet", CAR_MODELS[0], { player: true }],
-    ["Comet Rivale GT", { ...CAR_MODELS[0], ...RIVAL_STYLES[1] }, {}],
-    ["Limousine", { ...CIVILIAN_TYPES.sedan, color: "#8e1f2c", trim: "#1f0709", lights: "default" }, {}],
-    ["Taxi", { ...CIVILIAN_TYPES.taxi, color: "#ffc23e", trim: "#38290d" }, {}],
-    ["Patrol Cruiser", POLICE_LOOKS.patrol[0], { police: true, lightbar: "bar" }],
-    ["Interceptor", POLICE_LOOKS.patrol[1], { police: true, lightbar: "grille" }],
-];
+const COMPARE_PER_PAGE = 5;
+
+/** [name, model, createCar options] of every shape the game drives, then every police look and special vehicle. */
+function compareList() {
+    let seed = 11;
+    const rng = () => {
+        seed = (seed * 16807) % 2147483647;
+        return seed / 2147483647;
+    };
+    const police = Object.values(POLICE_LOOKS).flat().flatMap((look) => {
+        const model = { ...look, color: look.color ?? look.colors[0], features: [...(look.features ?? [])] };
+        const options = { police: true, lightbar: look.lightbar, hidden: look.hidden };
+        const entry = [look.name, model, options];
+        return look.hidden ? [entry, [`${look.name} an`, model, { ...options, hidden: false }]] : [entry];
+    });
+    const civilians = Object.keys(CIVILIAN_TYPES).map((typeId) => {
+        const model = buildCivilian(typeId, "core", rng);
+        return [model.name, model, {}];
+    });
+    return [
+        ...CAR_MODELS.map((model) => [model.name, model, { player: true }]),
+        ...civilians,
+        ...police,
+        ...Object.values(MISSION_VEHICLES).map((model) => [model.name, model, {}]),
+        ...RIVAL_STYLES.map((style, index) => [style.name, { ...CAR_MODELS[index], ...style, trim: "#14181e" }, {}]),
+        ...SHOWCASE_OVERRIDES.map(({ base, model }) => [model.name, { ...CAR_MODELS[base], ...model }, {}]),
+    ];
+}
 
 /** A text label that faces every camera. */
 function labelSprite(text) {
@@ -216,42 +261,84 @@ function labelSprite(text) {
     return sprite;
 }
 
-/** Old and new side by side for every car that comes from a model; `count` 0 without the files. */
+/** Old and new side by side for every car that comes from a model, a page at a time; `count` 0 without the files. */
 function buildComparison(sharedMaterials) {
     const group = new THREE.Group();
-    const cars = [];
+    const list = compareList().filter(([, model, options]) => createCar(model, sharedMaterials, options).userData.parts.models);
+    const pages = Math.ceil(list.length / COMPARE_PER_PAGE);
+    let cars = [];
+    let page = 0;
     let lod = false;
     let tuned = false;
-    const columns = COMPARE_CARS.filter(([, model, options]) => createCar(model, sharedMaterials, options).userData.parts.models);
-    columns.forEach(([name, model, options], index) => {
-        const x = ((columns.length - 1) / 2 - index) * COMPARE_SPACING;
-        for (const models of [false, true]) {
-            const car = createCar(model, sharedMaterials, { ...options, models });
-            car.position.set(x, 0.38, models ? COMPARE_GAP : 0);
-            car.rotation.y = 0.5;
-            const label = labelSprite(`${name} ${models ? "neu" : "alt"}`);
-            label.position.set(x, 0.2, models ? COMPARE_GAP + 2.9 : -2.9);
-            group.add(car, label);
-            cars.push({ car, player: Boolean(options.player) });
+    let angle = 0.5;
+
+    function dress() {
+        for (const { car, player } of cars) {
+            if (!player) setCarLod(car, lod ? "low" : "full");
+            else applyTuning(car, tuned ? { engine: 3, grip: 1, nitro: 1, armor: 2 } : {}, tuned);
         }
-    });
+    }
+
+    function build() {
+        group.clear();
+        cars = [];
+        const columns = list.slice(page * COMPARE_PER_PAGE, (page + 1) * COMPARE_PER_PAGE);
+        columns.forEach(([name, model, options], index) => {
+            const x = ((columns.length - 1) / 2 - index) * COMPARE_SPACING;
+            for (const models of [false, true]) {
+                const car = createCar(model, sharedMaterials, { ...options, models });
+                car.position.set(x, 0.38, models ? COMPARE_GAP : 0);
+                car.rotation.y = angle;
+                const label = labelSprite(`${name} ${models ? "neu" : "alt"}`);
+                label.position.set(x, 0.2, models ? COMPARE_GAP + 2.9 : -2.9);
+                group.add(car, label);
+                cars.push({ car, player: Boolean(options.player) });
+            }
+        });
+        dress();
+    }
+
+    if (list.length) build();
     return {
         group,
-        count: columns.length,
+        count: list.length,
+        pages,
+        get page() {
+            return page;
+        },
+        names: () => list.slice(page * COMPARE_PER_PAGE, (page + 1) * COMPARE_PER_PAGE).map(([name]) => name),
+        setPage(next) {
+            const wanted = ((next % pages) + pages) % pages;
+            if (wanted === page) return;
+            page = wanted;
+            build();
+        },
+        showOld(on) {
+            for (const node of group.children) if (node.position.z <= 0) node.visible = on;
+        },
+        turnTo(next) {
+            angle = next;
+            for (const { car } of cars) car.rotation.y = angle;
+        },
         update(dt, spin) {
             for (const { car } of cars) {
                 if (spin) car.rotation.y += dt * 0.5;
                 updateCarVisuals(car, dt, GALLERY_VISUALS);
             }
         },
+        setLod(on) {
+            lod = on;
+            dress();
+        },
         toggleLod() {
-            lod = !lod;
-            for (const { car, player } of cars) if (!player) setCarLod(car, lod ? "low" : "full");
+            this.setLod(!lod);
+        },
+        setTuning(on) {
+            tuned = on;
+            dress();
         },
         toggleTuning() {
-            tuned = !tuned;
-            const upgrades = tuned ? { engine: 3, grip: 1, nitro: 1, armor: 2 } : {};
-            for (const { car, player } of cars) if (player) applyTuning(car, upgrades, tuned);
+            this.setTuning(!tuned);
         },
     };
 }

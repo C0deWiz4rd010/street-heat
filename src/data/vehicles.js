@@ -210,6 +210,14 @@ export function wheelLayout(archetype, width, length) {
     ].map(([sx, sz, front]) => ({ sx, front, radius, x: sx * width * track, y, z: sz * length * base }));
 }
 
+/** The wheels of a Blender model sit this much further in, flush with its fenders. Physics and hitbox do not move. */
+export const MODEL_WHEEL_INSET = 0.08;
+
+/** wheelLayout() as a model car draws it. */
+export function modelWheelLayout(archetype, width, length) {
+    return wheelLayout(archetype, width, length).map((spot) => ({ ...spot, x: spot.x - Math.sign(spot.x) * MODEL_WHEEL_INSET }));
+}
+
 // Dev gallery: existing bodies dressed with the new parts, to review shapes, lights and wheels side by side.
 export const SHOWCASE_OVERRIDES = [
     { base: 0, model: { name: "Coupe Rallye", color: "#2f6fd6", features: ["roofRack", "lightBar", "bullBar"], wheelStyle: "fiveSpoke", lights: "slit" } },

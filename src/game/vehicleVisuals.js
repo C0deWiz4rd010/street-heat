@@ -16,7 +16,7 @@ import {
 import { LAMP_POOL } from "../world/props.js";
 import { random } from "../core/rng.js";
 
-const NEON_UNLOCK = "Kosmetik Unterboden-Neon";
+export const NEON_UNLOCK = "Kosmetik Unterboden-Neon";
 // Splats (src/render/splats.js): police glow and blob shadows within these radii of the player (m).
 const POLICE_GLOW_RADIUS = 45;
 const BLOB_SHADOW_RADIUS = 48;
@@ -134,7 +134,9 @@ export function createVehicleVisuals(ctx) {
             if (trailTimer <= 0) {
                 trailTimer = 0.035;
                 const p = state.player;
-                effects.spawnSmoke(p.x - Math.sin(p.rotation) * 2.4, p.z - Math.cos(p.rotation) * 2.4, NITRO_TRAIL);
+                // Just behind the pipes of this car (their z is negative).
+                const back = 0.3 - exhaustL[2];
+                effects.spawnSmoke(p.x - Math.sin(p.rotation) * back, p.z - Math.cos(p.rotation) * back, NITRO_TRAIL);
             }
         }
     }
