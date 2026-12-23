@@ -20,19 +20,10 @@ Soll nur eine Teilphase laufen, im Block „dann 8b-4, 8b-5 und 8b-6“ streiche
 
 ## Vor dem Start
 
-1. **Festplatte prüfen.** Am 23.12.2026 meldete Windows beschädigte Dateistrukturen auf D: und E: (eine Festplatte, Seagate ST1000LM049). `src/music.js` war dabei zu Datenmüll geworden, ohne dass `git status` es zeigte; die Datei ist wiederhergestellt. Ist die Platte noch nicht repariert oder getauscht, das Repo auf ein gesundes Laufwerk klonen und dort arbeiten. `chkdsk /f` nur nach einer Sicherung und nur, wenn der User es will.
+1. **Festplatte prüfen.** Am 23.12.2026 meldete Windows beschädigte Dateistrukturen auf D: und E: (eine Festplatte, Seagate ST1000LM049). `src/music.js` war dabei zu Datenmüll geworden, ohne dass `git status` es zeigte; die Datei ist wiederhergestellt. Am selben Tag lief eine Datenrettung (Commit `23350ec`), die letzten Fehler stammen von 09:48 Uhr. Ob die Platte repariert ist, war am Nachmittag nicht belegt: Zuerst im Ereignisprotokoll nach neuen Ntfs-Einträgen (Ids 55, 98) sehen und den User fragen. Im Zweifel das Repo auf ein gesundes Laufwerk klonen und dort arbeiten. `chkdsk /f` nur nach einer Sicherung und nur, wenn der User es will.
 2. **Repo prüfen:** `git status`, `git fsck`, dann `npm ci`, `npm test` und `npm run build`.
 3. **Blender 4.5.10 LTS** muss installiert sein (`C:\Program Files\Blender Foundation\Blender 4.5\blender.exe`). `npm run art:check` baut alle Modelle neu und vergleicht sie Byte für Byte, Dauer rund 70 s.
-4. **Vorschau:** `.claude/` ist nicht im Repo. Fehlt `.claude/launch.json`, so anlegen:
-
-```json
-{
-  "version": "0.0.1",
-  "configurations": [
-    { "name": "street-heat", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev"], "port": 5173 }
-  ]
-}
-```
+4. **Vorschau:** Die Startkonfiguration `street-heat` steht in `.claude/launch.json` und liegt im Repo.
 
 ## Stand
 
@@ -69,7 +60,7 @@ Steht im Gesamtplan „kein Push“, gilt das nicht mehr (siehe unten).
 
 - **Technik:** Vanilla JS, Three.js r170, Browser-APIs. Kein TypeScript, keine neuen npm-Pakete, statisches Hosting.
 - **Sprache:** Texte im Spiel deutsch, Code-Kommentare englisch, Antworten an den User deutsch.
-- **Git:** ein Commit je Teilphase auf `develop`, danach Push. Jeder Push geht über GitHub Pages sofort online; der User weiß das und will es so. `.claude/` nicht committen: `git add -A -- . ':!.claude'`.
+- **Git:** ein Commit je Teilphase auf `develop`, danach Push. Jeder Push geht über GitHub Pages sofort online; der User weiß das und will es so. `.claude/launch.json` und `.claude/settings.json` liegen seit der Datenrettung im Repo; persönliche Dateien wie `.claude/settings.local.json` nicht committen.
 - **Subagents:** Sonnet 5.6, Effort medium (Vorgabe des Users).
 - **Spielstand v5 und Einstellungen sind bei echten Spielern im Einsatz.** Keys und Daten nicht ändern, nur Felder mit Vorgabewert ergänzen. `SETTINGS_VERSION` bleibt 2.
 - **`GOLDEN_HASHES` bleiben in 8b unverändert**, mit und ohne Modelle. three.js zieht für jede neue Geometrie Zufallszahlen aus dem Strom des Spiels, deshalb Abschnitt 4 „Zufallsfolge“ im 8b-Plan genau befolgen.
